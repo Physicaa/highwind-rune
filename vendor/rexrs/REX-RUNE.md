@@ -38,7 +38,9 @@ Local changes:
 - `ClientBuilder::api_revisions(min..=max)` passes an explicit supported range
   to HELLO. The SDK default still advertises only its generated revision.
   Rex Rune advertises 0-27, validates WELCOME and keeps per-feature revision
-  gates (stop server on 4, bundled bootstrap tickets on 8, uploads on 11, SSH setup on 12, floating layers and downloads on 13).
+  gates (stop server on 4, bundled bootstrap tickets on 8, uploads on 11, SSH
+  setup on 12, floating layers and downloads on 13, and creation
+  `idempotency_key` on 26 and later).
 - A focused negotiation test accompanies the builder change.
 - Hand-written `tests/listeners.rs` covers the optional listener metadata in
   status and bootstrap, including omitted/null lists and unknown enum-like strings.

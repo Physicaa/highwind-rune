@@ -124,8 +124,10 @@ def verify(fixture, client, resume, accept):
                     desktop.key("Return")
 
                 open_report()
-                resume.wait(lambda: screen_has("program resume", "no program in this session"),
-                            "empty Program Resume popup not visible")
+                resume.wait(
+                    lambda: screen_has("program resume", "no programs in this session have resume records"),
+                    "empty Program Resume popup not visible",
+                )
                 resume.wait(lambda: fixture.read_count() == 1, "popup did not read its pane")
                 (root / "report").touch()
                 report, = control.changed(block, "report")

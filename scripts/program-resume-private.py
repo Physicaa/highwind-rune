@@ -29,6 +29,7 @@ READ = f"{TERM}.program_resume_records"
 EVENT = "program_resume_changed"
 UUID = "01234567-89ab-4def-8123-456789abcdef"
 FIXTURE_ARG = "--resume-fixture-argument"
+FIXTURE_EXTRA_ARG = "fixture-extra-argument"
 
 STAND_IN = r"""
 #include <stdlib.h>
@@ -347,9 +348,10 @@ def worker(probe, fixture, sid, maximum):
             assert ready, "worker did not report its model"
             line = proc.stdout.readline()
             assert line, "worker exited without reporting its model"
-            assert not any(x in line for x in ('"command"', '"reported_command"', FIXTURE_ARG)), (
-                "unexpected launch arguments in worker output"
-            )
+            assert not any(
+                marker in line
+                for marker in ('"command"', '"reported_command"', FIXTURE_ARG, FIXTURE_EXTRA_ARG)
+            ), "unexpected launch arguments in worker output"
             return json.loads(line)
 
         def run(operation):
@@ -498,7 +500,12 @@ def verify_new_metadata(probe, fixture):
     fixture.launch(restore=True)
     with ExitStack() as stack:
         check = Control(stack, fixture.sock, 24)
-        if check.call("server.version")["api_revision"] < 27:
+        revision = check.call("server.version")["api_revision"]
+        if revision < 27:
+            print(
+                f"SKIP [8] detected metadata needs API 27 (server supports API {revision})",
+                flush=True,
+            )
             return
         control = Control(stack, fixture.sock, 27)
         sid, (detected, reported) = fixture.create(control, 2)
@@ -508,7 +515,7 @@ def verify_new_metadata(probe, fixture):
         initial, run = stack.enter_context(worker(probe, fixture, sid, 27))
         assert initial["api_revision"] == 27 and initial["snapshots"] == {}
 
-        control.write(sid, detected, "unlisted fixture-extra-argument\n")
+        control.write(sid, detected, f"unlisted {FIXTURE_EXTRA_ARG}\n")
         record, = control.changed(detected, "detected")
         assert record.get("source") == "detected"
         assert record.get("untrusted_reason") == "extra_argument" and not record.get("chosen")
