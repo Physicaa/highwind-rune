@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Rex Server API 0..=24 down-negotiation against a private disposable Rex server.
+"""Verify Rex Server API 0..=27 down-negotiation against a private disposable Rex server.
 
 Never touches the user's live Rex server, default socket, settings, or sessions.
 All server state, sockets, and logs live in an isolated temporary directory and are
@@ -104,6 +104,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", help="Path to built api_compat_probe binary")
     parser.add_argument("--rex", default="/usr/bin/rex", help="Path to rex server binary")
+    parser.add_argument("--max-revision", type=int, choices=range(24, 28), default=27,
+                        help="Highest revision to test (use 24 for snapshot 2670)")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -201,7 +203,7 @@ def main() -> int:
             (7, "rev7"),
             (8, "bundled"),
             (9, "bundled"),
-            (24, "bundled"),
+            *((revision, "bundled") for revision in range(24, args.max_revision + 1)),
             (4, "stop"),
         ]
 
@@ -221,7 +223,8 @@ def main() -> int:
             assert summary["api_revision"] == rev, summary
             revisions = summary["api_revisions"]
             assert isinstance(revisions, list) and len(revisions) == 2 and revisions[0] == 0 and revisions[1] >= rev, summary
-            print(f"PASS rev {rev:>2} ({mode:<7}): {json.dumps(summary)}")
+            detail = ("; creation keys replay" if rev >= 26 else "; creation keys ignored") if rev >= 24 else ""
+            print(f"PASS rev {rev:>2} ({mode:<7}): {json.dumps(summary)}{detail}")
 
         # The final step (rev 4, stop) must cleanly stop the private server.
         rc = proc.wait(timeout=10)

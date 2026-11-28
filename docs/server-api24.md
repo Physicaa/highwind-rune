@@ -1,7 +1,7 @@
 # Rex Server API 24 compatibility
 
-Rex Rune advertises revisions 0 through 24 and validates the revision in
-WELCOME. Existing per-feature gates still apply.
+This record covers Rex through API 24. See [API 27 compatibility](server-api27.md)
+for the current negotiated range and the snapshot 2714 changes.
 
 The vendored Rex SDK was regenerated from verbatim `rex api list --json`
 and `server.version` outputs. The capture came from a private Linux server,

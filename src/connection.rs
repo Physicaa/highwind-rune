@@ -659,6 +659,7 @@ pub const UNDO_CLOSE_MIN_API_REVISION: u32 = 20;
 pub const UNDO_CLOSE_REQUIRES_API: &str = "Requires Rex Server API 20 or later";
 pub const UNDO_CLOSE_DISCONNECTED: &str = "Connect to the host to undo a close";
 pub const TRANSFER_WINDOW_MIN_API_REVISION: u32 = 22;
+const IDEMPOTENT_CREATE_MIN_API_REVISION: u32 = 26;
 
 /// Server-owned layout changes from a single, completed pointer gesture.
 #[derive(Debug)]
@@ -1446,7 +1447,40 @@ impl HostConnection {
     }
 }
 
-async fn request(control: &mut Client, method: &str, payload: Value) -> Result<Value> {
+fn prepare_creation_request(revision: u32, method: &str, payload: &mut Value) -> Result<()> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    if !matches!(
+        method,
+        "session.create"
+            | "session.new_window"
+            | "session.new_split"
+            | "session.new_layer"
+            | "session.new_block"
+    ) {
+        return Ok(());
+    }
+    let Some(args) = payload.as_object_mut() else {
+        return Ok(());
+    };
+    if revision < IDEMPOTENT_CREATE_MIN_API_REVISION {
+        args.remove("idempotency_key");
+    } else if !args.contains_key("idempotency_key") {
+        // One key per creation intent. Separate actions and different clients must not
+        // share keys, even if their payloads match. The worker still sends each action once.
+        let mut bytes = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| anyhow::anyhow!("Could not generate a Rex creation key"))?;
+        let key = URL_SAFE_NO_PAD.encode(bytes);
+        args.insert("idempotency_key".into(), Value::String(key));
+    }
+    Ok(())
+}
+
+async fn request(control: &mut Client, method: &str, mut payload: Value) -> Result<Value> {
+    prepare_creation_request(control.welcome().api_revision, method, &mut payload)?;
     Ok(
         tokio::time::timeout(Duration::from_secs(8), control.call_raw(method, payload))
             .await

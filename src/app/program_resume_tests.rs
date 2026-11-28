@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, SystemTime};
 
 const ACTION: &str = "client.program_resume";
-const EMPTY: &str = "No program in this session has reported how to resume.";
+const EMPTY: &str = "No programs in this session have resume records.";
 const FOOTER: &str =
     "Trusted chosen programs resume after a server restart; others return to a shell.";
 
@@ -347,6 +347,33 @@ fn metadata_rows_escape_display_and_keep_server_order_and_footer_on_filter() {
         coverage(&ws).empty,
         "Program resume needs Rex API 24 on Build box."
     );
+}
+
+#[test]
+fn detected_rows_expose_the_verdict_but_neither_command() {
+    let (mut ws, _) = fixture();
+    ws.hosts[0].model.protocol.api_revision = Some(27);
+    let mut detected = record(42, "demo", "demo", None, true, false);
+    detected["source"] = json!("detected");
+    detected["untrusted_reason"] = json!("extra_argument");
+    detected["reported_command"] = json!(["reported-only-sentinel"]);
+    populate(&mut ws, "block:b", &[detected], false);
+    ws.show_program_resume(None);
+    let mut rt = runtime(ws);
+    rt.frame(1. / 60.);
+
+    let entries = rt.state.entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].detail, "detected 3m ago · pid 42");
+    let tree = rt.accessibility_json().to_string();
+    assert!(tree.contains("detected 3m ago") && tree.contains("Won't resume"));
+    assert!(tree.contains("Started with an argument its trust rule does not list."));
+    for secret in ["secret-argument-sentinel", "reported-only-sentinel"] {
+        assert!(!tree.contains(secret));
+        rt.state.panel.as_mut().unwrap().inputs[0].text = secret.into();
+        rt.state.query_changed();
+        assert!(rt.state.entries().is_empty());
+    }
 }
 
 #[test]

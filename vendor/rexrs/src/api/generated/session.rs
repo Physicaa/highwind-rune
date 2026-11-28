@@ -719,6 +719,11 @@ pub struct Create {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub initial_windows: Vec<CreateInitialWindow>,
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl Create {
@@ -727,6 +732,7 @@ impl Create {
         Self {
             label: Default::default(),
             initial_windows: Default::default(),
+            idempotency_key: Default::default(),
         }
     }
 
@@ -741,6 +747,14 @@ impl Create {
     /// of them fails, the server creates no session.
     pub fn initial_windows(mut self, value: impl IntoIterator<Item = CreateInitialWindow>) -> Self {
         self.initial_windows = value.into_iter().collect();
+        self
+    }
+
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    pub fn idempotency_key(mut self, value: impl Into<String>) -> Self {
+        self.idempotency_key = Some(value.into());
         self
     }
 }
@@ -2235,6 +2249,11 @@ pub struct NewBlock {
     /// The block's label, up to 128 characters. Defaults to the flavor's short name, such as shell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl NewBlock {
@@ -2245,6 +2264,7 @@ impl NewBlock {
             flavor: flavor.into(),
             options: Default::default(),
             label: Default::default(),
+            idempotency_key: Default::default(),
         }
     }
 
@@ -2258,6 +2278,14 @@ impl NewBlock {
     /// The block's label, up to 128 characters. Defaults to the flavor's short name, such as shell.
     pub fn label(mut self, value: impl Into<String>) -> Self {
         self.label = Some(value.into());
+        self
+    }
+
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    pub fn idempotency_key(mut self, value: impl Into<String>) -> Self {
+        self.idempotency_key = Some(value.into());
         self
     }
 }
@@ -2342,6 +2370,11 @@ pub struct NewLayer {
     /// Whether to make the window active and focus the first new block. Defaults to false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<bool>,
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl NewLayer {
@@ -2353,6 +2386,7 @@ impl NewLayer {
             bounds,
             layout: Some(layout),
             focus: Default::default(),
+            idempotency_key: Default::default(),
         }
     }
 
@@ -2365,6 +2399,14 @@ impl NewLayer {
     /// Whether to make the window active and focus the first new block. Defaults to false.
     pub fn focus(mut self, value: bool) -> Self {
         self.focus = Some(value);
+        self
+    }
+
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    pub fn idempotency_key(mut self, value: impl Into<String>) -> Self {
+        self.idempotency_key = Some(value.into());
         self
     }
 }
@@ -2473,6 +2515,11 @@ pub struct NewSplit {
     /// Whether to make the anchor's window active and focus the first new block. Defaults to false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<bool>,
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl NewSplit {
@@ -2492,6 +2539,7 @@ impl NewSplit {
             ratio: Default::default(),
             layout: Some(layout),
             focus: Default::default(),
+            idempotency_key: Default::default(),
         }
     }
 
@@ -2519,6 +2567,14 @@ impl NewSplit {
     /// Whether to make the anchor's window active and focus the first new block. Defaults to false.
     pub fn focus(mut self, value: bool) -> Self {
         self.focus = Some(value);
+        self
+    }
+
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    pub fn idempotency_key(mut self, value: impl Into<String>) -> Self {
+        self.idempotency_key = Some(value.into());
         self
     }
 }
@@ -2606,6 +2662,11 @@ pub struct NewWindow {
     /// window always makes the new one active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<bool>,
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl NewWindow {
@@ -2616,6 +2677,7 @@ impl NewWindow {
             window_label: Default::default(),
             layout: Default::default(),
             focus: Default::default(),
+            idempotency_key: Default::default(),
         }
     }
 
@@ -2638,6 +2700,14 @@ impl NewWindow {
     /// window always makes the new one active.
     pub fn focus(mut self, value: bool) -> Self {
         self.focus = Some(value);
+        self
+    }
+
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    pub fn idempotency_key(mut self, value: impl Into<String>) -> Self {
+        self.idempotency_key = Some(value.into());
         self
     }
 }

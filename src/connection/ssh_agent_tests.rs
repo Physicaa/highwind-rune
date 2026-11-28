@@ -73,7 +73,7 @@ async fn ssh_agent_command_does_not_drop_connected_host_and_wakes_only_auth_fail
         let hello =
             serde_json::from_str::<Value>(ws.next().await.unwrap().unwrap().to_text().unwrap())
                 .unwrap();
-        assert_eq!(hello["api_revision"], 24);
+        assert_eq!(hello["api_revision"], transport::API_REVISION);
         ws.send(Message::Text(
             json!({
                 "type": "welcome",

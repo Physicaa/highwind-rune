@@ -44,6 +44,10 @@ fn trust_fails_closed() {
             Trust::Untrusted(Reason::Wrapped),
         ),
         (
+            json!({"trusted": true, "rule": "demo", "untrusted_reason": "extra_argument"}),
+            Trust::Untrusted(Reason::ExtraArgument),
+        ),
+        (
             json!({"trusted": true, "rule": "demo", "untrusted_reason": "new_reason"}),
             Trust::Untrusted(Reason::Unrecognised),
         ),
@@ -68,6 +72,32 @@ fn trust_fails_closed() {
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
         assert_eq!(parse(vec![record]).records[0].trust, expected);
+    }
+}
+
+#[test]
+fn source_is_metadata_and_neither_command_is_retained() {
+    let mut base = record();
+    base["trusted"] = json!(true);
+    base["rule"] = json!("demo");
+    let expected = parse(vec![base.clone()]);
+    assert_eq!(expected.records[0].source, Source::Reported);
+    for (source, expected_source) in [
+        (json!("detected"), Source::Detected),
+        (json!("future-source-sentinel"), Source::Unrecognised),
+        (json!(["future-source-sentinel"]), Source::Unrecognised),
+        (json!(null), Source::Unrecognised),
+    ] {
+        let mut record = base.clone();
+        record["source"] = source;
+        record["command"] = json!(["command-secret"]);
+        record["reported_command"] = json!({"malformed": "command-secret"});
+        let parsed = parse(vec![record]);
+        let mut expected = expected.clone();
+        expected.records[0].source = expected_source;
+        assert_eq!(parsed, expected);
+        let debug = format!("{parsed:?}");
+        assert!(!debug.contains("command-secret") && !debug.contains("future-source-sentinel"));
     }
 }
 
@@ -208,9 +238,14 @@ fn reason_wording_is_pinned() {
             "Started with a flag its trust rule does not list.",
         ),
         ("flag_value", "A flag's value does not fit its trust rule."),
+        ("word_excepted", "The trust rule excludes this subcommand."),
         (
             "flags_differ",
-            "The command's flags differ from the ones the program was started with.",
+            "The command's options do not match what the trust rule allows.",
+        ),
+        (
+            "extra_argument",
+            "Started with an argument its trust rule does not list.",
         ),
         (
             "dir_not_allowed",

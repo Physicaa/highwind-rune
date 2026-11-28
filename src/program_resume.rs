@@ -29,6 +29,7 @@ pub struct ResumeSummary {
     pub owner_name: String,
     pub cwd: Option<String>,
     pub reported_at: Option<SystemTime>,
+    pub source: Source,
     pub chosen: bool,
     pub trust: Trust,
 }
@@ -67,13 +68,34 @@ pub enum Trust {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum Source {
+    Reported,
+    Detected,
+    #[serde(other)]
+    Unrecognised,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Reported => "reported",
+            Self::Detected => "detected",
+            Self::Unrecognised => "recorded",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Reason {
     Wrapped,
     NoRule,
     ProgramDiffers,
     FlagNotListed,
     FlagValue,
+    WordExcepted,
     FlagsDiffer,
+    ExtraArgument,
     DirNotAllowed,
     LaunchUnreadable,
     ConfigIncomplete,
@@ -92,9 +114,9 @@ impl Reason {
             Self::ProgramDiffers => "The running program is not the one this command starts.",
             Self::FlagNotListed => "Started with a flag its trust rule does not list.",
             Self::FlagValue => "A flag's value does not fit its trust rule.",
-            Self::FlagsDiffer => {
-                "The command's flags differ from the ones the program was started with."
-            }
+            Self::WordExcepted => "The trust rule excludes this subcommand.",
+            Self::FlagsDiffer => "The command's options do not match what the trust rule allows.",
+            Self::ExtraArgument => "Started with an argument its trust rule does not list.",
             Self::DirNotAllowed => "Would start outside the folders its trust rule allows.",
             Self::LaunchUnreadable => "Rex could not read how the program was started.",
             Self::ConfigIncomplete => {
@@ -123,9 +145,12 @@ struct Records {
 
 #[derive(Deserialize)]
 struct WireRecord {
+    // Ignore both `command` and `reported_command`, regardless of their shape.
     owner: WireOwner,
     program: String,
     reported_at: String,
+    #[serde(default, deserialize_with = "read_source")]
+    source: Option<Source>,
     cwd: Option<String>,
     #[serde(default)]
     chosen: bool,
@@ -162,6 +187,16 @@ fn read_reason<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Reason>,
     } else {
         reason
     }))
+}
+
+fn read_source<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Source>, D::Error> {
+    let raw = <&RawValue>::deserialize(d)?;
+    // Only an absent source identifies a self-reported record on the wire.
+    let source = match serde_json::from_str::<Source>(raw.get()) {
+        Ok(Source::Detected) => Source::Detected,
+        _ => Source::Unrecognised,
+    };
+    Ok(Some(source))
 }
 
 fn read_records<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Records, D::Error> {
@@ -221,6 +256,7 @@ impl WireSnapshot {
                 };
                 ResumeSummary {
                     reported_at: time::timestamp(&record.reported_at),
+                    source: record.source.unwrap_or(Source::Reported),
                     owner_name: escape(&record.owner.name, MAX_NAME),
                     key: RecordKey {
                         pid: record.owner.pid,

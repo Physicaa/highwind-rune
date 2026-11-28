@@ -1,11 +1,11 @@
 //! Live worker probe for scripts/api-compat-private.py.
-//! Exercises down-negotiation across API revisions 0..=24 against a private disposable server.
+//! Exercises down-negotiation and creation keys against a private disposable server.
 use anyhow::{Context, Result, bail, ensure};
 use rex_rune::{
     connection::{HostCommand, HostConnection, HostModel, wait_for_hosts},
     layout, transport,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -49,6 +49,104 @@ fn frame_text(frame: &rex_rune::terminal::Frame) -> String {
     frame.selected_text(0, total - 1)
 }
 
+async fn destroy_fixture_session(control: &mut transport::Client, session: &Value) -> Result<()> {
+    let args = json!({"session_id": session});
+    control.call_raw("session.attach", args.clone()).await?;
+    control.call_raw("session.destroy", args).await?;
+    Ok(())
+}
+
+async fn verify_creation(endpoint: &str, revision: u32) -> Result<()> {
+    let mut control =
+        transport::control_with_max_revision(endpoint, None, "private creation fixture", revision)
+            .await?;
+    ensure!(control.welcome().api_revision == revision);
+    let supported = revision >= 26;
+    let layout = layout::shell_layout(None, None);
+    // Use the same key across methods and change the body on the repeat. A cached
+    // response is selected by principal, method and key, irrespective of the body.
+    let key = format!("compat-{revision}-{}", "é".repeat(59));
+    ensure!(key.len() == 128);
+    let create = json!({"idempotency_key": key, "initial_windows": [{"layout": layout}]});
+    let first = control.call_raw("session.create", create.clone()).await?;
+    let session = first["session_id"].as_str().context("created session ID")?;
+    let anchor = first["initial_windows"][0]["block_ids"][0]
+        .as_str()
+        .context("created anchor ID")?;
+    let mut repeat = create;
+    repeat["label"] = json!("second body");
+    let mut second_client =
+        transport::control_with_max_revision(endpoint, None, "private creation replay", revision)
+            .await?;
+    let second = second_client.call_raw("session.create", repeat).await?;
+    ensure!(
+        (first == second) == supported,
+        "session.create replay mismatch"
+    );
+    second_client.close().await?;
+    if !supported {
+        destroy_fixture_session(&mut control, &second["session_id"]).await?;
+    }
+    control
+        .call_raw("session.attach", json!({"session_id": session}))
+        .await?;
+
+    for (method, mut args) in [
+        ("session.new_window", json!({"layout": layout})),
+        (
+            "session.new_split",
+            json!({
+                "direction": "horizontal", "side": "after", "anchor_id": anchor, "layout": layout
+            }),
+        ),
+        (
+            "session.new_layer",
+            json!({
+                "bounds": {"x": 0.2, "y": 0.2, "w": 0.5, "h": 0.5}, "layout": layout
+            }),
+        ),
+        (
+            "session.new_block",
+            json!({"flavor": "com.superlogical.terminal.shell"}),
+        ),
+    ] {
+        args["session_id"] = json!(session);
+        args["idempotency_key"] = json!(key);
+        let first = control.call_raw(method, args.clone()).await?;
+        let second = control.call_raw(method, args).await?;
+        ensure!((first == second) == supported, "{method} replay mismatch");
+    }
+
+    if supported {
+        for bad in [json!(format!("{key}x")), json!(42)] {
+            let result = control
+                .call_raw("session.create", json!({"idempotency_key": bad}))
+                .await;
+            ensure!(
+                matches!(
+                    result,
+                    Err(rexrs::Error::Api(rexrs::ApiError::BadRequest { .. }))
+                ),
+                "expected bad_request for an invalid creation key"
+            );
+        }
+        for unset in [Value::Null, json!("")] {
+            let args = json!({"idempotency_key": unset});
+            let first = control.call_raw("session.create", args.clone()).await?;
+            let second = control.call_raw("session.create", args).await?;
+            ensure!(first != second, "an empty creation key deduplicated calls");
+            for created in [first, second] {
+                destroy_fixture_session(&mut control, &created["session_id"]).await?;
+            }
+        }
+    }
+    control
+        .call_raw("session.destroy", json!({"session_id": session}))
+        .await?;
+    control.close().await?;
+    Ok(())
+}
+
 fn pane_count(model: &HostModel, sid: &str) -> usize {
     model
         .views
@@ -86,8 +184,15 @@ fn main() -> Result<()> {
     let mode = args.next().context("mode required")?;
     ensure!(args.next().is_none(), "unexpected extra arguments");
 
-    let host =
-        HostConnection::spawn_with_max_revision(endpoint, None, None, None, true, None, pinned_rev);
+    let host = HostConnection::spawn_with_max_revision(
+        endpoint.clone(),
+        None,
+        None,
+        None,
+        true,
+        None,
+        pinned_rev,
+    );
     let (epoch, sid, block_id, initial_panes) = wait(&host, "ready session and terminals", |m| {
         if !m.connected {
             return None;
@@ -329,6 +434,12 @@ fn main() -> Result<()> {
         wait_for_hosts(Duration::from_secs(3)),
         "host worker did not stop cleanly"
     );
+    if mode == "bundled" && pinned_rev >= 24 {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(verify_creation(&endpoint, pinned_rev))?;
+    }
     println!("{summary}");
     Ok(())
 }

@@ -888,13 +888,21 @@ pub struct Record {
     /// starts where a new shell would.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// The time the report gave, as an RFC 3339 timestamp.
+    /// The time the report gave, as an RFC 3339 timestamp. For a detected record, the time the
+    /// terminal detected the program.
     pub reported_at: String,
+    /// Where the record came from. Left out when the program reported the record itself.
+    /// 'detected': the program never reported, and a trust rule with detect set named it while it
+    /// ran in the terminal's foreground. Rex built the command from the command line the program
+    /// was started with. Treat a value you don't know as a record that no report set, and show it
+    /// like any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// True for the one record a restart of the terminal would resume. Left out for the others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chosen: Option<bool>,
     /// True if Rex would run the command without asking the user first, because a trust rule names
-    /// it exactly. Left out for a record that isn't trusted.
+    /// the start of it. Left out for a record that isn't trusted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted: Option<bool>,
     /// The name of the rule that trusts the record, such as claude. Set only when trusted is true.
@@ -904,18 +912,32 @@ pub struct Record {
     /// bwrap, that running the command alone would leave out. 'no_rule': no trust rule names the
     /// command. 'program_differs': its process isn't the program the command starts.
     /// 'flag_not_listed': its process was started with a flag the rule doesn't list. 'flag_value':
-    /// a flag's values don't fit the rule. 'flags_differ': the command's flags aren't the ones its
-    /// process was started with. 'dir_not_allowed': the command would start outside the directories
-    /// the rule allows. 'launch_unreadable': the server couldn't read its process's command line.
-    /// 'config_incomplete': init.lua failed before it finished loading, so nothing is trusted.
-    /// Treat a value you don't know as not trusted, for a reason you can't name. Left out when
-    /// there is no reason to give.
+    /// a flag's values don't fit the rule. 'word_excepted': its process was started with a
+    /// subcommand, such as run in crush run, that the rule lists in except because it means there
+    /// is no interactive session. 'flags_differ': the command goes on after the part the rule
+    /// names, and the rule allows nothing there. 'extra_argument': a detected program's command
+    /// line has an argument that the rule doesn't name. 'dir_not_allowed': the command would start
+    /// outside the directories the rule allows. 'launch_unreadable': the server couldn't read its
+    /// process's command line. 'config_incomplete': init.lua failed before it finished loading, so
+    /// nothing is trusted. Treat a value you don't know as not trusted, for a reason you can't
+    /// name. Left out when there is no reason to give.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untrusted_reason: Option<String>,
     /// The command that starts the program again, as a list of arguments that begins with the
-    /// program. It can hold a secret, such as a token passed as a flag, so don't log it.
+    /// program. For a trusted record, it is the command a restart would run, which Rex builds from
+    /// the rule and the command line the process was started with. Otherwise it is the reported
+    /// command, or only the program's name for a detected record. It can hold a secret, such as a
+    /// token passed as a flag, so don't log it.
     #[serde(default, deserialize_with = "crate::api::nullable")]
     pub command: Vec<String>,
+    /// The command from the report, when it differs from command. Left out when they are the same.
+    /// It can hold a secret, so don't log it.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub reported_command: Vec<String>,
 }
 
 /// The result of [`ProgramResumeRecords`].

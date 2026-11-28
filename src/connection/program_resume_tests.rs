@@ -154,6 +154,7 @@ impl Mock {
         // Unlike the event, the read carries launch arguments, even if it arrives late.
         if let Some(record) = body["records"].get_mut(0) {
             record["command"] = json!([SENTINEL]);
+            record["reported_command"] = json!([SENTINEL]);
         }
         send(
             &mut self.ws,
@@ -201,6 +202,30 @@ impl Mock {
             view(id, revision, blocks),
         );
     }
+}
+
+#[tokio::test]
+async fn detected_event_wins_over_an_older_read_and_keeps_only_metadata() {
+    use crate::program_resume::{Reason, Source, Trust};
+
+    let mut mock = Mock::new(27, &[B1]).await;
+    mock.watch(Some(SESSION)).await;
+    let read = mock.request(SESSION, B1).await;
+    let mut body = snapshot("detected program");
+    body["reason"] = json!("detected");
+    body["records"][0]["source"] = json!("detected");
+    body["records"][0]["untrusted_reason"] = json!("extra_argument");
+    body["records"][0]["reported_command"] = json!([SENTINEL]);
+    mock.event(report(10, SESSION, B1, body)).await;
+    mock.send_response(&read, 9, snapshot("stale")).await;
+    mock.finish().await;
+    let model = mock.model();
+    assert!(model.activity.is_empty() && model.program_resume_reading.is_empty());
+    let row = &model.program_resume[B1].records[0];
+    assert_eq!(row.program, "detected program");
+    assert_eq!(row.source, Source::Detected);
+    assert_eq!(row.trust, Trust::Untrusted(Reason::ExtraArgument));
+    assert!(!format!("{row:?}").contains(SENTINEL));
 }
 
 #[tokio::test]

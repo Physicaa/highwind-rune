@@ -7,11 +7,10 @@ Vendored from `https://github.com/a10y/rexrs` at
 
 Local changes:
 
-- `codegen/help.json` and `version.json` capture Rex `0.1.0-snapshot.2670`,
-  commit `b070aae645f5cbfac65d65d031a8b712b2ebca36`, API revision 24. Both
+- `codegen/help.json` and `version.json` capture Rex `0.1.0-snapshot.2714`,
+  commit `165f3ad2b40cf9a11299bd2351530017b275a08b`, API revision 27. Both
   are verbatim outputs of `rex api list --json` and `server.version` on a
-  disposable server. The catalog was byte-identical to snapshot 2646, so
-  the generated files did not change. `python3 codegen/generate.py`
+  disposable server. `python3 codegen/generate.py`
   regenerates the committed types and example tests. The API additions since
   upstream are `session.bootstrap.data_tickets` (8), layer `state` and
   `session.set_layer_state` (9), the Tailscale `control_url` (10) and
@@ -24,18 +23,21 @@ Local changes:
   plus `client.undo_close`, and `tiled_zoomed_block_id` on `session::Window`.
   Revisions 22 through 24 add `session.transfer_window`, the filesystem
   block's upload and download methods, and `program_resume_records` with
-  `program_resume_changed`. Rex Rune's resume reader does not use the
-  generated response type.
+  `program_resume_changed`. Revisions 25 through 27 add Program Resume
+  `reported_command`, optional `idempotency_key` on the five session creation
+  methods, and Program Resume `source`, respectively. The program resume
+  schema documents `extra_argument` and `word_excepted` reasons. Rex Rune's
+  metadata reader does not use the generated response type.
   Because `com.superlogical.terminal.ports` shares its process object shape
   with `com.superlogical.terminal.process`, `generate.py` names that shared
   struct `terminal::PortsResponseProcess` instead of `terminal::Ancestor`
   (nothing in `rex-rune` references `Ancestor`). No upstream revision bump or
-  generator changes were needed. See `docs/server-api24.md`, `docs/server-api21.md`,
-  `docs/server-api13.md` and `docs/server-preview14.md` in the client
+  generator changes were needed. See `docs/server-api27.md`, `docs/server-api24.md`,
+  `docs/server-api21.md`, `docs/server-api13.md` and `docs/server-preview14.md` in the client
   repository for the comparisons.
 - `ClientBuilder::api_revisions(min..=max)` passes an explicit supported range
   to HELLO. The SDK default still advertises only its generated revision.
-  Rex Rune advertises 0-24, validates WELCOME and keeps per-feature revision
+  Rex Rune advertises 0-27, validates WELCOME and keeps per-feature revision
   gates (stop server on 4, bundled bootstrap tickets on 8, uploads on 11, SSH setup on 12, floating layers and downloads on 13).
 - A focused negotiation test accompanies the builder change.
 - Hand-written `tests/listeners.rs` covers the optional listener metadata in
@@ -49,6 +51,8 @@ Local changes:
   `client.undo_close` responses, minimal and full `focus_history.reverse`
   responses, and `com.superlogical.terminal.ports` responses with unknown
   `status` values and optional `pid`.
+- `tests/snapshot_2714.rs` covers optional creation keys and both current and
+  legacy Program Resume records.
 - The generator preserves `attach_session_ids` as `Option<Vec<String>>`:
   omitting it selects a default session, while an explicit `[]` attaches none.
   A serialization test covers this distinction.

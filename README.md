@@ -72,8 +72,9 @@ client, launcher and icons, never the `rex` server.
   bind address. Ctrl+Enter (Cmd+Enter on macOS) opens supported ports on Unix-socket
   hosts or copies an `ssh -L` command for SSH hosts.
   [Scope and limits](docs/parity-2026-11/listening-ports.md#slice-2-ui).
-- **Program resume.** **Show program resume…** in Commands lists reported
-  programs by pane (API 24); the pane menu puts that pane first. On Rex snapshot
+- **Program resume.** **Show program resume…** in Commands lists resume
+  records by pane (API 24+), including the detected source on API 27;
+  the pane menu puts that pane first. On Rex snapshot
   2670 with restore enabled, the server resumes trusted chosen programs after
   restart. Rex Rune shows metadata and trust reasons, never launch arguments.
   [Scope and limits](docs/parity-2026-11/program-resume.md).
@@ -226,10 +227,10 @@ details are in [Building and
 development](docs/building.md#vendored-dependencies).
 
 Thanks to [Superlogical Rex](https://www.superlogical.com/rex) for the server
-and protocol this client follows (API revision 24, with revisions 0-23 also
+and protocol this client follows (API revision 27, with revisions 0-26 also
 supported), and to [m4nik1/rex-linux-client](https://github.com/m4nik1/rex-linux-client)
 and [noahdunnagan/rmx](https://github.com/noahdunnagan/rmx) for protocol work
 that served as references.
 
-See [the API 24 compatibility record](docs/server-api24.md) for the tested
-Rex snapshots and their restart behavior.
+See [the API compatibility record](docs/server-api27.md) for the tested Rex
+snapshots and their wire behavior.

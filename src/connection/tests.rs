@@ -211,7 +211,7 @@ async fn send(ws: &mut WebSocketStream<TcpStream>, value: Value) {
 
 async fn welcome(ws: &mut WebSocketStream<TcpStream>, revision: u32) -> Value {
     let hello = recv(ws).await;
-    assert_eq!(hello["api_revision"], 24);
+    assert_eq!(hello["api_revision"], transport::API_REVISION);
     assert_eq!(hello["api_min_revision"], 0);
     send(ws, json!({"type":"welcome", "protocol":"rex.control.v1", "api_revision":revision,
         "limits":{"max_message_bytes":65536}, "client":{"id":"client:test", "reconnect_token":"test-token"}})).await;
@@ -289,7 +289,7 @@ async fn bootstrap_is_first_and_newer_pre_response_events_survive() {
 
 #[tokio::test]
 async fn unsupported_negotiated_revision_is_rejected() {
-    for revision in [25, 99] {
+    for revision in [transport::API_REVISION + 1, 99] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -299,7 +299,10 @@ async fn unsupported_negotiated_revision_is_rejected() {
         let error = transport::control(&endpoint, None).await.err().unwrap();
         assert_eq!(
             error.to_string(),
-            format!("Rex negotiated API revision {revision}; this client supports 0–24")
+            format!(
+                "Rex negotiated API revision {revision}; this client supports 0–{}",
+                transport::API_REVISION
+            )
         );
         server.await.unwrap();
     }
@@ -331,7 +334,7 @@ async fn unsupported_negotiated_revision_is_rejected() {
 
 #[tokio::test]
 async fn supported_revisions_negotiate() {
-    for revision in 0..=24 {
+    for revision in 0..=transport::API_REVISION {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -341,6 +344,69 @@ async fn supported_revisions_negotiate() {
         });
         let control = transport::control(&endpoint, None).await.unwrap();
         assert_eq!(control.welcome().api_revision, revision);
+        control.close().await.unwrap();
+        server.await.unwrap();
+    }
+}
+
+const CREATION_METHODS: [&str; 5] = [
+    "session.create",
+    "session.new_window",
+    "session.new_split",
+    "session.new_layer",
+    "session.new_block",
+];
+
+#[test]
+fn creation_keys_preserve_caller_keys_only_on_supported_revisions() {
+    for method in CREATION_METHODS {
+        for revision in 0..=transport::API_REVISION {
+            let original = json!({"idempotency_key": "caller", "label": "fixture"});
+            let mut payload = original.clone();
+            prepare_creation_request(revision, method, &mut payload).unwrap();
+            if revision < 26 {
+                assert_eq!(payload, json!({"label": "fixture"}));
+            } else {
+                assert_eq!(payload, original);
+            }
+        }
+    }
+    let mut payload = json!({"label": "fixture"});
+    prepare_creation_request(transport::API_REVISION, "session.set_label", &mut payload).unwrap();
+    assert_eq!(payload, json!({"label": "fixture"}));
+}
+
+#[tokio::test]
+async fn creation_requests_send_distinct_keys_from_revision_26() {
+    for revision in [24, 25, 26, 27] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut ws = accept(&listener, "rex.control.v1").await;
+            welcome(&mut ws, revision).await;
+            let mut keys = HashSet::new();
+            for method in CREATION_METHODS.into_iter().chain(CREATION_METHODS) {
+                let req = recv(&mut ws).await;
+                assert_eq!(req["method"], method);
+                assert_eq!(req["payload"]["label"], "fixture");
+                if revision >= 26 {
+                    let key = req["payload"]["idempotency_key"].as_str().unwrap();
+                    assert_eq!(key.len(), 22);
+                    assert!(keys.insert(key.to_owned()));
+                } else {
+                    assert!(req["payload"].get("idempotency_key").is_none());
+                }
+                reply(&mut ws, &req, 1, json!({"created": method})).await;
+            }
+            assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+        });
+        let mut control = transport::control(&endpoint, None).await.unwrap();
+        for method in CREATION_METHODS.into_iter().chain(CREATION_METHODS) {
+            let result = request(&mut control, method, json!({"label": "fixture"}))
+                .await
+                .unwrap();
+            assert_eq!(result["created"], method);
+        }
         control.close().await.unwrap();
         server.await.unwrap();
     }
