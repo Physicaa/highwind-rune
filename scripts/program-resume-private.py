@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check Program Resume with disposable Linux Rex servers, never the default socket.
 
-Usage: program-resume-private.py <program_resume_probe> <snapshot 2670 rex> [<API-21 rex>]
+Usage: program-resume-private.py <program_resume_probe> <API-24+ rex> [<API-21 rex>]
 Requires Python websockets >= 15, Bash and a C compiler. Build the probe with
 cargo build --locked --no-default-features --example program_resume_probe.
 All state, sockets, report fixtures and logs live under a private directory
@@ -28,6 +28,8 @@ TERM = "com.superlogical.terminal"
 READ = f"{TERM}.program_resume_records"
 EVENT = "program_resume_changed"
 UUID = "01234567-89ab-4def-8123-456789abcdef"
+FIXTURE_ARG = "--resume-fixture-argument"
+FIXTURE_EXTRA_ARG = "fixture-extra-argument"
 
 STAND_IN = r"""
 #include <stdlib.h>
@@ -135,6 +137,8 @@ def stop(proc):
 def metadata_only(obj):
     # The stand-ins have no secrets. Still, don't retain or print argument arrays.
     obj.pop("command", None)
+    if "reported_command" in obj:
+        obj["reported_command"] = True  # Keep only the field-presence check.
     return obj
 
 
@@ -306,6 +310,10 @@ class Fixture:
                                 initial_windows=[{"layout": {"block": shell}}] * count)
         return response["session_id"], [w["block_ids"][0] for w in response["initial_windows"]]
 
+    def wait_for_shell(self, control, sid, bid):
+        wait(lambda: control.terminal("format", sid, bid, format="text")["content"],
+             "fixture shell prompt did not appear")
+
     def reporters(self):
         bindir = self.root / "bin"
         bindir.mkdir()
@@ -340,7 +348,10 @@ def worker(probe, fixture, sid, maximum):
             assert ready, "worker did not report its model"
             line = proc.stdout.readline()
             assert line, "worker exited without reporting its model"
-            assert '"command"' not in line, "unexpected launch arguments in worker output"
+            assert not any(
+                marker in line
+                for marker in ('"command"', '"reported_command"', FIXTURE_ARG, FIXTURE_EXTRA_ARG)
+            ), "unexpected launch arguments in worker output"
             return json.loads(line)
 
         def run(operation):
@@ -384,6 +395,8 @@ def verify_live(probe, fixture):
         sid, blocks = fixture.create(control, 2)
         good, other = blocks
         control.attach(stack, sid, blocks)
+        for block in blocks:
+            fixture.wait_for_shell(control, sid, block)
         initial, run = stack.enter_context(worker(probe, fixture, sid, 24))
         assert initial["api_revision"] == 24 and initial["snapshots"] == {}
         assert run("snapshot")["snapshots"] == {}
@@ -477,6 +490,65 @@ def verify_live(probe, fixture):
         run("close")
         print("PASS [5] ancestor is chosen with two records in the same terminal", flush=True)
 
+
+def verify_new_metadata(probe, fixture):
+    fixture.reporters()
+    fixture.config.write_text(
+        'rex.set("resume.trust.unlisted", { command = {"unlisted"},'
+        f' flags = {{["{FIXTURE_ARG}"] = "drop"}}, detect = true }})\n'
+    )
+    fixture.launch(restore=True)
+    with ExitStack() as stack:
+        check = Control(stack, fixture.sock, 24)
+        revision = check.call("server.version")["api_revision"]
+        if revision < 27:
+            print(
+                f"SKIP [8] detected metadata needs API 27 (server supports API {revision})",
+                flush=True,
+            )
+            return
+        control = Control(stack, fixture.sock, 27)
+        sid, (detected, reported) = fixture.create(control, 2)
+        control.attach(stack, sid, (detected, reported))
+        for block in (detected, reported):
+            fixture.wait_for_shell(control, sid, block)
+        initial, run = stack.enter_context(worker(probe, fixture, sid, 27))
+        assert initial["api_revision"] == 27 and initial["snapshots"] == {}
+
+        control.write(sid, detected, f"unlisted {FIXTURE_EXTRA_ARG}\n")
+        record, = control.changed(detected, "detected")
+        assert record.get("source") == "detected"
+        assert record.get("untrusted_reason") == "extra_argument" and not record.get("chosen")
+        wait_rows(run, detected, lambda rows: len(rows) == 1 and rows[0]["source"] == "detected"
+                  and rows[0]["verdict"] == {"trusted": False, "reason": "ExtraArgument"},
+                  "worker did not apply the detected event")
+
+        fixture.start_reporter(control, sid, reported, "unlisted", FIXTURE_ARG)
+        record, = control.changed(reported, "report")
+        assert record.get("trusted") and "source" not in record and "reported_command" not in record
+        for revision in (24, 25, 26, 27):
+            with ExitStack() as observer:
+                wire = Control(observer, fixture.sock, revision)
+                wire.call("session.attach", session_id=sid)
+                record, = wire.records(sid, detected)
+                assert ("source" in record) == (revision >= 27)
+                record, = wire.records(sid, reported)
+                assert record.get("trusted") and ("reported_command" in record) == (revision >= 25)
+
+        reads = fixture.read_count()
+        run("watch")
+
+        def finished():
+            model = run("snapshot")
+            return model if not model["reading"] else None
+
+        model = wait(finished, "worker did not finish the API 27 reads")
+        assert fixture.read_count() == reads + 2
+        assert rows(model, reported)[0]["source"] == "reported"
+        assert rows(model, reported)[0]["verdict"] == {"trusted": True, "rule": "unlisted"}
+        print("PASS [8] detected events, extra_argument and API 25/27 metadata gates", flush=True)
+
+
 def verify_restart(fixture):
     bindir = fixture.root / "bin"
     bindir.mkdir()
@@ -496,6 +568,8 @@ def verify_restart(fixture):
         control = Control(stack, fixture.sock, 24)
         sid, (good, other) = fixture.create(control, 2)
         control.attach(stack, sid, (good, other))
+        for block in (good, other):
+            fixture.wait_for_shell(control, sid, block)
         control.write(sid, good, "claude\n")
         trusted, = control.changed(good, "report")
         assert trusted.get("chosen") and trusted.get("trusted") and trusted.get("rule") == "claude", (
@@ -589,6 +663,12 @@ def main():
         fixture = Fixture(Path(work), rex24)
         try:
             verify_restart(fixture)
+        finally:
+            fixture.stop()
+    with tempfile.TemporaryDirectory(prefix="rex-resume-metadata-", dir=base) as work:
+        fixture = Fixture(Path(work), rex24)
+        try:
+            verify_new_metadata(probe, fixture)
         finally:
             fixture.stop()
 

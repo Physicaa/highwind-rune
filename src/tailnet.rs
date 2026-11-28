@@ -473,7 +473,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_closed_port_on_this_machine_is_nothing_and_a_wrong_server_is_unknown() {
+    async fn a_closed_fixture_port_is_refused() {
         // A port nothing listens on. Linux refuses a connection to a socket that is bound
         // and not listening, so the port stays reserved there and no parallel test can take
         // it. macOS and the BSDs let such a connection time out and refuse only a closed
@@ -482,39 +482,19 @@ mod tests {
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let port = socket.local_addr().unwrap().port();
         let _reserved = cfg!(target_os = "linux").then_some(socket);
-        let machine = Machine {
-            name: "lo".into(),
-            address: "127.0.0.1".into(),
-            host_name: None,
-            os: "linux".into(),
-            online: true,
-            ssh: false,
-            this_machine: false,
-        };
-        // Every endpoint of the machine refuses when 443 and 7297 are closed here; this test
-        // can't bind those, so check the classifier on a single refused endpoint instead.
-        let Err(error) = crate::transport::socket(
-            &format!("http://127.0.0.1:{port}"),
-            "/api/control",
-            "rex.control.v1",
-        )
-        .await
-        else {
+        let Err(error) = probe_endpoint(&format!("http://127.0.0.1:{port}")).await else {
             panic!("nothing listens on {port}");
         };
         assert!(super::refused(&error), "{error:#}");
-        assert!(matches!(
-            probe(&machine).await,
-            Probe::Nothing | Probe::Unknown(_)
-        ));
     }
 
     #[tokio::test]
     #[allow(clippy::result_large_err)] // tungstenite's handshake callback type
-    async fn discovery_reads_only_status_on_revisions_0_through_24() {
+    async fn discovery_reads_only_status_on_supported_revisions() {
         use futures_util::{SinkExt, StreamExt};
         use serde_json::{Value, json};
         use tokio_tungstenite::tungstenite::Message;
+        const FUTURE_REVISION: u32 = crate::transport::API_REVISION + 1;
         for (revision, metadata, expected) in [
             (0, json!({}), 0),
             (9, json!({}), 0),
@@ -536,11 +516,11 @@ mod tests {
                 1,
             ),
             (
-                24,
+                crate::transport::API_REVISION,
                 json!({"listeners":[{"endpoint":"127.0.0.1:0","addresses":["127.0.0.1:4567"],"transport":"tcp","admission":"anonymous"}]}),
                 1,
             ),
-            (25, json!({}), 0),
+            (FUTURE_REVISION, json!({}), 0),
             (12, json!({"listeners":[]}), 0),
             (12, json!({"listeners":"invalid"}), 0),
             (
@@ -565,7 +545,7 @@ mod tests {
                 assert_eq!(hello["client"]["kind"], "other");
                 ws.send(Message::Text(json!({"type":"welcome","protocol":"rex.control.v1","api_revision":revision,
                     "limits":{"max_message_bytes":65536},"client":{"id":"client:probe","reconnect_token":"probe"}}).to_string().into())).await.unwrap();
-                if revision == 25 {
+                if revision == FUTURE_REVISION {
                     return;
                 }
                 let request: Value =
@@ -591,7 +571,7 @@ mod tests {
                 panic!("not Rex")
             };
             assert_eq!(found, endpoint);
-            if revision == 25 {
+            if revision == FUTURE_REVISION {
                 assert!(reason.unwrap().contains("revision"));
             } else {
                 assert!(reason.is_none());

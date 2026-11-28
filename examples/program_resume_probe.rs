@@ -56,6 +56,7 @@ fn summary(model: &HostModel) -> Value {
                     };
                     json!({"pid": record.key.pid, "program": record.program,
                            "owner_name": record.owner_name, "cwd": record.cwd,
+                           "source": record.source.label(),
                            "chosen": record.chosen, "verdict": verdict})
                 })
                 .collect();

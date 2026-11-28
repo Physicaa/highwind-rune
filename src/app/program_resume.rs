@@ -9,14 +9,14 @@ use super::{
 use rex_rune::{
     connection::{HostCommand, HostModel, activity},
     ports::HostLocality,
-    program_resume::{MIN_API_REVISION, ResumeSummary, Trust},
+    program_resume::{MIN_API_REVISION, ResumeSummary, Source, Trust},
 };
 use rexrs::api::session::LayerBlock;
 use rune::{El, col, row, text};
 use std::{borrow::Cow, time::SystemTime};
 
 pub const ACTION: &str = "client.program_resume";
-const EMPTY: &str = "No program in this session has reported how to resume.";
+const EMPTY: &str = "No programs in this session have resume records.";
 const FOOTER: &str =
     "Trusted chosen programs resume after a server restart; others return to a shell.";
 
@@ -331,6 +331,7 @@ fn present(record: &ResumeSummary, now: SystemTime) -> (String, String, Presenta
         Trust::Untrusted(reason) => ("Won't resume", reason.explain().into()),
     };
     let cwd = record.cwd.as_ref().filter(|cwd| !cwd.is_empty()).cloned();
+    let source = record.source.label();
     let pid = format!("pid {}", record.key.pid);
     let age_and_pid = if let Some(age) = record
         .reported_at
@@ -338,17 +339,19 @@ fn present(record: &ResumeSummary, now: SystemTime) -> (String, String, Presenta
     {
         let seconds = age.as_secs();
         let age: String = if seconds < 60 {
-            "reported now".into()
+            format!("{source} now")
         } else if seconds < 3600 {
-            format!("reported {}m ago", seconds / 60)
+            format!("{source} {}m ago", seconds / 60)
         } else if seconds < 86400 {
-            format!("reported {}h ago", seconds / 3600)
+            format!("{source} {}h ago", seconds / 3600)
         } else {
-            format!("reported {}d ago", seconds / 86400)
+            format!("{source} {}d ago", seconds / 86400)
         };
         format!("{age} · {pid}")
-    } else {
+    } else if record.source == Source::Reported {
         pid
+    } else {
+        format!("{source} · {pid}")
     };
     let detail = cwd.as_ref().map_or_else(
         || age_and_pid.clone(),

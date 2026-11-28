@@ -1,15 +1,15 @@
 # Program resume
 
 **Show program resume…** in Commands opens a read-only list of the current
-session's reported programs. The pane menu's **Program resume…** puts that
-pane's records first; the menu itself shows only a cached chosen name, when
-one is already known. `client.program_resume` is unbound, available in
+session's resume records, including server-detected programs. The pane menu's
+**Program resume…** puts that pane's records first; the menu itself shows only
+a cached chosen name, when one is already known. `client.program_resume` is unbound, available in
 Settings → Shortcuts, and local-only. Hosts below API 24 cannot open the list.
 
 The view uses the existing 460 pt filter popup. It groups by pane and preserves
 the server's record order inside each group. The primary line names the
-program and verdict; the second line shows the folder, report age, PID and
-trust rule or reason. Verdicts use secondary text without an icon or alert.
+program and verdict; the second line shows the folder, record age and source,
+PID and trust rule or reason. Verdicts use secondary text without an icon or alert.
 Keyboard selection follows the same record across live reordering.
 
 The client reads on open and listens for updates while the popup is open. It
@@ -22,8 +22,9 @@ Rex owns persistence and execution. Rex Rune uses only escaped metadata and
 does not show, store, copy, type or run launch arguments. Enter and row clicks
 do not activate anything, and the popup does not send input to the terminal.
 No pane cue, Activity entry, notification, sound, toolbar badge or setting
-is added. See [the API record](../server-api24.md) for the difference between
-snapshots 2646 and 2670.
+is added. See [API 24 compatibility](../server-api24.md) for the difference
+between snapshots 2646 and 2670 and [API 27 compatibility](../server-api27.md)
+for the detected source and other changes on snapshot 2714.
 
 ## Verification
 

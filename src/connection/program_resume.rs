@@ -275,7 +275,8 @@ pub(super) fn apply_event(
     if !has_block(&model, session, block) {
         return;
     }
-    // The server sends only metadata in events. Use the same typed parser as for replies.
+    // All change reasons (including detection) replace the snapshot. The typed
+    // parser discards command fields even if a server includes them in an event.
     let Some(snapshot) = serde_json::to_string(body)
         .ok()
         .and_then(|text| ResumeSnapshot::decode_metadata(&text))
@@ -384,7 +385,7 @@ mod tests {
         let reply = json!({
             "seq": 1, "payload": {"records": [{
                 "owner": {"pid": 1}, "program": "demo", "reported_at": "2026-11-25T22:31:01Z",
-                "command": [SENTINEL]
+                "command": [SENTINEL], "reported_command": [SENTINEL]
             }]}
         });
         let outcome = decode_reply(&reply.to_string());
