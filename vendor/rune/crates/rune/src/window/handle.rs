@@ -131,10 +131,10 @@ impl WindowHandle {
         }
         #[cfg(target_arch = "wasm32")]
         {
+            // The web host binds no route, so `Unbound` is the only variant here.
             let mut route = self.native.route.lock().unwrap();
-            if let Route::Unbound { queued } = &mut *route {
-                queued.push(Box::new(request));
-            }
+            let Route::Unbound { queued } = &mut *route;
+            queued.push(Box::new(request));
         }
     }
 
@@ -323,6 +323,49 @@ impl WindowHandle {
     /// ```
     pub fn set_resize_anchor(&self, anchor: crate::ResizeAnchor) {
         self.send(move |slot| WakeEvent::ResizeAnchor(slot, anchor));
+    }
+    /// Updates this window's minimum and maximum content sizes in logical points while it runs
+    /// ([`Tx::set_window_size_limits`](crate::Tx::set_window_size_limits) from outside a handler).
+    ///
+    /// Passing `None` (or non-positive / non-finite axes) for `min` removes the minimum floor;
+    /// passing `None` (or a non-positive / non-finite axis) for `max` removes the maximum cap.
+    /// When `min` exceeds `max` on an axis, `min` clamps to `max`. Requests are delivered in
+    /// order, so a [`Self::resize`] or [`Self::resize_instant`] called next sees the new limits.
+    /// Retained across native window recreation; ignored on web.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("device", AppSpec::new("Device", (420.0, 560.0), || (), |_, _| el()))
+    ///     .on_created(|handle| {
+    ///         handle.set_size_limits(Some((200.0, 240.0)), None);
+    ///         handle.resize((200.0, 240.0));
+    ///     });
+    /// let _ = spec;
+    /// ```
+    pub fn set_size_limits(&self, min: Option<(f32, f32)>, max: Option<(f32, f32)>) {
+        let limits = crate::window::spec::WindowSizeLimits::new(min, max);
+        self.send(move |slot| WakeEvent::SizeLimits(slot, limits));
+    }
+    /// Constrains this window's content area to `ratio = Some((width, height))` during user
+    /// edge/corner resizes, or clears the constraint with `None` (or any non-positive /
+    /// non-finite ratio). Retained across native window recreation.
+    ///
+    /// Enforced on macOS (`NSWindow.contentAspectRatio`), Windows (`WM_SIZING` content-area
+    /// adjustment, composing with `min_size`/`max_size`), and X11 (`WM_NORMAL_HINTS` `PAspect`).
+    /// Safe to call from any thread; requests made before the window starts apply once it does.
+    /// Ignored on Wayland, iOS, Android, web, and headless runs.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("device", AppSpec::new("Device", (360.0, 780.0), || (), |_, _| el()))
+    ///     .on_created(|handle| handle.set_aspect_ratio(Some((9.0, 19.5))));
+    /// let _ = spec;
+    /// ```
+    pub fn set_aspect_ratio(&self, ratio: Option<(f32, f32)>) {
+        let ratio = crate::window::spec::sanitize_aspect_ratio(ratio);
+        self.send(move |slot| WakeEvent::AspectRatio(slot, ratio));
     }
     /// [`crate::Tx::resize_window`] from outside a handler, on `tok::motion::DEFAULT`.
     pub fn resize(&self, size: (f32, f32)) {

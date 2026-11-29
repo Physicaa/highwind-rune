@@ -33,6 +33,7 @@ pub(in crate::runtime) struct LivePlaceholder {
 pub(crate) struct NodeCold {
     pub trace_name: Option<&'static str>,
     pub trace_namespace: Option<(&'static str, &'static str)>,
+    pub(super) ride_bottom: Option<f32>,
     pub label: Option<std::borrow::Cow<'static, str>>,
     pub(super) live: Vec<crate::live::Bound>,
     /// The run a cell measures and draws from (see `El::advance_in`).
@@ -75,6 +76,8 @@ pub(crate) struct NodeCold {
     pub(super) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
     /// `El::help`.
     pub(crate) help: Option<String>,
+    /// Per-keycap icons for `El::help_keys`.
+    pub(crate) help_icons: Vec<(u32, crate::el::HelpKeyIcon)>,
     /// `El::help_when_truncated`.
     pub(crate) help_cut: bool,
     /// `El::help_side`.
@@ -91,6 +94,7 @@ impl crate::cold::Empty for NodeCold {
     const EMPTY: &'static Self = &NodeCold {
         trace_name: None,
         trace_namespace: None,
+        ride_bottom: None,
         label: None,
         live: Vec::new(),
         run_layout: None,
@@ -120,6 +124,7 @@ impl crate::cold::Empty for NodeCold {
         aspect_fit: None,
         material: None,
         help: None,
+        help_icons: Vec::new(),
         help_cut: false,
         help_side: None,
         help_open: false,
@@ -380,6 +385,9 @@ pub(crate) struct ScrollState {
     pub(super) far_from_bottom: Option<bool>,
     /// Whether the last frame drew the content's bottom on the viewport's (see `stuck_offset`).
     pub(super) held: bool,
+    /// Content shrank out from under a reader who had scrolled up, clamping them to its new
+    /// end: they stay there without following it until a hand or a glide moves them.
+    pub(super) let_down: bool,
     /// The horizontal offset the last frame drew the content at, in points.
     pub(crate) drawn_x: f32,
     /// Where it drew the vertical offset, and the pinned end's hold (`scroll_drawn`).
@@ -569,6 +577,10 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) node_index: NodeIndex,
     /// The node ids the last build indexed its scratch by.
     pub(in crate::runtime) built_ids: Vec<NodeId>,
+    /// Bumped whenever `nodes` may be replaced or renumbered, and its value at the last build:
+    /// equal, `built_ids` still names `nodes` without comparing them.
+    nodes_gen: u64,
+    built_nodes_gen: u64,
     /// The last commit's node buffer, emptied, for the next flatten to fill: an app of a few
     /// thousand elements otherwise maps and faults in megabytes every commit.
     pub(in crate::runtime) spare_nodes: Vec<Node>,
@@ -588,6 +600,8 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) fade_stops: [f32; 2],
     /// Incremented on each `build()`, for invalidating cached hover snapshots.
     pub(in crate::runtime) build_gen: u64,
+    /// The nodes each frame's scans visit (`node_lists.rs`).
+    pub(in crate::runtime) lists: super::node_lists::KeptLists,
 }
 
 impl TreeState {
@@ -616,6 +630,8 @@ impl TreeState {
             path_ids: HashMap::default(),
             spare_nodes: Vec::new(),
             built_ids: Vec::new(),
+            nodes_gen: 0,
+            built_nodes_gen: u64::MAX,
             aspect_snap: Vec::new(),
             next_id: 1,
             app_root: 0,
@@ -623,6 +639,7 @@ impl TreeState {
             key_index: Default::default(),
             fade_stops: [0.0; 2],
             build_gen: 0,
+            lists: Default::default(),
         }
     }
 
@@ -687,8 +704,42 @@ impl TreeState {
     /// `self.nodes` changed without a commit: kept per-node answers no longer hold.
     #[inline]
     pub(super) fn nodes_replaced(&mut self) {
+        self.nodes_changed();
         self.key_index.forget();
         self.exit_mask.forget();
+        self.lists.forget();
+    }
+
+    /// `nodes` may be replaced or their ids renumbered.
+    #[inline]
+    pub(in crate::runtime) fn nodes_changed(&mut self) {
+        self.nodes_gen = self.nodes_gen.wrapping_add(1);
+    }
+
+    /// Bumped by [`Self::nodes_changed`]: unchanged, `nodes` are the nodes they were.
+    #[inline]
+    pub(in crate::runtime) fn nodes_gen(&self) -> u64 {
+        self.nodes_gen
+    }
+
+    /// Whether `nodes` are the nodes the last build indexed its scratch by.
+    #[inline]
+    pub(in crate::runtime) fn built_matches(&self) -> bool {
+        let same = || self.nodes.iter().map(|n| n.id).eq(self.built_ids.iter().copied());
+        if self.nodes_gen == self.built_nodes_gen {
+            debug_assert!(same(), "nodes changed since the build without `nodes_changed`");
+            return true;
+        }
+        same()
+    }
+
+    /// A build indexed its scratch by `nodes`.
+    #[inline]
+    pub(in crate::runtime) fn note_built(&mut self) {
+        if self.nodes_gen == self.built_nodes_gen { return; }
+        self.built_ids.clear();
+        self.built_ids.extend(self.nodes.iter().map(|n| n.id));
+        self.built_nodes_gen = self.nodes_gen;
     }
 
     #[inline]

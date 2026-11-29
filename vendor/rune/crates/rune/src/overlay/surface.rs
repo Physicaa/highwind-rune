@@ -248,6 +248,7 @@ impl OverlayCore {
         let (w, h) = ((self.at.size.0 * scale).round() as u32, (self.at.size.1 * scale).round() as u32);
         let srgb_blend = app.rt().srgb_blend();
         let wide_color = self.wide_color;
+        let vsync = self.vsync;
         let prewarm_effects = self.prewarm_effects;
         let frame_latency = crate::window::frame_latency(self.frame_latency);
         // Layer-shell overlays gate every present on `wl_surface.frame` (`layer.request_frame()`
@@ -261,7 +262,7 @@ impl OverlayCore {
         };
         let make_surface = |instance: &wgpu::Instance| make(instance).ok_or_else(|| "could not create its GPU surface".to_owned());
         let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, existing: Option<Renderer>| -> Result<_, crate::render::SurfaceSetupError> {
-            let (mut config, translucent) = crate::window::surface_config_with(surface, &gpu.adapter, (w, h), srgb_blend, frame_callback_paced, wide_color, false)
+            let (mut config, translucent) = crate::window::surface_config_with(surface, &gpu.adapter, (w, h), srgb_blend, frame_callback_paced, wide_color, vsync)
                 .ok_or_else(|| crate::render::SurfaceSetupError::unsupported("the GPU adapter can't present to this overlay"))?;
             config.desired_maximum_frame_latency = frame_latency;
             let info = gpu.adapter.get_info();
@@ -284,7 +285,7 @@ impl OverlayCore {
             crate::window::configure_checked(surface, gpu, &config)
                 .map_err(|error| crate::render::SurfaceSetupError::from_configure(&prefix, error))?;
             let effective_srgb_blend = if crate::window::is_wide_color_config(&config) { false } else { srgb_blend };
-            let target_format = if effective_srgb_blend { config.format.remove_srgb_suffix() } else { config.format };
+            let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
             let mut renderer = match existing {
                 Some(mut renderer) => {
                     renderer.try_set_format(&gpu.device, target_format).map_err(crate::render::SurfaceSetupError::from_shader)?;
@@ -349,7 +350,7 @@ impl OverlayCore {
                             self.fail(app, err.message);
                             return None;
                         }
-                        let instance = gpu.instance.clone();
+                        let instance = Gpu::current_instance_or(gpu.instance.clone(), features);
                         let first_info = gpu.adapter.get_info();
                         let excluded = Gpu::candidate_info(0, &gpu.adapter, Some(&surface));
                         drop((surface, gpu));
@@ -435,7 +436,7 @@ impl OverlayCore {
         }
         #[cfg(target_os = "macos")]
         crate::platform::macos::pin_contents_top_left(&surface, self.macos_color_space, wide_active);
-        let target_format = if rt.srgb_blend() { config.format.remove_srgb_suffix() } else { config.format };
+        let target_format = crate::window::blend_target(config.format, rt.srgb_blend());
         crate::window::rebuild_renderer_core(&gpu.device, &mut renderer, target_format, rt);
         self.renderer = Some(renderer);
         if !reused_renderer {
@@ -448,7 +449,6 @@ impl OverlayCore {
             .then(|| crate::render::surface_alpha::AlphaSurface::new(&gpu.device, target_format, (config.width, config.height)));
         rt.transparent = true;
         rt.set_renderer_kind(crate::RendererKind::Gpu);
-        rt.images.set_backing(crate::pixels::Backing::Gpu);
         rt.set_viewport(self.at.size, scale);
         #[cfg(target_os = "macos")]
         let pacing = self.frame_wake.clone().and_then(|wake| {
@@ -507,6 +507,11 @@ impl OverlayCore {
             return;
         }
         live.scale = scale;
+        for effect in crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Release) {
+            match effect {
+                crate::window::FrameHoldEffect::RequestRedraw => self.dirty = true,
+            }
+        }
         let max_dim = gpu.device.limits().max_texture_dimension_2d;
         (live.config.width, live.config.height) = overlay_rescale_size(self.at.size, scale, max_dim);
         live.settle();
@@ -546,6 +551,7 @@ pub(crate) fn overlay_rescale_size(size: (f32, f32), scale: f32, max_dim: u32) -
 
 impl Drop for OverlayCore {
     fn drop(&mut self) {
+        self.gpu_loss_wake = None;
         self.prepare_clean_gpu_drop();
         self.close_tokens();
         self.clear_screen_transform();

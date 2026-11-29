@@ -206,7 +206,7 @@ impl types::TreeState {
     /// adapters should use this alongside [`Runtime::elements`] to report protected content.
     /// Unknown paths (including synthetic flight/link paths) return false.
     pub(crate) fn element_is_secure(&self, path: &str) -> bool {
-        self.nodes.iter().find(|n| n.path == path).is_some_and(Node::is_secure)
+        self.find_path(path, |_| true).is_some_and(|i| self.nodes[i].is_secure())
     }
 
     /// Effective static layer opacity ([`El::layer_opacity`]) for node `i`: its own value
@@ -262,6 +262,28 @@ impl RuntimeCore {
                 to_rect,
             }
         }).collect()
+    }
+
+    /// Per-viewport vertical scroll snapshots for `motion_gate` recording.
+    pub(crate) fn scroll_samples(&self) -> Vec<crate::motion_gate::check::ScrollSample> {
+        let mut out = Vec::new();
+        for (i, n) in self.tree.nodes.iter().enumerate() {
+            if n.scroll.is_none() || !n.scroll_axes.y() || self.subtree_exiting(i) {
+                continue;
+            }
+            let Some(st) = self.scroll.scrolls.get(&n.id) else { continue };
+            let offset_y = match st.drawn {
+                PixelHold::Unseen => st.offset as f32 + st.slack.height(),
+                other => other.y(),
+            };
+            out.push(crate::motion_gate::check::ScrollSample {
+                path: n.path.clone(),
+                offset_y,
+                max_y: st.max as f32,
+                pinned: st.pinned(),
+            });
+        }
+        out
     }
 
     pub fn elements(&self) -> Vec<ElementInfo> {
@@ -385,7 +407,13 @@ impl RuntimeCore {
                     }
                     let laid = n.text_layout.as_ref()?;
                     let l = laid.view();
-                    let w = text_width(if spec.wrap { l.width() } else { l.full_width() }) / s;
+                    // Parley shapes an empty string as a synthetic space to hold line metrics;
+                    // without inline boxes, an empty text node has zero laid-out width.
+                    let w = if spec.content.is_empty() && spec.cold.inline_boxes.is_empty() {
+                        0.0
+                    } else {
+                        text_width(if spec.wrap { l.width() } else { l.full_width() }) / s
+                    };
                     let h = l.spec_height(spec.style, s, spec.exact_lines) / s;
                     Some([w, h])
                 }).flatten();
@@ -586,9 +614,8 @@ impl RuntimeCore {
     /// without building the inspection list.
     pub fn presented_focus_key(&self) -> Option<&str> {
         let path = self.kbd.focus.path()?;
-        let (i, n) = self.tree.nodes.iter().enumerate().find(|&(i, n)| {
-            n.path == path && !self.subtree_exiting(i) && self.scene.presented(n.id).is_some()
-        })?;
+        let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.scene.presented(self.tree.nodes[i].id).is_some())?;
+        let n = &self.tree.nodes[i];
         if let Some(spec) = n.text.as_ref().filter(|t| !t.cold.links.is_empty()) {
             let k = self.edit.link_focus()?;
             let link = spec.cold.links.get(k)?;
@@ -627,11 +654,18 @@ impl RuntimeCore {
 
     pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         let mut elements: Option<Vec<ElementInfo>> = None;
-        for read in std::mem::take(&mut tx.pick_reads) {
+        for read in tx.take_cold(|cold| &mut cold.pick_reads) {
             match read {
                 crate::el::PickRead::Element { within, x, y, pick, f } => {
                     let picked = self.element_at_within(within.as_deref(), x, y, pick);
                     if let Some(f) = f.take() {
+                        f(app.states(), picked, tx);
+                        self.commit.dirty = true;
+                    }
+                }
+                crate::el::PickRead::Stack { within, x, y, pick, f } => {
+                    if let Some(f) = f.take() {
+                        let picked = self.elements_at_within(within.as_deref(), x, y, pick);
                         f(app.states(), picked, tx);
                         self.commit.dirty = true;
                     }
@@ -675,7 +709,8 @@ impl RuntimeCore {
             }
         }
         // A callback may ask again, but cannot keep this dispatch running indefinitely.
-        self.frame.pending.pick_reads.append(&mut tx.pick_reads);
+        let again = tx.take_cold(|cold| &mut cold.pick_reads);
+        if !again.is_empty() { self.frame.pending.cold_mut().pick_reads.extend(again); }
     }
 
     /// The presented rotation, scale and shadows of the element keyed `key`, exiting or not, as

@@ -75,10 +75,16 @@ pub(in crate::window) struct Host {
     /// Fixed edge or corner for programmatic/content resizes (`App::resize_anchor`,
     /// `Tx::set_resize_anchor`, `WindowHandle::set_resize_anchor`), retained across recreation.
     pub(in crate::window) resize_anchor: crate::ResizeAnchor,
+    /// Content aspect ratio (`App::aspect_ratio`, `Tx::set_window_aspect_ratio`,
+    /// `WindowHandle::set_aspect_ratio`), retained across native window recreation.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(in crate::window) aspect_ratio: Option<(f32, f32)>,
     /// Optional macOS swap-chain frame latency (`App::frame_latency`).
     pub(in crate::window) frame_latency: Option<u32>,
     /// Opt-in wide-color extended-range linear sRGB surface (`App::wide_color`).
     pub(in crate::window) wide_color: bool,
+    /// Swap-chain display sync on macOS (`App::vsync`, default `true`).
+    pub(in crate::window) vsync: bool,
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.
     pub(in crate::window) applied_theme: Option<winit::window::Theme>,
     pub(in crate::window) native_handle: WindowHandle,
@@ -114,6 +120,7 @@ pub(in crate::window) struct Host {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub(in crate::window) cpu_first: crate::CpuFirst,
     pub(in crate::window) keyboard_dispatch: crate::KeyboardDispatch,
+    pub(in crate::window) pointer_dispatch: crate::PointerDispatch,
     #[cfg(target_os = "windows")]
     pub(in crate::window) resize_sync: crate::ResizeSync,
     /// Per-window terminal GPU-loss state (`App::gpu_loss_policy`).
@@ -123,6 +130,9 @@ pub(in crate::window) struct Host {
     /// `App::float_on_open`: each window maps at a fixed size, then takes its own limits.
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
     pub(in crate::window) float_on_open: bool,
+    /// `App::app_id`: per-window Wayland `app_id` / X11 `WM_CLASS` override; falls back to `rune::set_app_id`.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    pub(in crate::window) app_id: Option<String>,
     /// `App::open_inactive`: the first open leaves focus where it is.
     pub(in crate::window) open_inactive: bool,
     /// Opening mode (`App::maximized`, `App::full_screen`) and restored frame across recreation.
@@ -152,6 +162,8 @@ pub(in crate::window) struct Host {
     pub(in crate::window) started: bool,
     pub(in crate::window) clock: FrameClock,
     pub(in crate::window) idle: bool,
+    /// Non-blocking redraw hold armed by `Tx::hold_frame` while waiting for an off-thread reply.
+    pub(in crate::window) frame_hold: super::state::FrameHoldState,
     /// Whether the renderer holds what it gives back at rest (`rest`).
     pub(in crate::window) rest: Rest,
     pub(in crate::window) mods: ModifiersState,
@@ -241,8 +253,10 @@ struct HostInit {
     color_scheme: crate::ColorScheme,
     window_backdrop: crate::WindowBackdrop,
     resize_anchor: crate::ResizeAnchor,
+    aspect_ratio: Option<(f32, f32)>,
     frame_latency: Option<u32>,
     wide_color: bool,
+    vsync: bool,
     native_handle: WindowHandle,
     on_created: Option<Box<dyn FnOnce(WindowHandle)>>,
     on_window: Option<crate::app::OnWindow>,
@@ -261,6 +275,7 @@ struct HostInit {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     cpu_first: crate::CpuFirst,
     keyboard_dispatch: crate::KeyboardDispatch,
+    pointer_dispatch: crate::PointerDispatch,
     #[cfg(target_os = "windows")]
     resize_sync: crate::ResizeSync,
     gpu_loss_policy: crate::GpuLossPolicy,
@@ -269,6 +284,7 @@ struct HostInit {
     open_at_start: bool,
     fit_height: bool,
     float_on_open: bool,
+    app_id: Option<String>,
     open_inactive: bool,
     open_as: crate::windows::OpenAs,
     shortcuts: crate::shortcuts::Guard,
@@ -324,18 +340,22 @@ impl Host {
         let color_scheme = app.color_scheme;
         let window_backdrop = app.window_backdrop;
         let resize_anchor = app.resize_anchor;
+        let aspect_ratio = app.aspect_ratio;
         let frame_latency = app.frame_latency;
         let wide_color = app.wide_color;
+        let vsync = app.vsync;
         let gpu_loss_policy = app.gpu_loss_policy;
         let gpu_loss_latch = app.gpu_loss_latch.take();
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         let cpu_first = app.cpu_first;
         let keyboard_dispatch = app.keyboard_dispatch;
+        let pointer_dispatch = app.pointer_dispatch;
         #[cfg(target_os = "windows")]
         let resize_sync = app.resize_sync;
         let (open, keep_running, release_gpu, prewarm_effects, fit_height, float_on_open) = (
             app.open, app.keep_running, app.release_gpu, app.prewarm_effects, app.fit_content_height, app.float_on_open,
         );
+        let app_id = app.app_id.take();
         let (open_inactive, open_as, chrome, titlebar) = (app.open_inactive, app.open_as, app.chrome, app.titlebar);
         let (on_close_request, on_quit_request, on_close, on_rest, on_reopen, on_quit, turn_scope) = (
             app.on_close_request, app.on_quit_request, app.on_close, app.on_rest, app.on_reopen, app.on_quit, app.turn_scope,
@@ -395,8 +415,10 @@ impl Host {
             color_scheme,
             window_backdrop,
             resize_anchor,
+            aspect_ratio,
             frame_latency,
             wide_color,
+            vsync,
             native_handle,
             on_created,
             on_window,
@@ -415,6 +437,7 @@ impl Host {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             cpu_first,
             keyboard_dispatch,
+            pointer_dispatch,
             #[cfg(target_os = "windows")]
             resize_sync,
             gpu_loss_policy,
@@ -423,6 +446,7 @@ impl Host {
             open_at_start: open,
             fit_height,
             float_on_open,
+            app_id,
             open_inactive,
             open_as,
             shortcuts,
@@ -458,8 +482,10 @@ impl Host {
             color_scheme,
             window_backdrop,
             resize_anchor,
+            aspect_ratio,
             frame_latency,
             wide_color,
+            vsync,
             native_handle,
             on_created,
             on_window,
@@ -478,6 +504,7 @@ impl Host {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             cpu_first,
             keyboard_dispatch,
+            pointer_dispatch,
             #[cfg(target_os = "windows")]
             resize_sync,
             gpu_loss_policy,
@@ -486,6 +513,7 @@ impl Host {
             open_at_start,
             fit_height,
             float_on_open,
+            app_id,
             open_inactive,
             open_as,
             shortcuts,
@@ -560,7 +588,7 @@ impl Host {
             rt.host.document_edited.seed(macos_window.document_edited);
         }
         app.set_live_visible(false);
-        let terminal_loss = gpu_loss::TerminalLoss::new(gpu_loss_policy, gpu_loss_latch);
+        let mut terminal_loss = gpu_loss::TerminalLoss::new(gpu_loss_policy, gpu_loss_latch);
         terminal_loss.connect_wake(shared.clone(), waker.clone());
         let mut clipboard = crate::clipboard::Client::default();
         clipboard.connect(waker.clone());
@@ -596,8 +624,10 @@ impl Host {
             color_scheme,
             window_backdrop,
             resize_anchor,
+            aspect_ratio,
             frame_latency,
             wide_color,
+            vsync,
             applied_theme: None,
             native_handle,
             on_created,
@@ -624,12 +654,14 @@ impl Host {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             cpu_first,
             keyboard_dispatch,
+            pointer_dispatch,
             #[cfg(target_os = "windows")]
             resize_sync,
             terminal_loss,
             prewarm_effects,
             open_at_start,
             float_on_open,
+            app_id,
             open_inactive,
             reopen,
             shared,
@@ -647,6 +679,7 @@ impl Host {
             started: false,
             clock: FrameClock::new(crate::time::now()),
             idle: true,
+            frame_hold: Default::default(),
             rest: Rest::default(),
             mods: ModifiersState::empty(),
             control_click: false,

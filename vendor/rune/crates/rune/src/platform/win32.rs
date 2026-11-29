@@ -13,7 +13,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT,
 };
 
+mod aspect_ratio;
 pub(crate) mod backdrop;
+mod clicks;
 mod cloak;
 pub(crate) mod dark_mode;
 pub(crate) mod dcomp_handover;
@@ -35,6 +37,7 @@ pub(crate) mod taskbar;
 pub(crate) mod touch_input;
 mod window_options;
 
+pub(crate) use aspect_ratio::AspectRatio;
 pub(crate) use cloak::Cloak;
 pub(crate) use dpi_drag::follow_suggested_rect;
 pub(crate) use dpi_drag::in_size_move;
@@ -311,7 +314,7 @@ struct Input {
     hwnd: HWND,
     regions: RefCell<Vec<[f32; 4]>>,
     scale: Cell<f32>,
-    clicks: RefCell<VecDeque<(bool, (f32, f32))>>,
+    clicks: RefCell<VecDeque<clicks::Click>>,
     captured: Cell<bool>,
     visible: Cell<bool>,
     input: Cell<OverlayInput>,
@@ -478,7 +481,7 @@ impl OverlayWindow {
         } else { self.watch.take(); }
     }
     pub fn take_click(&self, down: bool) -> Option<(f32, f32)> {
-        self.input.clicks.borrow_mut().pop_front().filter(|(pressed, _)| *pressed == down).map(|(_, point)| point)
+        clicks::take_click(&mut self.input.clicks.borrow_mut(), down)
     }
     /// Clears native pointer capture when an OS drag takes over mouse-up.
     pub fn pointer_released(&self) {

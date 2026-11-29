@@ -22,7 +22,7 @@ use crate::render::cpu_boot::{CpuPainter, HalfRounding, Scene, Target};
 use crate::window::CpuFirst;
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
-use crate::window::chrome::{sync_chrome_core, sync_platform_core};
+use crate::window::chrome::sync_platform_core;
 use crate::window::handle::native_window_number;
 use crate::window::host::Host;
 use crate::window::host::stepping::FrameMove;
@@ -234,7 +234,6 @@ impl Host {
                 w.resize_surface(None, size);
                 rt.set_viewport((w.config.width as f32 / scale, w.config.height as f32 / scale), scale);
             }
-            sync_chrome_core(rt, w, self.chrome, self.titlebar);
             sync_screen_origin_core(rt, &w.window);
             if w.window.has_focus() { self.app.window_focus(true); }
         }
@@ -250,6 +249,7 @@ impl Host {
     /// A frame drawn by the CPU renderer: the runtime steps, the painter repaints the tiles that
     /// changed, and only those rectangles go to the display.
     pub(in crate::window) fn draw_cpu(&mut self, resizing: bool) {
+        self.reset_frame_hold();
         let seq = self.frame_reports.next_seq();
         let _stage_scope = self.observability.scope_stages(seq);
         let mut frame = CpuWindowFrame {
@@ -321,6 +321,7 @@ impl FrameHost for CpuWindowFrame<'_> {
         let now = crate::time::now();
         self.now = Some(now);
         let (animating, dt) = self.host.app.clock_advance(&mut self.host.clock, now, false);
+        let _ = self.host.app.rt_mut().take_hold_frame();
         crate::marks::mark_once(&FIRST_LAYOUT, "frame.first.layout");
         StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: None }
     }

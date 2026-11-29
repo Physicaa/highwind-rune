@@ -33,6 +33,7 @@ impl RuntimeCore {
         press_to: Option<Color>,
         loop_value: Option<f32>,
         blur_hole: Option<f32>,
+        effect_emitted: bool,
         cover: Option<(f32, [f32; 2])>,
         scale_motion: ScaleMotion,
         snap_rest: Option<&pixel_snap::Parent>,
@@ -397,7 +398,7 @@ impl RuntimeCore {
                     *video_signature = crate::video::fold(*video_signature, pulled.generation, surface.key());
                 }
                 self.surfaces.push(crate::native_surface::SurfaceDraw {
-                    surface: surface.placed(n.vis.surface_place), fit: *fit, before_instance: self.instances.len() as u32,
+                    surface: surface.placed(n.vis.surface_place).filtered(n.vis.image_filter), fit: *fit, before_instance: self.instances.len() as u32,
                     rect: [r[0], r[1], w, h], radii, clip, fade: crate::render::pack_fade(fade, fade_origin, clip), opacity: o,
                 });
             }
@@ -454,9 +455,13 @@ impl RuntimeCore {
             if sides.is_none() && border_kind == KIND_RECT { bands::push_ring(&mut self.instances, ring); } else { self.instances.push(ring); }
         }
         self.instances.extend(dashed);
-        if let Some(effect) = n.vis.effect {
+        if !effect_emitted && let Some(effect) = n.vis.effect {
             let fade = crate::render::pack_fade(fade, clip, clip);
+            let before_effect = self.instances.len();
             faded_slot = paint_slots::push_effect(&mut self.instances, (effect, mark), ([r[0], r[1], w, h], radii, clip, fade), k_px, o);
+            if self.instances.len() > before_effect {
+                self.paint.has_compositor_markers = true;
+            }
         }
         let focus_ring = if default_ring == Some(i) || self.forced_default_ring(i) { Some(self.default_focus_ring()) }
             else if let Some(key) = n.focus.ring_for.as_deref() {

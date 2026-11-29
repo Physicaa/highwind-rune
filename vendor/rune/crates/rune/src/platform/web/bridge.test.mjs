@@ -5221,3 +5221,78 @@ test('presented hands off scroll anchor with numeric-leading id from static expo
     }
 });
 
+test('syncA11y applies, patches, and clears CSS text-transform from item.f without affecting plain 6-element fonts', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'text', p: '#0/plain', r: [0, 0, 120, 20], s: 14, t: 'Hello', f: ['sans', 400, 18, 0, false, 'start'] },
+            { k: 'text', p: '#0/upper', r: [0, 24, 120, 20], s: 14, t: 'Straße', f: ['sans', 500, 18, 0, false, 'start', 'uppercase'] },
+            { k: 'heading', p: '#0/lower', r: [0, 48, 120, 24], s: 18, l: 2, t: 'TITLE', f: ['sans', 600, 22, 0, false, 'start', 'lowercase'] },
+            { k: 'text', p: '#0/bad', r: [0, 76, 120, 20], s: 14, t: 'Safe', f: ['sans', 400, 18, 0, false, 'start', 'uppercase;color:red'] },
+        ]));
+        const plain = h.a11yNodes.get('p:#0/plain');
+        const upper = h.a11yNodes.get('p:#0/upper');
+        const lower = h.a11yNodes.get('h2:#0/lower');
+        const bad = h.a11yNodes.get('p:#0/bad');
+        assert.ok(!plain.style.cssText.includes('text-transform:'), `plain text must not emit text-transform: ${plain.style.cssText}`);
+        assert.match(upper.style.cssText, /text-transform:uppercase;/);
+        assert.equal(upper.textContent, 'Straße');
+        assert.match(lower.style.cssText, /text-transform:lowercase;/);
+        assert.ok(!bad.style.cssText.includes('text-transform:'), `invalid text-transform must be ignored: ${bad.style.cssText}`);
+        assert.ok(!bad.style.cssText.includes('color:red'));
+
+        // Patch uppercase -> lowercase -> cleared (6-element font array).
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'text', p: '#0/upper', r: [0, 24, 120, 20], s: 14, t: 'Straße', f: ['sans', 500, 18, 0, false, 'start', 'lowercase'] },
+                { k: 'heading', p: '#0/lower', r: [0, 48, 120, 24], s: 18, l: 2, t: 'TITLE', f: ['sans', 600, 22, 0, false, 'start'] },
+            ],
+        }));
+        assert.match(upper.style.cssText, /text-transform:lowercase;/);
+        assert.ok(!lower.style.cssText.includes('text-transform:'), `clearing text-transform must remove it: ${lower.style.cssText}`);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('syncA11y and focusA11y mirror scrollbar range, orientation, controls, and aria-label without textContent', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'button', p: '#0/bar', r: [288, 0, 12, 160], o: 'scrollbar', t: 'Document position', rg: [0, 100, 25], vt: 'Line 25 of 100', or: 'vertical', ct: 'content' },
+        ]));
+        const bar = h.a11yNodes.get('button:#0/bar');
+        assert.equal(bar.getAttribute('role'), 'scrollbar');
+        assert.equal(bar.getAttribute('aria-label'), 'Document position');
+        assert.equal(bar.getAttribute('aria-valuemin'), '0');
+        assert.equal(bar.getAttribute('aria-valuemax'), '100');
+        assert.equal(bar.getAttribute('aria-valuenow'), '25');
+        assert.equal(bar.getAttribute('aria-valuetext'), 'Line 25 of 100');
+        assert.equal(bar.getAttribute('aria-orientation'), 'vertical');
+        assert.equal(bar.getAttribute('aria-controls'), 'content');
+        assert.equal(bar.textContent, '');
+
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'scrollbar',
+            t: 'Code position',
+            rg: [0, 100, 25],
+            v: 'Line 25 of 100',
+            or: 'vertical',
+            ct: 'content',
+        }));
+        const proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('role'), 'scrollbar');
+        assert.equal(proxy.getAttribute('aria-label'), 'Code position');
+        assert.equal(proxy.getAttribute('aria-valuemin'), '0');
+        assert.equal(proxy.getAttribute('aria-valuemax'), '100');
+        assert.equal(proxy.getAttribute('aria-valuenow'), '25');
+        assert.equal(proxy.getAttribute('aria-valuetext'), 'Line 25 of 100');
+        assert.equal(proxy.getAttribute('aria-orientation'), 'vertical');
+        assert.equal(proxy.getAttribute('aria-controls'), 'content');
+        assert.equal(proxy.textContent, '');
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
