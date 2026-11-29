@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::app::{Shared, SharedCore, WindowRequest, WindowRequests};
-use crate::compose::{Compositor, Frame};
+use crate::compose::Compositor;
 use crate::desktop::Slot;
 use crate::desktop::displays::VirtualDesktop;
 use crate::el::Shell;
@@ -87,17 +87,7 @@ pub(crate) trait Member {
     fn summary(&mut self, device: &wgpu::Device) -> Option<String>;
 }
 
-struct DesktopRenderArgs<'a> {
-    device: &'a wgpu::Device,
-    queue: &'a wgpu::Queue,
-    encoder: &'a mut wgpu::CommandEncoder,
-    target: &'a wgpu::TextureView,
-    format: wgpu::TextureFormat,
-    size: (u32, u32),
-    dt: f64,
-    update_ms: f64,
-    ui: &'a mut Renderer,
-}
+type DesktopRenderArgs<'a> = crate::frame::compositor::CompositorArgs<'a>;
 
 trait DesktopApp {
     fn rt(&self) -> &RuntimeCore;
@@ -192,21 +182,7 @@ impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
         self.comp.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
     }
     fn render_compositor(&mut self, args: DesktopRenderArgs<'_>) -> bool {
-        let Some(c) = self.comp.as_mut() else { return false };
-        let mut f = Frame {
-            device: args.device,
-            queue: args.queue,
-            encoder: args.encoder,
-            target: args.target,
-            format: args.format,
-            size: args.size,
-            dt: args.dt,
-            update_ms: args.update_ms,
-            rt: &mut self.rt,
-            ui: args.ui,
-        };
-        c.render(&mut f);
-        c.animating()
+        crate::frame::compositor::render(self.comp.as_deref_mut(), &mut self.rt, args)
     }
     fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
         self.comp.as_mut().and_then(|c| c.summary(device))
@@ -478,6 +454,9 @@ impl Window {
         if let Some(anchor) = self.app.rt_mut().host.window_resize_anchor.take() {
             self.resize_anchor = anchor;
         }
+        if let Some(limits) = self.app.rt_mut().host.window_size_limits.take() {
+            self.limits = limits.as_tuple();
+        }
         let rt = self.app.rt_mut();
         rt.host.fit.take_held();
         let Some(request) = rt.host.window_frame.take() else { return };
@@ -486,7 +465,7 @@ impl Window {
         let scale = rt.window_scale();
         let base = self.frame_anim.as_ref().map_or(self.frame, |a| a.to);
         let to = crate::window::frame::snap_anchored(
-            crate::window::frame::target(base, size, request.center, self.visible, self.resize_anchor),
+            crate::window::frame::target(base, size, self.limits.0, request.center, self.visible, self.resize_anchor),
             scale,
             self.resize_anchor,
         );
@@ -580,6 +559,9 @@ impl Member for Window {
                 WakeEvent::LogicalPosition(_, (x, y)) => self.move_to((x as f32, y as f32)),
                 WakeEvent::Focus(_) if self.life.shown() => { changes.front = true; changes.keys = true; }
                 WakeEvent::ResizeAnchor(_, anchor) => self.resize_anchor = anchor,
+                WakeEvent::SizeLimits(_, limits) => self.limits = limits.as_tuple(),
+                WakeEvent::AspectRatio(_, _) => {}
+
                 WakeEvent::Frame(_, mut request) => {
                     let rt = self.app.rt_mut();
                     request.spring = (request.animate && !rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);

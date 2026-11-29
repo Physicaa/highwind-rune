@@ -10,13 +10,13 @@ use super::Host;
 use crate::render::{Gpu, Renderer, SurfaceSetupError, format_window_setup_error};
 #[cfg(target_os = "windows")]
 use crate::window::chrome;
-use crate::window::chrome::{frame_chrome, place_chrome, sync_chrome_core};
+use crate::window::chrome::{frame_chrome, place_chrome};
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 use crate::window::chrome::float_on_open;
 #[cfg(target_os = "macos")]
-use crate::window::chrome::{mac, uses_drag_regions};
+use crate::window::chrome::{mac, sync_chrome_core, uses_drag_regions};
 use crate::window::handle::native_window_number;
-use crate::window::state::{FirstFrame, apply_create_plan};
+use crate::window::state::{FirstFrame, apply_create_plan, create_visible};
 #[cfg(target_os = "macos")]
 use crate::window::surface::LaunchDrawables;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -28,7 +28,7 @@ use crate::window::surface::configure;
 use crate::window::surface::{
     Backoff, BackoffEvent, HiddenPace, LoopFrame, Native, Redraw, SurfaceRetries, SurfaceStep,
     SURFACE_TRIES, TimerFrame, Win, configure_checked, drawable_size, max_surface_dim,
-    is_wide_color_config, rebuild_renderer_core, surface_config_with,
+    is_wide_color_config, rebuild_renderer_core, surface_config_scoped,
 };
 #[cfg(target_os = "windows")]
 use crate::window::win32::{covered_draw::CoveredDraw, cpu_frame, handover};
@@ -45,7 +45,7 @@ impl Host {
         let built = self.shown && self.build_for_show();
         let size = self.args.size.unwrap_or(self.geometry.size);
         let launcher = self.launcher();
-        let visible = !launcher && (self.started || self.options.visible);
+        let visible = create_visible(launcher, self.started, self.options.visible);
         let effective_theme = self.window_theme();
         #[allow(unused_mut)]
         let mut attrs = self.options.attributes_with_theme(
@@ -77,10 +77,7 @@ impl Host {
         attrs = apply_create_plan(attrs, plan, cfg!(target_os = "windows"));
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
-            if let Some(id) = crate::tooling::app_id() {
-                attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, id, id);
-                attrs = winit::platform::x11::WindowAttributesExtX11::with_name(attrs, id, id);
-            }
+            attrs = crate::windows::apply_unix_app_id(attrs, self.app_id.as_deref(), crate::tooling::app_id());
             attrs = crate::platform::app_icon::with_icon(attrs);
             if self.float_on_open { attrs = float_on_open::fixed(attrs, &self.options, size); }
             if let Some(token) = token {
@@ -233,6 +230,10 @@ impl Host {
         if cpu_first { return self.open_on_cpu(event_loop, window, a11y, a11y_start, frame, cloak, focus, open_as, built); }
         // Linux: its first frame on the CPU renderer too, sent before any GPU is made
         // (`linux::cpu_frame`); a display that takes no CPU frames gives the window back.
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if !self.wayland && self.aspect_ratio.is_some() {
+            crate::platform::x11::aspect_ratio::set_aspect_ratio(&window, self.aspect_ratio);
+        }
         #[cfg(target_os = "linux")]
         let (window, a11y) = if visible && !self.is_terminal_gpu_policy() && crate::window::linux::cpu_frame::opens_on_cpu(self) {
             match self.open_on_cpu(event_loop, window, a11y, built) {
@@ -244,6 +245,7 @@ impl Host {
         let phys = window.inner_size();
         let srgb_blend = self.app.rt().srgb_blend();
         let wide_color = self.wide_color;
+        let vsync = self.vsync;
         let prewarm_effects = self.prewarm_effects;
         let frame_latency = crate::window::frame_latency(self.frame_latency);
         let frame_callback_paced = self.wayland;
@@ -278,7 +280,7 @@ impl Host {
         };
         let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| -> Result<_, SurfaceSetupError> {
             let initial = drawable_size(None, (phys.width, phys.height), max_surface_dim(Some(gpu)));
-            let (mut config, translucent) = surface_config_with(surface, &gpu.adapter, initial, srgb_blend, frame_callback_paced, wide_color, true)
+            let (mut config, translucent) = surface_config_scoped(surface, &gpu.adapter, initial, srgb_blend, frame_callback_paced, wide_color, vsync, true)
                 .ok_or_else(|| SurfaceSetupError::unsupported("the GPU adapter can't present to this window"))?;
             config.desired_maximum_frame_latency = frame_latency;
             #[cfg(target_os = "macos")]
@@ -299,7 +301,7 @@ impl Host {
                 .map_err(|error| SurfaceSetupError::from_configure("the window's GPU surface refused its configuration", error))?;
             crate::marks::mark("gpu.surface");
             let effective_srgb_blend = if is_wide_color_config(&config) { false } else { srgb_blend };
-            let target_format = if effective_srgb_blend { config.format.remove_srgb_suffix() } else { config.format };
+            let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
             crate::marks::mark("renderer.begin");
             let mut renderer = match prewarmed {
                 Some(mut renderer) => {
@@ -355,7 +357,7 @@ impl Host {
                                     *self.gpu_pool.borrow_mut() = Weak::default();
                                     return Err(format_window_setup_error(err));
                                 }
-                                let instance = gpu.instance.clone();
+                                let instance = Gpu::current_instance_or(gpu.instance.clone(), features);
                                 let first_info = gpu.adapter.get_info();
                                 let excluded = Gpu::candidate_info(0, &gpu.adapter, Some(&surface));
                                 drop((surface, gpu));
@@ -398,7 +400,7 @@ impl Host {
                                         *self.gpu_pool.borrow_mut() = Weak::default();
                                         return Err(format_window_setup_error(err));
                                     }
-                                    let instance = gpu.instance.clone();
+                                    let instance = Gpu::current_instance_or(gpu.instance.clone(), features);
                                     let first_info = gpu.adapter.get_info();
                                     let excluded = Gpu::candidate_info(0, &gpu.adapter, Some(&surface));
                                     drop((surface, gpu));
@@ -462,7 +464,7 @@ impl Host {
             self.app.rt_mut().set_srgb_blend(false);
         }
         let effective_srgb_blend = if wide_active { false } else { srgb_blend };
-        let target_format = if effective_srgb_blend { config.format.remove_srgb_suffix() } else { config.format };
+        let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         self.terminal_loss.attach_gpu(&gpu);
         self.gpu = Some((gpu, renderer));
         let (gpu, renderer) = self.gpu.as_mut().unwrap();
@@ -523,6 +525,7 @@ impl Host {
             present,
             present_log: hook_log,
             shadow,
+            aspect_ratio: crate::platform::macos::AspectRatio::new(&window, self.aspect_ratio),
             panel,
             materials: crate::system_material::macos::Materials::new(),
             help: Default::default(),
@@ -591,11 +594,7 @@ impl Host {
             redraw: std::cell::Cell::new(Redraw::Idle),
         });
         if launcher { self.win.as_mut().unwrap().first_frame.prepare(crate::time::now()); }
-        {
-            let rt = self.app.rt_mut();
-            rt.set_renderer_kind(crate::RendererKind::Gpu);
-            rt.images.set_backing(crate::pixels::Backing::Gpu);
-        }
+        self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
         #[cfg(target_os = "linux")]
         self.apply_window_color_scheme();
         self.sync_window_backdrop(false);
@@ -612,7 +611,6 @@ impl Host {
                 w.resize_surface(Some(&**gpu), size);
                 self.app.rt_mut().set_viewport((w.config.width as f32 / scale, w.config.height as f32 / scale), scale);
             }
-            sync_chrome_core(self.app.rt_mut(), w, self.chrome, self.titlebar);
             sync_screen_origin_core(self.app.rt_mut(), &w.window);
             let focused = w.window.has_focus();
             #[cfg(target_os = "macos")]
@@ -781,6 +779,7 @@ impl Host {
         let prev = self.win.as_ref().map(|w| (w.config.width, w.config.height));
         let srgb_blend = self.app.rt().srgb_blend();
         let wide_color = self.wide_color;
+        let vsync = self.vsync;
         let prewarm_effects = self.prewarm_effects;
         let frame_latency = crate::window::frame_latency(self.frame_latency);
         let frame_callback_paced = self.wayland;
@@ -795,7 +794,7 @@ impl Host {
         };
         let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| {
             let size = drawable_size(prev, (raw_size.width, raw_size.height), max_surface_dim(Some(gpu)));
-            let (mut config, translucent) = surface_config_with(surface, &gpu.adapter, size, srgb_blend, frame_callback_paced, wide_color, true)
+            let (mut config, translucent) = surface_config_scoped(surface, &gpu.adapter, size, srgb_blend, frame_callback_paced, wide_color, vsync, true)
                 .ok_or_else(|| SurfaceSetupError::unsupported("the GPU adapter can't present to this window"))?;
             config.desired_maximum_frame_latency = frame_latency;
             if transparent || client_frame {
@@ -810,7 +809,7 @@ impl Host {
             configure_checked(surface, gpu, &config)
                 .map_err(|error| SurfaceSetupError::from_configure("the new GPU surface refused its configuration", error))?;
             let effective_srgb_blend = if is_wide_color_config(&config) { false } else { srgb_blend };
-            let target_format = if effective_srgb_blend { config.format.remove_srgb_suffix() } else { config.format };
+            let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
             let mut renderer = match prewarmed {
                 Some(mut renderer) => {
                     renderer.try_set_format(&gpu.device, target_format).map_err(SurfaceSetupError::from_shader)?;
@@ -849,7 +848,7 @@ impl Host {
             self.app.rt_mut().set_srgb_blend(false);
         }
         let effective_srgb_blend = if wide_active { false } else { srgb_blend };
-        let target_format = if effective_srgb_blend { config.format.remove_srgb_suffix() } else { config.format };
+        let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         rebuild_renderer_core(&gpu.device, &mut renderer, target_format, self.app.rt_mut());
         let alpha = alpha_pass(&gpu, transparent, &config, target_format);
         #[cfg(target_os = "macos")]

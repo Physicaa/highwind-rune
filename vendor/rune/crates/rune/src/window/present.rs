@@ -88,18 +88,15 @@ pub fn choose_present(
 ) -> (PresentChoice, Option<String>) {
     let modes: Vec<_> = offered.iter().map(|choice| choice.to_wgpu()).collect();
     let default = super::surface::present_mode(&modes, prefer_mailbox);
-    choose_override(
-        PresentChoice::from_wgpu(default).unwrap_or(PresentChoice::Vsync),
-        offered,
-        asked,
-    )
+    let (mode, warning) = choose_override(default, offered, asked);
+    (PresentChoice::from_wgpu(mode).unwrap_or(PresentChoice::Vsync), warning)
 }
 
 fn choose_override(
-    default: PresentChoice,
+    default: wgpu::PresentMode,
     offered: &[PresentChoice],
     asked: Option<&str>,
-) -> (PresentChoice, Option<String>) {
+) -> (wgpu::PresentMode, Option<String>) {
     let Some(raw) = asked else {
         return (default, None);
     };
@@ -123,12 +120,12 @@ fn choose_override(
             default,
             Some(format!(
                 "rune: ignoring invalid RUNE_PRESENT_MODE={shown:?} (expected {EXPECTED_MODES}); using {}",
-                default.label()
+                default_label(default)
             )),
         );
     };
     if offered.contains(&requested) {
-        (requested, None)
+        (requested.to_wgpu(), None)
     } else {
         let offered_list = format_offered(offered);
         (
@@ -136,9 +133,17 @@ fn choose_override(
             Some(format!(
                 "rune: RUNE_PRESENT_MODE={} is not supported by this surface (offered: {offered_list}); using {}",
                 requested.label(),
-                default.label()
+                default_label(default)
             )),
         )
+    }
+}
+
+fn default_label(mode: wgpu::PresentMode) -> &'static str {
+    if mode == wgpu::PresentMode::AutoNoVsync {
+        "auto-no-vsync"
+    } else {
+        PresentChoice::from_wgpu(mode).unwrap_or(PresentChoice::Vsync).label()
     }
 }
 
@@ -151,7 +156,6 @@ pub(super) fn override_mode(
 ) -> wgpu::PresentMode {
     use std::env::VarError;
     static OVERRIDE: OnceLock<Result<String, VarError>> = OnceLock::new();
-    let fallback = PresentChoice::from_wgpu(default).unwrap_or(PresentChoice::Vsync);
     let (selected, warning) = match OVERRIDE.get_or_init(|| std::env::var("RUNE_PRESENT_MODE")) {
         Err(VarError::NotPresent) => (default, None),
         Ok(value) => {
@@ -160,14 +164,13 @@ pub(super) fn override_mode(
                 .copied()
                 .filter_map(PresentChoice::from_wgpu)
                 .collect();
-            let (choice, warning) = choose_override(fallback, &offered, Some(value));
-            (choice.to_wgpu(), warning)
+            choose_override(default, &offered, Some(value))
         }
         Err(VarError::NotUnicode(_)) => (
             default,
             Some(format!(
                 "rune: ignoring non-UTF-8 RUNE_PRESENT_MODE (expected {EXPECTED_MODES}); using {}",
-                fallback.label()
+                default_label(default)
             )),
         ),
     };
@@ -225,5 +228,23 @@ mod tests {
         let warn = warn.expect("invalid override should warn");
         assert!(warn.contains("...") && warn.contains(EXPECTED_MODES));
         assert!(warn.len() < 300);
+    }
+
+    #[test]
+    fn automatic_and_rejected_overrides_preserve_upstream_no_vsync() {
+        let default = wgpu::PresentMode::AutoNoVsync;
+        let offered = [PresentChoice::Fifo];
+        for asked in [None, Some(""), Some("auto")] {
+            assert_eq!(choose_override(default, &offered, asked), (default, None));
+        }
+        for asked in ["invalid", "mailbox"] {
+            let (mode, warning) = choose_override(default, &offered, Some(asked));
+            assert_eq!(mode, default);
+            assert!(warning.expect("override rejected").contains("auto-no-vsync"));
+        }
+        assert_eq!(
+            choose_override(default, &offered, Some("fifo")),
+            (wgpu::PresentMode::Fifo, None)
+        );
     }
 }

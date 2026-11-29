@@ -872,7 +872,8 @@ app.run();
   shows the same UI, settled on its first frame. The GPU device and renderer stay too, unless
   `release_gpu_when_closed` (then closing destroys the window and device everywhere).
 - Closing hides the window on macOS, Windows and X11, and destroys it on Wayland (no hidden
-  toplevel exists there); `open` recreates it with the same app id (`set_app_id`).
+  toplevel exists there); `open` recreates it with the same app id (`App::app_id` /
+  `WindowSpec::app_id`, falling back to `set_app_id`).
 - Activation: the first window takes the launcher's `XDG_ACTIVATION_TOKEN`/`DESKTOP_STARTUP_ID`
   and clears them from the environment. A new window gets a forwarded token (via
   `AppHandle::activate` or `WindowHandle::activate`) through winit's `with_activation_token`. An
@@ -934,11 +935,12 @@ app.run();
   and on X11, macOS, Windows, and web the guard compiles as an inert no-op.
 - `App::on_window_geometry(|s, g: WindowGeometry, tx| -> bool)` (also on `WindowSpec`) reports
   the native window's applied content size in physical pixels (`physical_size`), its
-  `scale_factor`, and `has_output` (whether it's on a monitor). It runs at every native creation
-  before the first focus and frame, then at idle when a value changed, including a Wayland
-  window entering an output at scale 1 with no resize or scale event. Unchanged samples run
-  nothing and draw nothing. Opting in queries size, scale and output on every idle turn (on X11
-  the size query waits on the server); headless tooling and the web don't call it.
+  `scale_factor`, `has_output` (whether it's on a monitor), `maximized`, and `full_screen`. It
+  runs at every native creation (after host chrome/window state sync and before the first focus
+  and frame), then at idle when any value changed — including a Wayland window entering an output
+  at scale 1 or a maximize/full-screen state flip that keeps the same size. Unchanged samples run
+  nothing and draw nothing. Opting in queries the window on every idle turn (on X11 the size
+  query waits on the server); headless tooling and the web don't call it.
 - `AppSpec::min_size` sets the smallest window (None keeps 420×400).
 - `AppHandle::set_dock_icon(bool)` switches macOS between the regular and accessory activation
   policies at runtime.
@@ -1594,6 +1596,12 @@ For an app's own perf log, with nothing changed about how its windows draw:
   on Windows, Linux, and the web. With two drawables a frame that runs late waits instead of
   overlapping the next, which at 120 Hz can show as a dropped frame during fast animation; for a
   rarely animating window or overlay it saves one full window-sized IOSurface.
+- **`App::vsync(enabled)`** (also on `WindowSpec::vsync` and `ConfiguredOverlay::vsync`) controls
+  macOS swap-chain display sync (`CAMetalLayer.displaySyncEnabled`, default `true`). Setting
+  `.vsync(false)` selects `PresentMode::AutoNoVsync` on macOS (both native Metal and wgpu Metal)
+  while `CVDisplayLink` and its half-refresh guard continue to pace submissions to the refresh grid;
+  Apple allows tearing with display sync off, so vsync stays on by default. Ignored on Windows,
+  Linux, iOS, Android, and the web.
 
 ### Compact tray-controlled windows
 
@@ -1733,7 +1741,7 @@ rune::App::new(spec).fit_content_height().run();
   Rune's under any Wayland compositor. `Cx::chrome_insets()` says what the controls take (`leading`,
   `trailing`, `height`; zero where the native frame stays; memos rebuild when it changes), `Cx::caption_color(c)`
   colours the caption symbols for an app theme, `Cx::titlebar_height(h)` changes the band's height
-  as the app runs (a UI zoom), `Cx::is_maximized()` reports confirmed OS maximized state and
+  as the app runs (a UI zoom), `Cx::is_maximized()` (and `Tx::window_maximized()` in state code) reports confirmed OS maximized state and
   `Cx::is_full_screen()` reports full-screen state (flipping at the start of the macOS Space
   transition on `NSWindowWillEnterFullScreenNotification` / `NSWindowWillExitFullScreenNotification`
   and reconciling on `DidEnter` / `DidExit` or failure, on OS confirmation on Windows and Linux,
@@ -3021,10 +3029,10 @@ one overlay per monitor, a shared remote cursor, a stroke and hit-test toggling.
 
 Monitor enumeration is a startup snapshot. Winit platform/window-manager support
 still governs transparency, placement and topmost behavior. On macOS, non-activating
-`NSPanel`s with all-Spaces and full-screen policy are available through `App::overlay`
-(see "Edge overlays" below), `WindowOptions::launcher_panel()`, and
-`MacWindowOptions::nonactivating_panel(true)` (ordinary windows can also set
-`MacWindowOptions::collection_behavior`); macOS status items are not implemented.
+`NSPanel`s with full-screen Spaces policy are available through `App::overlay`
+(see "Edge overlays" below) and `MacWindowOptions::nonactivating_panel(true)` (joining all
+Spaces) or `WindowOptions::launcher_panel()` (moving to the active Space; override any panel
+or window with `MacWindowOptions::collection_behavior`); macOS status items are not implemented.
 Unsupported transparency falls back to opaque rendering; unsupported click-through
 prints the platform error. Metal surfaces retain premultiplied colour for Core Animation.
 
@@ -3074,9 +3082,12 @@ accepts straight-alpha sRGB pixels, and `cache.rgba_into(&pixels, w, h, bytes)` 
 mipmaps off the main thread directly into an existing `Pixels` handle using latest-wins
 ordering against newer `Pixels::set`, `Pixels::replace`, or `rgba_into` calls. Static images get area-filtered, linear-premultiplied mip levels
 on those workers; rendering chooses a precomputed level from the drawn device-pixel size.
-`Image::{size,intrinsic_size,is_ready,error}` inspect completion (`intrinsic_size` returns an SVG's
-CSS-pixel `width`/`height`/`viewBox` dimensions independently of its raster resolution, and mip 0's
-dimensions as `[f32; 2]` for rasters); `Image::wait` is for deterministic headless fixtures. Dropping all image and pixel handles releases decoded storage. Legacy ICNS codecs
+`Image::{size,intrinsic_size,decoded_bytes,is_animated,is_ready,error}` inspect completion
+(`intrinsic_size` returns an SVG's CSS-pixel `width`/`height`/`viewBox` dimensions independently of
+its raster resolution, and mip 0's dimensions as `[f32; 2]` for rasters; `decoded_bytes` reports
+retained CPU bytes and `is_animated` reports whether more than one frame decoded); `Image::wait` is
+for deterministic headless fixtures. Dropping all image and pixel handles releases decoded storage
+and skips queued or remaining animation decode work without waking the window. Legacy ICNS codecs
 are not decoded; provide decoded RGBA for those. A JPEG (or any format whose decoder reads
 EXIF) is turned upright by its EXIF orientation, so a phone photo's `size()` is the size it
 shows at. A codec that panics on a malformed file fails that image (`Image::error`) and the
@@ -3614,10 +3625,16 @@ and its goldens are unchanged. `examples/lab` uses it to composite `rune-light` 
 - **Effect slots.** `effect(mark)` / `El::effect(mark)` is a box that draws nothing (it covers no
   pixels) but keeps its place in the painter stream, with its rect, rounded clip and soft edges,
   inside whatever isolated layer encloses it. A faded slot (its own or an ancestor's opacity, or
-  `dim`) always gets a layer, so its opacity applies to whatever the compositor paints there.
-  `El::effect_bleed(pt)` grows that layer's bounds for a glow's reach, and keeps a slot whose rect
-  is just out of view but whose glow isn't. `El::effect_backdrop(true)` marks a slot that reads what
-  was drawn before it (`instance.params[0] = 1.0`).
+  `dim`) gets an isolated layer by default, so its opacity applies to whatever the compositor paints
+  there. Opting a slot into `El::effect_applies_opacity(true)` skips isolating the slot's own
+  opacity fade and hands the opacity to the compositor on `EffectSite::opacity` and
+  `compose::EffectSlot::opacity` (`instance.fill[3]`): paired with `El::effect_backdrop(true)`, a
+  self-fading glass surface keeps sampling the real backdrop throughout enter and exit fades
+  (matching `El::backdrop_blur`), while a fading ancestor still forms a Backdrop Root whose layer
+  scopes its descendants' backdrop. `El::effect_bleed(pt)` grows an enclosing layer's bounds for a
+  glow's reach, and keeps a slot whose rect is just out of view but whose glow isn't.
+  `El::effect_backdrop(true)` marks a slot that reads what was drawn before it
+  (`instance.params[0] = 1.0`).
   `Renderer::draw_with`, `Renderer::draw_with_backdrop`, `Renderer::draw_target_range_with`,
   `Renderer::draw_range_with(pass, format, range, hook)` and
   `Renderer::encode_layers_with(encoder, hook)` / `Renderer::encode_layers_with_backdrop` call the
@@ -4064,7 +4081,7 @@ feature (`crates/rune/src/a11y/`).
 - **Web DOM mirror**: browser builds mirror landmarks, semantic containers (`menu`, `menubar`,
   `tree`, `treegrid`, `tabpanel`, `toolbar`, `grid`, `table`, `tablist`, `radiogroup`,
   `listbox`, `dialog`, `form`, `search`, live regions), controls (including disabled controls
-  with `aria-disabled="true"`, `aria-busy="true"`, and `progressbar`/`slider`/`spinbutton`
+  with `aria-disabled="true"`, `aria-busy="true"`, and `progressbar`/`slider`/`spinbutton`/`scrollbar`
   range attributes), HTML `dir` (`"rtl"`/`"ltr"` on `[data-rune-a11y]` and on elements whose resolved direction flips from their mirror parent) and `lang` (from `rune::text::set_language`) with logical `text-align: start`/`end`, and app keyboard focus via `aria-activedescendant`. See `WEB.md`.
 - **Tools**: `--tree` writes the tree under `"accessibility"` (role, key, name, value, states,
   actions, bounds in window points), `Runtime::accessibility_json` returns it to tests, and
@@ -4469,7 +4486,8 @@ if let Some(menu) = rt.popup_menu() {
   `raised`, `focused`, `exiting`, ...), `Tx::read_elements` (deferred presented-frame element
   reads from handlers and `poll`), `Tx::read_layout` / `Tx::read_presented` (one keyed
   element's laid-out or last drawn rect, the handler-side `Cx::window_layout` and
-  `rt.presented`), `rt.element_at` / `element_at_with` / `Tx::element_at_with`
+  `rt.presented`), `rt.element_at` / `element_at_with` / `elements_at` / `elements_at_with` /
+  `Tx::element_at_with` / `Tx::elements_at*` / `Tx::elements_at*_any`
   (`Pick::{transparent, interactive, drop_targets}` to skip passive layers or target drop zones,
   `Picked::{path, key, rect, local}` for drawn bounds and element-local coordinates, and
   `Picked::data::<T>()` for the nearest value attached with `El::data` on the hit path),

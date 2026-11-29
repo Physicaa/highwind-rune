@@ -73,6 +73,19 @@ pub(super) struct DragFrameOutcome {
     pub dwm_frame: Option<u64>,
 }
 
+/// Whether the drag render target must match `size` exactly rather than reusing a larger capacited
+/// slot in [`super::gpu::DragTargetRing`].
+///
+/// Active compositors drawing their own passes into `Frame::target` may assume
+/// `target.texture().size() == size`. When an attached compositor reports `draws_own() == false`
+/// and the frame carries no `El::effect` slots or non-zero compositor marks, it delegates straight
+/// to `Frame::draw_ui`, which clips to `(0, 0)..size` via `apply_subrect_viewport` and safely
+/// reuses the capacited 2-slot shared texture ring without per-step reallocation.
+pub(super) fn drag_target_exact(app: &dyn WindowApp) -> bool {
+    app.has_compositor()
+        && (app.compositor_draws_own() || app.rt().paint.has_compositor_markers())
+}
+
 /// Runs one drag-sync frame against `seam` and feeds every presented-frame consumer.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_drag_frame<S: DragSeam>(
@@ -101,15 +114,14 @@ pub(super) fn run_drag_frame<S: DragSeam>(
 
     let now = crate::time::now();
     let srgb_blend = consumers.app.rt().srgb_blend();
-    let target_format = if srgb_blend {
-        consumers.base_format.remove_srgb_suffix()
-    } else {
-        consumers.base_format
-    };
-    let exact = consumers.app.has_compositor();
+    let target_format = crate::window::blend_target(consumers.base_format, srgb_blend);
+    let exact = drag_target_exact(consumers.app);
     profile.mark_start();
     let (slot_idx, slot_release) = {
         let _acq = StageGuard::enter(FrameStage::Acquire);
+        if sync.has_stale_device(&gpu.device) {
+            seam.release_swap_chain();
+        }
         let (_drag, slot_idx, slot) =
             sync.ensure_gpu_target(&gpu.device, size, target_format, exact)?;
         (slot_idx, slot.last_release)
@@ -127,20 +139,17 @@ pub(super) fn run_drag_frame<S: DragSeam>(
     profile.mark_built();
 
     let srgb_after = consumers.app.rt().srgb_blend();
-    let target_format = if srgb_after {
-        consumers.base_format.remove_srgb_suffix()
-    } else {
-        consumers.base_format
-    };
+    let target_format = crate::window::blend_target(consumers.base_format, srgb_after);
     if renderer.format() != target_format {
         renderer
             .try_set_format(&gpu.device, target_format)
             .map_err(|e| format!("drag target format switch: {e}"))?;
         renderer.set_srgb_blend(srgb_after);
     }
-    let (slot_idx, slot_release) = if srgb_after != srgb_blend {
+    let exact_after = drag_target_exact(consumers.app);
+    let (slot_idx, slot_release) = if srgb_after != srgb_blend || (exact_after && !exact) {
         let (_drag, idx, slot) =
-            sync.ensure_gpu_target(&gpu.device, size, target_format, exact)?;
+            sync.ensure_gpu_target(&gpu.device, size, target_format, exact_after)?;
         (idx, slot.last_release)
     } else {
         (slot_idx, slot_release)
@@ -296,7 +305,7 @@ impl Host {
         l.backoff_step(BackoffEvent::Lapsed);
         l.backoff_step(BackoffEvent::Presented);
 
-        let mut swap_chain = l.native.resize_sync.swap_chain.take();
+        let mut swap_chain = l.native.resize_sync.take_swap_chain();
         let mut dcomp_detached = l.native.resize_sync.dcomp_detached;
         let mut sync = std::mem::take(&mut l.native.resize_sync);
         let mut damage = std::mem::take(&mut l.damage);
@@ -338,7 +347,7 @@ impl Host {
                 || window.pre_present_notify(),
             )
         };
-        sync.swap_chain = swap_chain;
+        sync.put_swap_chain(swap_chain);
         sync.dcomp_detached = dcomp_detached;
         l.native.resize_sync = sync;
         l.damage = damage;

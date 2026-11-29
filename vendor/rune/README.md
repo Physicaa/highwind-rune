@@ -1,10 +1,11 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`e9233e3881e2eb7e6de2e6f54c9b84bc637bf68b` (MIT, see `LICENSE`). Its manifest
-expands inherited workspace settings and pins internal dependencies to that
-same revision. All other Rune crates and the eight upstream registry patches
-come from that git revision.
+`bf546c9688c9d2cdcdb2663c3b6bb258b8419bbe` (MIT, see `LICENSE`). Its `Cargo.toml`
+expands inherited package fields and dependencies, pins internal dependencies
+to that revision, and drops the standalone crate's workspace lint reference.
+All other Rune crates and the eight upstream registry patches come from the
+same git revision.
 
 Rex Rune enables `accessibility`, `dbus`, `metal-backend`, `ogg-audio`, `svg`,
 and `tooling`. It does not use Hunspell or Rune's default embedded faces.
@@ -18,19 +19,25 @@ both Linux and wasm at this revision.
 - **System appearance in `Tx`:** native host events already update `Cx::system_dark`
   and wake the frame. `Tx::system_dark` gives the same snapshot to `AppSpec::poll`
   so Rex Rune can change its workspace palette and terminal declaration before
-  the view commits, without starting a second platform listener. The changes
-  are confined to `src/el/tx.rs` and `src/runtime/frame/latch.rs`.
+  the view commits, without starting a second platform listener. The snapshot
+  lives in `src/el/tx.rs`, the getter follows upstream's split into
+  `src/el/tx/appearance.rs`, and `src/runtime/frame/latch.rs` populates it.
 - **Presentation override:** upstream [#2681](https://github.com/anomalyco/rune/pull/2681)
   chooses Mailbox when a frame-callback-paced Wayland surface advertises it,
-  including paced overlays, and AutoVsync otherwise. `RUNE_PRESENT_MODE`
+  including paced overlays, and AutoVsync otherwise by default. Rune's new
+  macOS `App::vsync(false)` still selects AutoNoVsync for an absent, automatic,
+  invalid or unsupported override. `RUNE_PRESENT_MODE`
   (`auto`, `fifo`, `fifo-relaxed`, `mailbox`, `immediate`) overrides that
   choice only for native top-level windows. Creation, recovery, reattachment
   and Windows CPU-to-GPU handover use the capabilities Rune already queried.
   Embedded surfaces and overlays always keep upstream policy.
-  `src/window/present.rs` implements the override; `src/window/surface.rs`,
-  `src/window/host/{create,gpu_loss}.rs`, `src/window/win32/handover.rs` and
-  `src/overlay/surface.rs` scope it. `src/window.rs` and `src/lib.rs` expose
-  `PresentChoice` and `choose_present` for Rex's tests.
+  The Rex-only `src/window/present.rs` implements the override;
+  `src/window/surface.rs`, `src/window/host/{create,gpu_loss}.rs` and
+  `src/window/win32/handover.rs` scope it. `src/window.rs` and `src/lib.rs` expose
+  `PresentChoice` and `choose_present` for Rex's tests. `present_mode` and
+  `present_mode_with` are also compiled on wasm so the platform-independent
+  test API can reuse Rune's policy. Surface configuration and environment
+  reads still compile only on native targets.
 - **Optional GSettings session-bus loss ([#79](../../docs/investigations/79-session-bus-loss.md)):**
   clear GIO's exit-on-close flag before creating GSettings in the shared
   preference reader. This now covers animation, double-click interval, contrast,

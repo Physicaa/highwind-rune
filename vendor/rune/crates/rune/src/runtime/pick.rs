@@ -1,4 +1,4 @@
-//! Point picking (`Runtime::element_at`, `element_at_with`, `element_at_in`, `contains`) and
+//! Point picking (`Runtime::element_at`, `elements_at`, `*_with`, `*_in`, `contains`) and
 //! picking options (`Pick`, `Picked`).
 use super::*;
 
@@ -263,6 +263,71 @@ impl RuntimeCore {
         hit.map(|i| self.picked(i, x, y))
     }
 
+    /// Every element drawn at window point (`x`, `y`) in points, topmost first, with the same
+    /// geometry, clipping and visibility rules as [`Runtime::element_at`]. Running handlers can
+    /// use [`Tx::elements_at`] or [`Tx::elements_at_any`] without holding a `Runtime`.
+    pub fn elements_at(&self, x: f32, y: f32) -> Vec<Picked> {
+        self.elements_at_with(x, y, Pick::default())
+    }
+
+    /// [`Runtime::elements_at`] with options, as [`Runtime::element_at_with`].
+    pub fn elements_at_with(&self, x: f32, y: f32, pick: Pick) -> Vec<Picked> {
+        self.elements_at_within(None, x, y, pick)
+    }
+
+    /// [`Runtime::elements_at`] restricted to an element and its descendants, topmost first.
+    /// `within` accepts a key or key path as [`Cx::layout`] does; a missing scope returns an
+    /// empty `Vec`.
+    pub fn elements_at_in(&self, within: &str, x: f32, y: f32) -> Vec<Picked> {
+        self.elements_at_in_with(within, x, y, Pick::default())
+    }
+
+    /// [`Runtime::elements_at_in`] with options, as [`Runtime::element_at_with`].
+    pub fn elements_at_in_with(&self, within: &str, x: f32, y: f32, pick: Pick) -> Vec<Picked> {
+        self.elements_at_within(Some(within), x, y, pick)
+    }
+
+    pub(super) fn elements_at_within(&self, within: Option<&str>, x: f32, y: f32, pick: Pick) -> Vec<Picked> {
+        let scope = match within {
+            Some(key) => match self.tree.selects_index(key) {
+                Some(i) => Some(i),
+                None => return Vec::new(),
+            },
+            None => None,
+        };
+        let mut indices = Vec::new();
+        if pick.interactive || pick.drop_targets {
+            let resolve = |id: NodeId| {
+                let i = *self.tree.node_index.get(&id)?;
+                (self.paint.drawn.get(i).is_some()
+                    && !self.subtree_exiting(i)
+                    && self.allowed(i)
+                    && scope.is_none_or(|scope| self.tree.is_descendant(i, scope)))
+                    .then_some(i)
+            };
+            self.hit.collect_hits(
+                pick.interactive,
+                pick.drop_targets,
+                |id, r| self.hit_contains(id, r, x, y),
+                resolve,
+                &mut indices,
+            );
+        } else {
+            let n = self.tree.nodes.len();
+            let order = self.paint.layer_paint_order();
+            let at = |k: usize| if order.is_empty() { k } else { order[k] };
+            let count = if order.is_empty() { n } else { order.len() };
+            for i in (0..count).rev().map(at) {
+                if scope.is_none_or(|scope| self.tree.is_descendant(i, scope))
+                    && self.pickable(i, x, y, pick)
+                {
+                    indices.push(i);
+                }
+            }
+        }
+        indices.into_iter().map(|i| self.picked(i, x, y)).collect()
+    }
+
     /// Whether window point (`x`, `y`), in points, is inside the drawn, clipped and turned box
     /// of the element keyed `key`, whatever is drawn above it and whether or not it has handlers.
     /// False when there is no such element, it is exiting or fully transparent. Same geometry
@@ -365,6 +430,14 @@ impl RuntimeCore {
         snapshot
     }
 
+    /// [`Self::hover_live`], through the path's id (`TreeState::find_path`) rather than a scan.
+    fn hover_node(&self, path: &str) -> Option<usize> {
+        let found = self.tree.find_path(path, |i| !self.subtree_exiting(i) && !self.subtree_unmounted(i)).filter(|&i| self.allowed(i));
+        #[cfg(test)]
+        assert_eq!(found, self.hover_live(path), "finding {path:?} to hover differs from hover_live");
+        found
+    }
+
     fn node_visually_contains(&self, i: usize, x: f32, y: f32) -> bool {
         !self.subtree_exiting(i)
             && !self.subtree_unmounted(i)
@@ -411,7 +484,7 @@ impl RuntimeCore {
         let mut link = None;
         let mut hit = false;
         if let Some(cap) = self.pointer.captured_path() {
-            let cap_i = self.hover_live(cap)?;
+            let cap_i = self.hover_node(cap)?;
             let cap_on = if self.pointer.pressing() {
                 self.pointer.press_inside()
             } else {
@@ -457,12 +530,12 @@ impl RuntimeCore {
     fn live_hover_snapshot(&self, prev: Option<&crate::el::HoverSnapshot>, allow_ancestors: bool) -> Option<crate::el::HoverSnapshot> {
         let mut paths = Vec::new();
         let mut keep = |p: &str| {
-            if self.hover_live(p).is_some() {
+            if self.hover_node(p).is_some() {
                 Self::push_hover_leaf(&mut paths, p);
             } else if allow_ancestors {
                 let mut cur = p;
                 while let Some((above, _)) = cur.rsplit_once('/') {
-                    if self.hover_live(above).is_some() && crate::el::innermost_hover_key(above).is_some() {
+                    if self.hover_node(above).is_some() && crate::el::innermost_hover_key(above).is_some() {
                         Self::push_hover_leaf(&mut paths, above);
                         break;
                     }
@@ -474,7 +547,7 @@ impl RuntimeCore {
         if let Some(prev) = prev {
             for p in &prev.paths { keep(p); }
             if let Some((p, id)) = prev.link.as_ref()
-                && self.hover_live(p).is_some_and(|i| !self.node_disabled(i))
+                && self.hover_node(p).is_some_and(|i| !self.node_disabled(i))
             {
                 link = Some((p.clone(), id.clone()));
             }
@@ -483,13 +556,13 @@ impl RuntimeCore {
             if let Some(p) = self.pointer.hovered.as_deref() { keep(p); }
             for p in &self.pointer.hover_within { keep(p); }
             if let Some(l) = self.pointer.link_hover.as_deref()
-                && self.hover_live(&l.path).is_some_and(|i| !self.node_disabled(i))
+                && self.hover_node(&l.path).is_some_and(|i| !self.node_disabled(i))
             {
                 link = Some((l.path.clone(), l.link_id.clone()));
             }
         }
         if paths.is_empty() && link.is_none() { return None; }
-        let unkeyed_hit = self.pointer.hover_hit.as_deref().is_some_and(|p| self.hover_live(p).is_some());
+        let unkeyed_hit = self.pointer.hover_hit.as_deref().is_some_and(|p| self.hover_node(p).is_some());
         let key = link.as_ref().map(|(_, id)| id.clone())
             .or_else(|| paths.iter().find_map(|p| crate::el::innermost_hover_key(p)))
             .or_else(|| unkeyed_hit.then(|| paths.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_owned())).flatten());

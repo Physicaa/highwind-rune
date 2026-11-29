@@ -21,7 +21,7 @@ use crate::platform::win32::dib::{Blit, Dib, Prefault};
 use crate::render::cpu_boot::{CpuPainter, HalfRounding, Scene, Target};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
-use crate::window::chrome::{self, sync_chrome_core, sync_platform_core};
+use crate::window::chrome::{self, sync_platform_core};
 use crate::window::handle::native_window_number;
 use crate::window::host::Host;
 use crate::window::host::stepping::FrameMove;
@@ -227,7 +227,8 @@ impl Host {
         self.native_handle.native.number.store(native_window_number(&window).unwrap_or(0), Ordering::Release);
         let native = {
             let mode = SurfaceMode::Cpu { cpu: Cpu { buffer: Buffer::Touching(prefault, capacity), painter, half, shown: Shown::Nothing, show: Some(focus), degraded: false }, job: GpuJob::Waiting { tries: 0, retry_at: None } };
-            Native { cloak, frame, mode, a11y_start, ..Default::default() }
+            let aspect_ratio = self.aspect_ratio.and_then(|r| crate::platform::win32::AspectRatio::install(&window, r));
+            Native { cloak, frame, aspect_ratio, mode, a11y_start, ..Default::default() }
         };
         self.win = Some(Win {
             a11y,
@@ -260,7 +261,6 @@ impl Host {
                 w.resize_surface(None, size);
                 rt.set_viewport((w.config.width as f32 / scale, w.config.height as f32 / scale), scale);
             }
-            sync_chrome_core(rt, w, self.chrome, self.titlebar);
             sync_screen_origin_core(rt, &w.window);
         }
         // If `on_window` or `on_window_geometry` already asked to close/quit/minimize at creation,
@@ -287,6 +287,7 @@ impl Host {
     /// changed, and only those rectangles go to the window. While handing over, the GPU draws the
     /// same instances too.
     pub(in crate::window) fn draw_cpu(&mut self, resizing: bool) {
+        self.reset_frame_hold();
         let seq = self.frame_reports.next_seq();
         let _stage_scope = self.observability.scope_stages(seq);
         let mut frame = CpuWindowFrame {
@@ -391,6 +392,7 @@ impl FrameHost for CpuWindowFrame<'_> {
             self.host.app.clock_advance(&mut self.host.clock, now, false)
         };
         if self.hidden && let Some(l) = self.host.win.as_mut() { l.hidden_pace.rendered(now); }
+        let _ = self.host.app.rt_mut().take_hold_frame();
         crate::marks::mark_once(&FIRST_LAYOUT, "frame.first.layout");
         StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: None }
     }

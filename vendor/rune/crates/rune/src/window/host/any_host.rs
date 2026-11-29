@@ -23,9 +23,11 @@ impl AnyHost for Host {
     fn has_live_wayland_layer(&self) -> bool {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         return self.wayland
+            && !self.gpu_loss_failed()
             && self.win.as_ref().is_some_and(|w| {
                 w.native.wayland_backdrop.as_ref().is_some_and(|b| b.needs_wake_on_read())
                     || w.native.wayland_present.as_ref().is_some_and(|p| p.needs_wake_on_read())
+                    || w.native.activator.needs_wake_on_read()
             });
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         false
@@ -33,9 +35,11 @@ impl AnyHost for Host {
     fn has_pending_platform_events(&self) -> bool {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         return self.wayland
+            && !self.gpu_loss_failed()
             && self.win.as_ref().is_some_and(|w| {
                 w.native.wayland_backdrop.as_ref().is_some_and(|b| b.has_pending_events())
                     || w.native.wayland_present.as_ref().is_some_and(|p| p.has_pending_events())
+                    || w.native.activator.has_pending_events()
             });
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         false
@@ -98,10 +102,15 @@ impl AnyHost for Host {
         let resize_sync = win.and_then(|w| w.native.resize_sync.deadline());
         #[cfg(not(target_os = "windows"))]
         let resize_sync = None;
+        #[cfg(target_os = "windows")]
+        let video_opaque = win.and_then(|w| w.native.video_layers.opaque_deadline());
+        #[cfg(not(target_os = "windows"))]
+        let video_opaque = None;
         runtime.into_iter()
             .chain(handover)
             .chain(covered_draw)
             .chain(resize_sync)
+            .chain(video_opaque)
             .chain(win.and_then(|w| w.first_frame.deadline().map(|(retry, _)| retry)))
             .chain(win.and_then(|w| w.first_frame.ready_deadline()))
             .chain(win.and_then(Win::cloak_deadline))
@@ -111,7 +120,9 @@ impl AnyHost for Host {
             .chain(self.files.pointer.as_ref().filter(|_| shown.is_some()).map(|_| now + DROP_SAMPLE))
             .chain(shown.and_then(|w| w.cursor.reassert_at(now)))
             .chain(self.rest.deadline())
+            .chain(self.frame_hold.deadline())
             .chain(wayland_drop_deadline(win))
+            .chain(wayland_activation_deadline(win))
             .chain(dxgi_present_deadline(win, self.frame_presented.has_pending()))
             .chain(self.window_script.as_ref().and_then(|s| s.next_at()))
             .min()
@@ -218,6 +229,7 @@ impl Host {
         }
         let _input = crate::input::time::arrived_now();
         self.app.rt_mut().pointer_motion(mx, my);
+        self.reset_frame_hold();
         if let Some(w) = self.win.as_mut() {
             w.timer_frame.no_longer_quiet();
             w.loop_frame.touched();
@@ -322,6 +334,7 @@ impl Host {
     }
 
     fn terminate_in_turn(&mut self) {
+        self.reset_frame_hold();
         self.shared.close_overlays();
         // Once: a window that already closed ran its hook then.
         if !self.closes() { return; }
@@ -330,7 +343,10 @@ impl Host {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        self.wayland_drop_closed();
+        {
+            self.cancel_wayland_activation();
+            self.wayland_drop_closed();
+        }
     }
 
     fn quit_hook_in_turn(&mut self) {
@@ -384,6 +400,8 @@ impl Host {
         #[cfg(target_os = "windows")]
         self.watch_resize_sync(crate::time::now());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.poll_wayland_activation(crate::time::now());
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(attempt) = self.win.as_ref().and_then(|w| w.native.drop_binding.grace_attempt())
             && self.win.as_ref().and_then(|w| w.native.drop_binding.deadline()).is_some_and(|due| due <= crate::time::now())
         {
@@ -395,6 +413,11 @@ impl Host {
         #[cfg(target_os = "windows")]
         if let Some(w) = &mut self.win && w.covered_draw.due(crate::time::now()) {
             w.covered_draw = w.covered_draw.step(CoveredDrawEvent::Due);
+            w.request_redraw();
+        }
+        // No clip has wanted a layer for a while: a frame puts the swap chain back to opaque.
+        #[cfg(target_os = "windows")]
+        if let Some(w) = &mut self.win && w.native.video_layers.opaque_due(crate::time::now) {
             w.request_redraw();
         }
         if let Some(w) = &mut self.win && let Some((retry, until)) = w.first_frame.deadline() && retry <= crate::time::now() {
@@ -422,6 +445,7 @@ impl Host {
             self.life.cover(Cover::Surface, false);
             if launcher || self.life.shown() { w.request_redraw(); }
         }
+        self.tick_frame_hold(crate::time::now());
         self.rest_step(RestEvent::Woke { now: crate::time::now() });
         if let Some(w) = &mut self.win && !self.life.shown() && w.hidden_pace.take_due(crate::time::now()) {
             w.request_redraw();
@@ -473,9 +497,12 @@ impl Host {
                         }
                         None => true,
                     };
-                    if frame && let Some(w) = &mut self.win {
-                        w.timer_frame.asked_quiet(now);
-                        w.request_redraw();
+                    if frame {
+                        self.reset_frame_hold();
+                        if let Some(w) = &mut self.win {
+                            w.timer_frame.asked_quiet(now);
+                            w.request_redraw();
+                        }
                     }
                 }
             } else {
@@ -497,7 +524,10 @@ impl Host {
         }
         self.flush_files(event_loop);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        self.poll_wayland_backdrop();
+        {
+            self.poll_wayland_backdrop();
+            self.poll_wayland_activation(crate::time::now());
+        }
         self.drain_frame_presented();
         // Another window switched the font families (`Tx::set_font_families`).
         if self.app.rt_mut().follow_font_families() && let Some(w) = &mut self.win {
@@ -593,6 +623,14 @@ fn look_deadline(win: Option<&Win>, life: Life) -> Option<Instant> {
 fn wayland_drop_deadline(win: Option<&Win>) -> Option<Instant> {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return win.and_then(|w| w.native.drop_binding.deadline());
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    { let _ = win; None }
+}
+
+/// When a Wayland window's in-flight `xdg_activation_token_v1` request times out.
+fn wayland_activation_deadline(win: Option<&Win>) -> Option<Instant> {
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    return win.and_then(|w| w.native.activator.deadline());
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     { let _ = win; None }
 }

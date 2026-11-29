@@ -238,7 +238,7 @@ pub(super) fn prepare_window_render(
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         unreachable!("window and gpu live across frame");
     };
-    let target_format = if host.app.rt().srgb_blend() { l.config.format.remove_srgb_suffix() } else { l.config.format };
+    let target_format = crate::window::blend_target(l.config.format, host.app.rt().srgb_blend());
     let view = drawable.texture.create_view(&wgpu::TextureViewDescriptor {
         format: (target_format != l.config.format).then_some(target_format),
         ..Default::default()
@@ -262,7 +262,7 @@ pub(super) fn prepare_window_render(
                 let premultiplied = l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
                 let punch_ready = renderer.surface_punch_ready();
                 let native = &mut l.native;
-                let layers = native.video_layers.frame(&rt.surfaces, native.mode.handover(), premultiplied, punch_ready);
+                let layers = native.video_layers.frame(&rt.surfaces, &rt.instances, native.mode.handover(), premultiplied, punch_ready);
                 renderer.set_punched_surfaces(layers.punched);
                 layers_again = layers.again;
             }
@@ -484,6 +484,7 @@ pub(super) fn submit_and_present_window(
             (l.config.width, l.config.height),
             rt.window_scale(),
             rt.paint.wayland_material_blurs(),
+            rt.paint.has_materials(),
             false,
         );
     }
@@ -588,7 +589,7 @@ pub(super) fn submit_and_present_window(
     // any synchronous wait above; a lost frame must keep `surface_retries` moving toward GiveUp.
     if finalize_present_retries(gpu.is_lost(), &mut l.surface_retries) {
         #[cfg(target_os = "windows")]
-        l.native.video_layers.drawn(|key| renderer.surface_drew_isolated(key));
+        l.native.video_layers.drawn(l.native.mode.handover(), |key| renderer.surface_drew_isolated(key));
         crate::window::frame_presented();
         crate::render::gpu_events::presented();
         #[cfg(target_os = "macos")]

@@ -559,3 +559,109 @@ fn metal_layer_shrinks_drawable_size_while_hidden_and_restores_before_draw() {
     desc.backends = wgpu::Backends::METAL;
     check_instance(wgpu::Instance::new(desc), "wgpu-metal");
 }
+
+/// Verifies on a standalone detached `CAMetalLayer` (never attached to any `NSWindow` or
+/// `NSView`) that `surface_config_with(..., vsync)` drives `CAMetalLayer.displaySyncEnabled`
+/// (`true` -> synced `AutoVsync`, `false` -> unsynced `AutoNoVsync`) on both Rune's native Metal
+/// backend and wgpu's Metal backend.
+#[test]
+fn metal_layer_display_sync_follows_vsync_setting() {
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+
+    let check_instance = |instance: wgpu::Instance, label: &str| {
+        // SAFETY: new off-screen layer, never added to a window or view, used on this thread only.
+        let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
+        // SAFETY: `layer` outlives `surface`.
+        let surface = unsafe { instance.create_surface_unsafe(target) }.expect("Metal surface");
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .expect("Metal adapter");
+        let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("Metal device");
+        let display_sync = || -> bool {
+            // SAFETY: `layer` is a live `CAMetalLayer`; `displaySyncEnabled` returns `BOOL`.
+            let on: Bool = unsafe { msg_send![&*layer, displaySyncEnabled] };
+            on.as_bool()
+        };
+
+        let (synced, _) = crate::window::surface_config_with(&surface, &adapter, (64, 32), true, false, false, true)
+            .expect("synced surface config");
+        assert_eq!(synced.present_mode, wgpu::PresentMode::AutoVsync, "{label}: default vsync uses AutoVsync");
+        surface.configure(&device, &synced);
+        assert!(display_sync(), "{label}: default vsync enables CAMetalLayer.displaySyncEnabled");
+
+        let (unsynced, _) = crate::window::surface_config_with(&surface, &adapter, (64, 32), true, false, false, false)
+            .expect("unsynced surface config");
+        assert_eq!(unsynced.present_mode, wgpu::PresentMode::AutoNoVsync, "{label}: vsync(false) uses AutoNoVsync");
+        surface.configure(&device, &unsynced);
+        assert!(!display_sync(), "{label}: vsync(false) disables CAMetalLayer.displaySyncEnabled");
+        drop(surface);
+    };
+
+    #[cfg(feature = "metal-backend")]
+    check_instance(crate::gpu::metal::instance(), "native-metal");
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::METAL;
+    check_instance(wgpu::Instance::new(desc), "wgpu-metal");
+}
+
+objc2::define_class!(
+    /// A view-like delegate whose window is covered: `occlusionState` reads 0.
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[name = "RuneTestCoveredWindow"]
+    struct CoveredWindow;
+
+    impl CoveredWindow {
+        #[unsafe(method(window))]
+        fn window(&self) -> *const Self { self }
+
+        #[unsafe(method(occlusionState))]
+        fn occlusion_state(&self) -> usize { 0 }
+    }
+);
+
+objc2::define_class!(
+    /// A delegate whose `window` answers no `occlusionState`.
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[name = "RuneTestBareWindow"]
+    struct BareWindow;
+
+    impl BareWindow {
+        #[unsafe(method(window))]
+        fn window(&self) -> *const Self { self }
+    }
+);
+
+/// `layer_occluded` sends `window` and `occlusionState` only to objects that answer them: a
+/// delegate that isn't a view is passed over for the next one up the tree, and a window without
+/// an occlusion state reads as on screen, where either send would raise an exception.
+#[test]
+fn layer_occluded_skips_delegates_without_a_window() {
+    use objc2::ClassType;
+    use objc2::runtime::{AnyClass, AnyObject, NSObject};
+    // SAFETY: new layers and delegates, used on this thread only; the delegates outlive the walks.
+    unsafe {
+        let new_layer = || -> Retained<AnyObject> { msg_send![AnyClass::get(c"CALayer").unwrap(), new] };
+        let (parent, layer) = (new_layer(), new_layer());
+        let _: () = msg_send![&*parent, addSublayer: &*layer];
+        let plain: Retained<NSObject> = msg_send![NSObject::class(), new];
+        let covered: Retained<CoveredWindow> = msg_send![CoveredWindow::class(), new];
+        let bare: Retained<BareWindow> = msg_send![BareWindow::class(), new];
+
+        let _: () = msg_send![&*layer, setDelegate: &*plain];
+        assert!(!layer_occluded(&layer), "no window anywhere up the tree");
+        let _: () = msg_send![&*parent, setDelegate: &*covered];
+        assert!(layer_occluded(&layer), "the walk passes a delegate without a window");
+        let _: () = msg_send![&*layer, setDelegate: &*bare];
+        assert!(!layer_occluded(&layer), "a window without an occlusion state reads as on screen");
+        let _: () = msg_send![&*layer, setDelegate: &*covered];
+        assert!(layer_occluded(&layer), "the first view's window decides");
+
+        let null: *const AnyObject = std::ptr::null();
+        let _: () = msg_send![&*layer, setDelegate: null];
+        let _: () = msg_send![&*parent, setDelegate: null];
+    }
+}
