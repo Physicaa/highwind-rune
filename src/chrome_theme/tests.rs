@@ -303,3 +303,13 @@ fn theme_reads_are_bounded_and_invalid_imports_fall_back_without_rewriting_setti
         assert_eq!(id.preset().name, "Midnight");
     }
 }
+
+#[test]
+fn s2_dark_uses_steel_blue_accent() {
+    let preset = ChromeTheme::from_id("s2-dark").preset();
+    assert_eq!(preset.palette.accent, 0x60a5fa);
+    assert_eq!(preset.palette.accent2, 0x93c5fd);
+    assert_eq!(preset.palette.muted, 0x94a3b8);
+    assert_eq!(preset.theme().cursor, Some(0x93c5fd));
+    assert_legible(preset.palette);
+}

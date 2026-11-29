@@ -50,7 +50,7 @@ Progress bars under tab pills and pane names use `ACCENT` (working), `WARNING` (
 
 Midnight declares only its navy background and dark polarity, leaving text, cursor and ANSI colours to Rex. The other paired themes also declare foreground, cursor and 16 ANSI colours. Cursor text and selection colours are drawn locally; Gruvbox Dark, like Midnight, leaves them at their defaults. In every palette `MUTED` on `CARD` and `INK` on `POPOVER` meet WCAG AA (4.5:1); `WARNING` and `DANGER` are at least 3:1 on both surfaces (including the two monochrome Silver Point palettes) and always carry a word. Switching palettes is instant: colours change in one frame, with no crossfade.
 
-Dark chrome lifts controls with a translucent white tint; light chrome uses translucent dark ink. Hover is 7%, press 11%; hairlines use the palette border or a quiet tint, and focus uses `ACCENT`. Light popovers cast a gentle shadow and modal scrims thin to 32%. S2Code Dark uses an obsidian `#0c1119` canvas, `#121923` sidebar, `#161d28` popover and `#7c83ff` indigo accent with `#0c1119` button text. The selected session and tab use a restrained lift inside an 8 pt radius and 1 pt rim.
+Dark chrome lifts controls with a translucent white tint; light chrome uses translucent dark ink. Hover is 7%, press 11%; hairlines use the palette border or a quiet tint, and focus uses `ACCENT`. Light popovers cast a gentle shadow and modal scrims thin to 32%. S2Code Dark uses an obsidian `#0c1119` canvas, `#121923` sidebar, `#161d28` popover and `#60a5fa` steel-blue accent (`#93c5fd` secondary) with `#0c1119` button text. The selected session and tab use a restrained lift inside an 8 pt radius and 1 pt rim.
 
 ## Typography
 
