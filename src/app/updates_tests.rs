@@ -63,29 +63,6 @@ fn updater_stale_workspace_notice_actions_never_lower_verified_version() {
 }
 
 #[test]
-fn updater_restart_requests_normal_shutdown_instead_of_exec_in_callback() {
-    let mut ws = workspace();
-    ws.updates.channel = InstallChannel::Tarball;
-    let binary = std::path::PathBuf::from("/nonexistent/rex-rune");
-    ws.updates.installation = Installation::Ready(binary.clone());
-    let restart = ws.restart.clone();
-    ws.open_updates_settings();
-    let mut rt = runtime(ws);
-    for _ in 0..60 {
-        rt.frame(1. / 60.);
-    }
-    click(&mut rt, "updates-restart");
-    assert_eq!(*restart.lock().unwrap(), Some(binary));
-    assert!(
-        !rt.state
-            .notices
-            .iter()
-            .any(|notice| notice.text.contains("Restart failed"))
-    );
-    let _ = std::fs::remove_file(&rt.state.settings_path);
-}
-
-#[test]
 fn updater_controls_are_channel_gated_and_show_progress_error_and_restart() {
     let mut ws = workspace();
     ws.updates.channel = InstallChannel::Tarball;
@@ -399,24 +376,16 @@ fn a_pacman_update_reports_each_ending_and_restarts_only_after_an_upgrade() {
         assert!(has(&rt, "updates-install-now") && has(&rt, "updates-copy-command"));
     }
 
-    // An upgrade: Restart to finish.
-    let restart = rt.state.restart.clone();
+    // The client the package installs, even if this process started from a deleted file.
     rt.update(|s, _| s.finish_pacman_update(Outcome::Installed));
     settle(&mut rt);
     assert!(has(&rt, "updates-restart"));
     assert!(!has(&rt, "updates-install-now"));
     rt.state.install_update_now();
     assert!(matches!(
-        rt.state.updates.installation,
-        Installation::Ready(_)
+        &rt.state.updates.installation,
+        Installation::Ready(binary) if binary == std::path::Path::new("/usr/bin/rex-rune")
     ));
-    click(&mut rt, "updates-restart");
-    // The client the package installs, whatever path this process was started from: after
-    // a system upgrade under a running client, that path names a deleted file.
-    assert_eq!(
-        *restart.lock().unwrap(),
-        Some(std::path::PathBuf::from("/usr/bin/rex-rune"))
-    );
     let _ = std::fs::remove_file(&rt.state.settings_path);
 }
 

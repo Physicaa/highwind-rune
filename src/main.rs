@@ -55,7 +55,7 @@ fn main() -> anyhow::Result<()> {
             recovery_notice.or(Some(app::StartupNotice::Error(notice)))
         }
     };
-    if let Some(binary) = app::run(options, recovery_notice)? {
+    if let Some(binary) = app::run(options, recovery_notice, |_| {})? {
         // The workspace is gone and host shutdown has completed before replacing
         // the process. Preserve per-launch font/window/connection overrides.
         let error = reexec(binary, &restart_args(args));

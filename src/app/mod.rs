@@ -393,9 +393,11 @@ pub enum StartupNotice {
     Info(String),
 }
 
+/// `prepare_workspace` lets the native fixture seed a completed update before the first frame.
 pub fn run(
     mut options: Options,
     recovery_notice: Option<StartupNotice>,
+    prepare_workspace: impl FnOnce(&mut Workspace) + 'static,
 ) -> anyhow::Result<Option<std::path::PathBuf>> {
     // Before settings are read: they are resolved against this platform's defaults.
     platform::keys::init();
@@ -444,6 +446,7 @@ pub fn run(
                 Some(StartupNotice::Info(notice)) => workspace.inform(notice),
                 None => {}
             }
+            prepare_workspace(&mut workspace);
             workspace
         })
         .args(rune_args)
