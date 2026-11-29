@@ -378,7 +378,7 @@ static COMMAND_KEY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 
 /// Put this client's own shortcuts on the Command key. The app calls this once, at startup
 /// on macOS, before anything reads the defaults. Nothing else does, so tests and the probes
-/// see the Control-key defaults on every platform.
+/// see the platform's Control-key defaults.
 pub fn use_command_key() {
     COMMAND_KEY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
@@ -390,20 +390,40 @@ pub fn command_key() -> bool {
 
 /// Built-in defaults are declared to Rex, never copied into the user's file.
 pub fn defaults() -> KeymapDefault {
-    defaults_on(command_key())
+    defaults_for(if command_key() {
+        DefaultPlatform::Macos
+    } else {
+        crate::platform::CONTROL_KEYMAP
+    })
 }
 
-/// The built-in defaults for a platform whose shortcuts are on Control (Linux, Windows) or
-/// on Command (macOS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultPlatform {
+    Linux,
+    Windows,
+    Macos,
+}
+
+/// The Linux Control or macOS Command preset, independent of the running platform.
+pub fn defaults_on(command: bool) -> KeymapDefault {
+    defaults_for(if command {
+        DefaultPlatform::Macos
+    } else {
+        DefaultPlatform::Linux
+    })
+}
+
+/// The built-in defaults for one platform, independent of the running platform.
 ///
 /// The Command set is the Control set with Command in Control's place, except where a Mac
-/// has its own habit. Control needed Shift to stay clear of the keys a terminal reads
+/// has its own habit. Control often needs Shift to stay clear of the keys a terminal reads
 /// (Ctrl+C, Ctrl+T, Ctrl+W); Command reaches no program, so copy, paste, find, new tab and
 /// close are the plain keys every Mac app uses. Splits and pane focus follow the Mac
 /// terminals: ⌘D and ⇧⌘D, and ⌥⌘ with an arrow. Tabs also turn on ⇧⌘[ and ⇧⌘], since a
 /// Mac keyboard has no Page Up, and ⌘A selects the terminal's text, which on Control is the
 /// program's Ctrl+A. Control+Tab stays Control+Tab, as it is in Mac apps.
-pub fn defaults_on(command: bool) -> KeymapDefault {
+/// Windows also binds Ctrl+V to paste. Linux and macOS leave it to terminal programs.
+pub fn defaults_for(platform: DefaultPlatform) -> KeymapDefault {
     // `mod` is the platform's modifier; the second spelling, when there is one, is the Mac's.
     const ACTIONS: &[(&str, Option<&str>, &str)] = &[
         ("mod+k", None, "session.switch"),
@@ -438,6 +458,7 @@ pub fn defaults_on(command: bool) -> KeymapDefault {
         ("mod+[Numpad0]", None, "client.zoom.reset"),
         ("mod+0", None, "client.zoom.reset"),
     ];
+    let command = platform == DefaultPlatform::Macos;
     let primary = if command { "cmd" } else { "ctrl" };
     // Written in the canonical order of modifiers, which puts Command last.
     let canonical = |keys: String| {
@@ -452,6 +473,10 @@ pub fn defaults_on(command: bool) -> KeymapDefault {
     let mut bindings = Vec::new();
     for &(control, mac, action) in ACTIONS {
         bindings.push(Binding::new([keys(control, mac)], action));
+    }
+    if platform == DefaultPlatform::Windows {
+        // Menus show the last paste binding.
+        bindings.push(Binding::new(["ctrl+v"], "pane.paste"));
     }
     if command {
         // Listed after the Page keys, so these are the ones Commands and menus show.
@@ -889,7 +914,7 @@ mod tests {
 
     #[test]
     fn defaults_are_canonical_and_include_search_global_navigation_and_zoom_variants() {
-        let layer = defaults();
+        let layer = defaults_on(false);
         assert_eq!(layer.name, "linux");
         assert!(layer.removals.is_empty());
         assert_eq!(layer.bindings.len(), 39);
@@ -928,11 +953,43 @@ mod tests {
     }
 
     #[test]
+    fn paste_defaults_are_platform_specific_and_windows_control_v_is_removable() {
+        for (platform, expected) in [
+            (DefaultPlatform::Linux, &["ctrl+shift+v"][..]),
+            (DefaultPlatform::Windows, &["ctrl+shift+v", "ctrl+v"]),
+            (DefaultPlatform::Macos, &["cmd+v"]),
+        ] {
+            let layer = defaults_for(platform);
+            let paste: Vec<_> = layer
+                .bindings
+                .iter()
+                .filter(|b| b.action == "pane.paste")
+                .map(|b| b.keys.join(">"))
+                .collect();
+            assert_eq!(paste, expected, "{platform:?}");
+            assert_eq!(
+                layer.bindings.iter().any(|b| b.keys == ["ctrl+v"]),
+                platform == DefaultPlatform::Windows
+            );
+        }
+
+        let windows = defaults_for(DefaultPlatform::Windows);
+        assert_eq!(
+            windows.bindings.len(),
+            defaults_on(false).bindings.len() + 1
+        );
+        let removal = Overrides::parse(&json!([{"keys": "ctrl+v", "action": null}]));
+        let resolved = resolve(&[windows], &removal, &[]);
+        assert!(on(&resolved, &["ctrl+v"]).is_empty());
+        assert_eq!(on(&resolved, &["ctrl+shift+v"])[0].action, "pane.paste");
+    }
+
+    #[test]
     fn the_command_defaults_bind_the_same_actions_on_the_command_key() {
         let (control, command) = (defaults_on(false), defaults_on(true));
         assert_eq!(
             defaults().bindings,
-            control.bindings,
+            defaults_for(crate::platform::CONTROL_KEYMAP).bindings,
             "Control until the app says so"
         );
         assert_eq!(command.name, control.name);

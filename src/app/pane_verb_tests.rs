@@ -633,7 +633,11 @@ fn a_rebound_verb_shows_its_keys_in_the_menu() {
     };
     assert_eq!(detail(&rt, "Select all"), "Ctrl Shift A");
     assert_eq!(detail(&rt, "Copy"), "Ctrl Shift C");
-    assert_eq!(detail(&rt, "Paste"), "Ctrl Shift V");
+    let paste = match rex_rune::platform::CONTROL_KEYMAP {
+        rex_rune::keymap::DefaultPlatform::Windows => "Ctrl V",
+        _ => "Ctrl Shift V",
+    };
+    assert_eq!(detail(&rt, "Paste"), paste);
     assert_eq!(detail(&rt, "Reset terminal"), "", "unbound by default");
     press(&mut rt, Key::Escape);
     ctrl_shift(&mut rt, 'a');

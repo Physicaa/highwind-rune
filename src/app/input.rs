@@ -10,8 +10,21 @@ use super::{
     panel::{Intent, PanelKind},
     workspace::{HostId, Workspace},
 };
-use rex_rune::connection::Command;
+use rex_rune::{
+    connection::Command,
+    keymap::{Chord, Key as BindingKey, Modifiers},
+};
 use rune::{Ime, Key, KeyEvent, PhysicalKeyCode as Code, Tx};
+
+const COPY_BLOCK_CHORD: Chord = Chord {
+    modifiers: Modifiers {
+        ctrl: true,
+        alt: false,
+        shift: false,
+        logo: false,
+    },
+    key: BindingKey::Character('v'),
+};
 
 /// The platform's shortcut modifier: Control, or Command on a Mac.
 fn ctrl(ev: &KeyEvent) -> bool {
@@ -91,8 +104,16 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
     let searching = s.panel.is_none() && term.is_some_and(|t| t.search.is_some());
     let has_selection = term.is_some_and(super::term::Term::has_selection);
     let step = s.bindings.sequence.advance(map, input, |i| {
-        let binding = &map.bindings[i].binding;
+        let candidate = &map.bindings[i];
+        let binding = &candidate.binding;
         if !in_mode && binding.mode.is_some() {
+            return false;
+        }
+        // Ctrl+V starts a rectangular selection in copy mode, even if bound to Paste.
+        if in_copy
+            && binding.action == "pane.paste"
+            && candidate.chords.as_deref() == Some(&[COPY_BLOCK_CHORD])
+        {
             return false;
         }
         if binding.action == "linux.mode.block" {

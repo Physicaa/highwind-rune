@@ -8,7 +8,7 @@ use crate::app::{
 };
 use rex_rune::{
     connection::{Command, Connection, HostCommand, TerminalSender},
-    keymap::Overrides,
+    keymap::{self, DefaultPlatform, Overrides},
     settings::interface::ToolbarBehavior,
     terminal::{
         Renderer,
@@ -436,6 +436,57 @@ fn single_action_registration_keymap_shortcuts_and_entry_guards() {
         &mut tx
     ));
     assert_eq!(ws.active_copy_mode().unwrap().epoch, 6);
+}
+
+#[test]
+fn control_v_starts_block_selection_even_when_bound_to_paste() {
+    for platform in [
+        DefaultPlatform::Windows,
+        DefaultPlatform::Linux,
+        DefaultPlatform::Macos,
+    ] {
+        let (mut ws, _host_rx) = tabbed_workspace("single");
+        if platform != DefaultPlatform::Windows {
+            ws.settings.shortcut_file.overrides =
+                Overrides::parse(&json!([{"keys": "ctrl+v", "action": "pane.paste"}]));
+        }
+        ws.local_keymap = keymap::resolve(
+            &[keymap::defaults_for(platform)],
+            &ws.settings.shortcut_file.overrides,
+            &actions::declarations(),
+        );
+        let (sender, sent) = flume::unbounded();
+        let mut harness = Harness::new(40, 8, "block:a", b"first line\r\nsecond line");
+        harness.attach(&mut ws, &sender);
+        let (mut rt, clipboard) = copy_runtime(ws, (1024., 700.));
+        clipboard.set_text("should not paste");
+        rt.update(|s, tx| {
+            assert!(actions::run(s, copy_mode::ACTION, &Value::Null, tx));
+        });
+        assert!(harness.pump(&mut rt, &sent).is_empty());
+
+        let event = key_ev(
+            Key::Command('v'),
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
+        for (down, repeat) in [(true, false), (true, true), (false, false)] {
+            send_key(&mut rt, Some(Code::KeyV), event.clone(), down, repeat);
+        }
+        assert!(harness.pump(&mut rt, &sent).is_empty(), "{platform:?}");
+        assert_eq!(
+            rt.state.active_copy_mode().unwrap().unit,
+            Some(CopyUnit::Block),
+            "{platform:?}"
+        );
+        assert_eq!(
+            harness.copy.view(&harness.terminal).unwrap().unwrap().unit,
+            Some(CopyUnit::Block),
+            "{platform:?}"
+        );
+    }
 }
 
 #[test]
