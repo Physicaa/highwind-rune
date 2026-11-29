@@ -148,33 +148,34 @@ acceptance and every native macOS interaction are not checked by that CI job.
 ## Windows
 
 A source build only, for `x86_64-pc-windows-msvc`. There is no Windows release or
-installer. Nobody has run the native client UI on Windows or checked attachment
-to a real server there. CI on `windows-2025` compiles the probes and app, runs the
-full unit and headless UI suite (including platform and DirectWrite font tests),
-separately runs the no-UI Ghostty VT and keymap integration tests, and checks
-Clippy, `--version` and `--help`. On 2026-11-13 (PST) that suite reported **993
-passed, 0 failed, 4 ignored**. Headless tests do not validate a native window, real
-input, clipboard/IME, display scaling or server attachment. Existing platform
-exclusions remain: Unix download-store/SSH fixtures and the Linux installer do
-not run on Windows; tests that need a private display, bus or server, or special
-font setup remain opt-in.
+installer. A contributor reported opening a native window on Windows 11 x64.
+Attachment to a real server is still untested. CI on `windows-2025` compiles the
+probes and app, runs the full unit and headless UI suite (including platform and
+DirectWrite font tests), separately runs the no-UI Ghostty VT and keymap
+integration tests, and checks Clippy, `--version` and `--help`. On 2026-11-13
+(PST) that suite reported **993 passed, 0 failed, 4 ignored**. Headless tests do
+not validate a native window, real input, clipboard/IME, display scaling or
+server attachment. Existing platform exclusions remain: Unix download-store/SSH
+fixtures and the Linux installer do not run on Windows; tests that need a
+private display, bus or server, or special font setup remain opt-in.
 
 Install [Visual Studio Build
 Tools](https://visualstudio.microsoft.com/downloads/) with the **Desktop
 development with C++** workload and its Windows SDK. Install
 [rustup](https://rustup.rs/) and [Zig](https://ziglang.org/) 0.17.x (CI uses
-0.17.1). Put Zig on `PATH`, then use a Developer PowerShell for Visual Studio:
+0.17.1). Put Zig on `PATH`, then open a Developer PowerShell for Visual Studio
+in the checkout. To build and open the app:
 
 ```powershell
 rustup toolchain install 1.96.1-x86_64-pc-windows-msvc
 rustup override set 1.96.1-x86_64-pc-windows-msvc
-cargo build --locked --no-default-features --bins
-cargo test --locked --no-default-features --test cursor_policy --test prompt_navigation --test keymap_fixture
-cargo test --locked --all-features --no-fail-fast
-cargo build --locked --bin rex-rune
-.\target\debug\rex-rune.exe --version
-.\target\debug\rex-rune.exe --help
+cargo run --locked --bin rex-rune
 ```
+
+The two `rustup` steps are one-time setup. After the build you can launch
+`target\debug\rex-rune.exe` directly. No Rex server is needed to open Settings.
+To use a terminal pane, attach to an existing session on a network host as
+shown below.
 
 If the `ghostty-vt-sys` build script cannot download its source because TLS
 verification fails, fetch and verify the archive yourself. These are the exact URL
@@ -193,6 +194,16 @@ tar.exe -xzf $archive -C $source --strip-components=1
 if ($LASTEXITCODE -ne 0) { throw "Ghostty extraction failed" }
 $env:GHOSTTY_SOURCE_DIR = $source
 cargo build --locked --bin rex-rune
+```
+
+For contributors, the probe and test commands are separate from app setup:
+
+```powershell
+cargo build --locked --no-default-features --bins
+cargo test --locked --no-default-features --test cursor_policy --test prompt_navigation --test keymap_fixture
+cargo test --locked --all-features --no-fail-fast
+.\target\debug\rex-rune.exe --version
+.\target\debug\rex-rune.exe --help
 ```
 
 | Area | On Windows |
