@@ -600,7 +600,8 @@ impl Workspace {
         let binary = binary.clone();
         self.save();
         *self.restart.lock().unwrap() = Some(binary);
-        // Let Rune drop the workspace and the main thread wait for transfer cleanup.
+        // Rune checks this flag at shutdown. Let the loop return so main can restart.
+        rune::orderly_exit();
         tx.close_window();
     }
 
