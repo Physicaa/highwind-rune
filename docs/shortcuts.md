@@ -41,12 +41,26 @@ program so it can handle its own selection.
 | Shift PageUp / PageDown, wheel | Scroll local history | `pane.scroll`, `{"lines":-20}` / `{"lines":20}` (wheel is pointer input) |
 | Ctrl + / Ctrl − / Ctrl 0 | Enlarge / shrink / reset the whole interface | `client.zoom.in` / `client.zoom.out` / `client.zoom.reset` |
 
-These are the client defaults on Linux; [on macOS they are on the Command
-key](#shortcuts-on-macos). Bound chords do not reach terminal programs, and every
-other key goes to the focused pane. Interface zoom changes in 10% steps (70–150%),
+These are the client defaults on Linux and Windows; [on macOS they are on the
+Command key](#shortcuts-on-macos). Bound chords do not reach terminal programs, and
+every other key goes to the focused pane. Interface zoom changes in 10% steps (70–150%),
 is saved as `ui_scale`, and is independent of the terminal font size. `Ctrl =` and
 the numpad `+`/`−` also work. Commands lists the zoom actions too, and every other
 action here that needs no argument.
+
+Windows also binds Ctrl V to `pane.paste`. To send Ctrl V to terminal programs
+while keeping Ctrl Shift V for paste, remove the Ctrl V binding in
+**Settings → Shortcuts**, or add `{"keys":"ctrl+v","action":null}` to the
+`shortcuts` array in `shortcuts.json`.
+
+On Linux and macOS, Ctrl V goes to terminal programs by default for uses such as
+Vim's block selection and the shell's quoted insert. If your dictation tool
+sends Ctrl V, add `{"keys":"ctrl+v","action":"pane.paste"}` to the `shortcuts`
+array to enable paste alongside Ctrl Shift V on Linux or Cmd V on macOS. You
+can also replace the Paste shortcut in **Settings → Shortcuts**.
+
+In Rex Rune's Vim copy mode, Ctrl V starts rectangular block selection even
+when a single-chord Ctrl V shortcut is bound to Paste.
 
 The following actions have no default key binding:
 
@@ -202,7 +216,7 @@ Layers run lowest to highest: **built-in defaults → each server’s Rex config
 shortcuts.json → recorded shortcuts**. The app sends its defaults, override layers
 and action registry to `client.keymap`; `rex.bind`, `rex.unbind`, Lua-function
 sequences and config-file actions participate in the same resolution. The active
-host’s map is used—not a union of hosts. When that host is offline, has not
+host’s map is used, not a union of hosts. When that host is offline, has not
 answered, or rejects the keymap request, local defaults plus overrides work
 instead. A keymap error never disconnects the host; Settings → Shortcuts retains
 its explanation. Config changes refresh by hash and server instance, and every

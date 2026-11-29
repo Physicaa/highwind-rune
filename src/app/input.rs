@@ -10,8 +10,21 @@ use super::{
     panel::{Intent, PanelKind},
     workspace::{HostId, Workspace},
 };
-use rex_rune::connection::Command;
+use rex_rune::{
+    connection::Command,
+    keymap::{Chord, Key as BindingKey, Modifiers},
+};
 use rune::{Ime, Key, KeyEvent, PhysicalKeyCode as Code, Tx};
+
+const COPY_BLOCK_CHORD: Chord = Chord {
+    modifiers: Modifiers {
+        ctrl: true,
+        alt: false,
+        shift: false,
+        logo: false,
+    },
+    key: BindingKey::Character('v'),
+};
 
 /// The platform's shortcut modifier: Control, or Command on a Mac.
 fn ctrl(ev: &KeyEvent) -> bool {
@@ -132,25 +145,29 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
             true
         }
         Step::Run { index, sequence } => {
-            let binding = map.bindings[index].binding.clone();
+            let candidate = &map.bindings[index];
+            let binding = &candidate.binding;
             if binding.action == "linux.mode.block" {
                 s.bindings.consumed.insert(identity, true);
                 return true;
             }
-            // Copy still shadows lower bindings when it passes the chord to the terminal.
-            if binding.action == "pane.copy"
-                && !sequence
+            let copy_without_selection = binding.action == "pane.copy"
                 && binding.keys.len() == 1
-                && !global_only
                 && !in_copy
-                && !has_selection
-            {
+                && !has_selection;
+            let copy_block_selection = binding.action == "pane.paste"
+                && in_copy
+                && candidate.chords.as_deref() == Some(&[COPY_BLOCK_CHORD]);
+            // The winner still shadows lower bindings when the terminal or copy mode
+            // handles its chord.
+            if !sequence && !global_only && (copy_without_selection || copy_block_selection) {
                 if exclusive {
                     s.bindings.consumed.insert(identity, true);
                     return true;
                 }
                 return false;
             }
+            let binding = binding.clone();
             let mut once = false;
             if let Some(mode) = binding.mode.as_deref()
                 && !matches!(

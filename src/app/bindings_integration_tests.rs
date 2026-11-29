@@ -1,6 +1,9 @@
 use super::*;
 use crate::app::{actions, bindings::Input};
-use rex_rune::{connection::Command, keymap::Overrides};
+use rex_rune::{
+    connection::Command,
+    keymap::{self, DefaultPlatform, Overrides},
+};
 use rune::{PhysicalInput, PhysicalKeyCode as Code};
 use serde_json::{Value, json};
 
@@ -56,6 +59,84 @@ fn server_map(
         },
     ));
     ws.hosts[0].model.keymap_revision += 1;
+}
+
+#[test]
+fn terminal_paste_shortcuts_follow_platform_defaults_and_overrides() {
+    for platform in [
+        DefaultPlatform::Linux,
+        DefaultPlatform::Windows,
+        DefaultPlatform::Macos,
+    ] {
+        let (mut ws, _rx) = tabbed_workspace("single");
+        let defaults = keymap::defaults_for(platform);
+        ws.local_keymap = keymap::resolve(
+            std::slice::from_ref(&defaults),
+            &Overrides::default(),
+            &actions::declarations(),
+        );
+        let (sender, sent) = flume::unbounded();
+        live_terminal(&mut ws, "block:a", &sender);
+        let mut rt = runtime(ws);
+        let clipboard = rune::clipboard::memory();
+        clipboard.set_text("clipboard text");
+        rt.use_clipboard(&clipboard);
+
+        let check = |rt: &mut Runtime<Workspace>, event: KeyEvent, should_paste: bool| {
+            for (pressed, repeat) in [(true, false), (true, true), (false, false)] {
+                key(rt, Code::KeyV, event.clone(), pressed, repeat);
+            }
+            let calls: Vec<_> = sent.try_iter().collect();
+            if should_paste {
+                assert!(
+                    matches!(calls.as_slice(), [HostCommand::Terminal {
+                        block, command: Command::Paste(text), ..
+                    }] if block == "block:a" && text == "clipboard text"),
+                    "{platform:?}: expected one paste for {event:?}"
+                );
+            } else {
+                assert_eq!(calls.len(), 3, "{platform:?}: {event:?}");
+                for (call, action) in calls.iter().zip(["press", "repeat", "release"]) {
+                    assert!(
+                        matches!(call, HostCommand::Terminal {
+                            block, command: Command::Key(key), ..
+                        } if block == "block:a" && key["action"] == action
+                            && key["key"] == "key_v" && key["mods"] == "ctrl"),
+                        "{platform:?}: expected {action} for {event:?}"
+                    );
+                }
+            }
+        };
+        let windows = platform == DefaultPlatform::Windows;
+        check(&mut rt, ctrl(Key::Command('v')), windows);
+        rt.update(|s, _| {
+            let action = (!windows).then_some("pane.paste");
+            s.settings.shortcut_file.overrides =
+                Overrides::parse(&json!([{"keys": "ctrl+v", "action": action}]));
+            s.local_keymap = keymap::resolve(
+                &[defaults],
+                &s.settings.shortcut_file.overrides,
+                &actions::declarations(),
+            );
+            s.keymap_generation += 1;
+        });
+        check(&mut rt, ctrl(Key::Command('v')), !windows);
+        let mac = platform == DefaultPlatform::Macos;
+        check(
+            &mut rt,
+            KeyEvent {
+                key: Key::Command('v'),
+                // Use Rex's logo modifier for Command without changing the global preset.
+                mods: Mods {
+                    ctrl: !mac,
+                    shift: !mac,
+                    logo: mac,
+                    ..Mods::default()
+                },
+            },
+            true,
+        );
+    }
 }
 
 #[test]

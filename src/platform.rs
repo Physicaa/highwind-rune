@@ -12,6 +12,13 @@
 /// compiled only where this is true; a module cannot be chosen by a constant.)
 pub const HAS_RELEASES: bool = cfg!(target_os = "linux");
 
+/// The Control-key preset used when the app has not opted into Command shortcuts.
+pub const CONTROL_KEYMAP: crate::keymap::DefaultPlatform = if cfg!(target_os = "windows") {
+    crate::keymap::DefaultPlatform::Windows
+} else {
+    crate::keymap::DefaultPlatform::Linux
+};
+
 /// Capture Unix download permissions before starting threads. Windows has no POSIX umask.
 pub fn init() {
     #[cfg(unix)]
