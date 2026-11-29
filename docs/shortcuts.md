@@ -60,7 +60,7 @@ array to enable paste alongside Ctrl Shift V on Linux or Cmd V on macOS. You
 can also replace the Paste shortcut in **Settings → Shortcuts**.
 
 In Rex Rune's Vim copy mode, Ctrl V starts rectangular block selection even
-when it is bound to Paste.
+when a single-chord Ctrl V shortcut is bound to Paste.
 
 The following actions have no default key binding:
 
@@ -216,7 +216,7 @@ Layers run lowest to highest: **built-in defaults → each server’s Rex config
 shortcuts.json → recorded shortcuts**. The app sends its defaults, override layers
 and action registry to `client.keymap`; `rex.bind`, `rex.unbind`, Lua-function
 sequences and config-file actions participate in the same resolution. The active
-host’s map alone is used. When that host is offline, has not
+host’s map is used, not a union of hosts. When that host is offline, has not
 answered, or rejects the keymap request, local defaults plus overrides work
 instead. A keymap error never disconnects the host; Settings → Shortcuts retains
 its explanation. Config changes refresh by hash and server instance, and every

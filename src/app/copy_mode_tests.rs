@@ -490,6 +490,51 @@ fn control_v_starts_block_selection_even_when_bound_to_paste() {
 }
 
 #[test]
+fn copy_mode_paste_chord_still_shadows_lower_shortcuts() {
+    use rex_rune::connection::keymap::Snapshot;
+    use rexrs::api::client::{Binding, KeymapResponse};
+
+    for lower in [&["ctrl+v"][..], &["ctrl+v", "s"]] {
+        let (mut ws, _host_rx) = tabbed_workspace("single");
+        let reply = KeymapResponse {
+            bindings: vec![
+                Binding::new(["Control+V"], "pane.paste").source("settings"),
+                Binding::new(lower.iter().copied(), "client.settings").source("host"),
+            ],
+            ..Default::default()
+        };
+        ws.hosts[0].model.keymap = Some(Arc::new(Snapshot {
+            generation: ws.keymap_generation,
+            resolved: keymap::Resolved::from_server(&reply, &Overrides::default()),
+            reply,
+        }));
+        let (sender, sent) = flume::unbounded();
+        let mut harness = Harness::new(40, 8, "block:a", b"first line\r\nsecond line");
+        harness.attach(&mut ws, &sender);
+        let (mut rt, _clipboard) = copy_runtime(ws, (1024., 700.));
+        rt.update(|s, tx| s.enter_copy_mode(tx));
+        assert!(harness.pump(&mut rt, &sent).is_empty());
+        assert!(rt.state.keymap_snapshot().is_some());
+
+        tap_ctrl(&mut rt, Code::KeyV, 'v');
+        assert!(rt.state.panel.is_none(), "ran shadowed {lower:?}");
+        assert!(
+            rt.state
+                .bindings
+                .pending_label(rt.state.effective_keymap())
+                .is_none(),
+            "started shadowed sequence {lower:?}"
+        );
+        assert!(harness.pump(&mut rt, &sent).is_empty(), "{lower:?}");
+        assert_eq!(
+            harness.copy.view(&harness.terminal).unwrap().unwrap().unit,
+            Some(CopyUnit::Block),
+            "{lower:?}"
+        );
+    }
+}
+
+#[test]
 fn zero_pty_leaks_across_all_copy_mode_states_and_input_paths() {
     let (mut ws, _host_rx) = tabbed_workspace("single");
     // Enable PRIMARY selection and mouse tracking + bind client.key.forward and pane.send_key.
