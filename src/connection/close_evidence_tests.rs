@@ -579,7 +579,7 @@ async fn partial_shells_wrong_record_removal_and_group_unknowns_ask() {
         .unwrap()
         .push(block(SECOND));
     let mut f = Fixture::start(&[group], None).await;
-    f.initial(&[(PANE, busy("blocked")), (SECOND, json!({}))])
+    f.initial(&[(PANE, busy("blocked")), (SECOND, busy("unrecognized"))])
         .await;
     f.removal(4, "different-job").await;
     f.shell(SESSION, 5, PANE).await;
@@ -783,6 +783,8 @@ async fn clear_status_and_own_shell_close_exactly_the_captured_targets() {
     )
     .await;
     f.fence().await;
+    f.closes(pane(), None, &[("block.close", "block_id", PANE)])
+        .await;
     f.closes(
         Target::Tab("a".into()),
         None,
@@ -798,6 +800,8 @@ async fn clear_status_and_own_shell_close_exactly_the_captured_targets() {
         &[("session.close_layer", "layer_id", "float")],
     )
     .await;
+    f.status(SESSION, 12, "working").await;
+    f.asks(SESSION, pane(), None).await;
     f.closes(
         Target::OtherTabs { keep: "a".into() },
         None,
@@ -817,6 +821,9 @@ async fn clear_status_and_own_shell_close_exactly_the_captured_targets() {
     )
     .await;
 
+    f.removal(13, "job").await;
+    f.shell(SESSION, 14, PANE).await;
+    f.fence().await;
     let placed = |ids: &[&str]| {
         ids.iter()
             .map(|id| json!({"block_id":id,"placement":"placed","label":"shell"}))
