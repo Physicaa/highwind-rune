@@ -7,8 +7,8 @@ use super::{
     panel::{Intent, SettingsSection},
     settings_kit::{
         INSET, NAV_WIDTH, PANEL_HEIGHT, PANEL_WIDTH, Segment, button, card, disclosure, footnote,
-        page, row_frame, section, segmented, select_row, setting, stepper, theme_popup,
-        unavailable,
+        page, row_frame, section, segmented, select_row, select_row_with_notes, setting, stepper,
+        theme_popup, unavailable,
     },
     theme::*,
     widgets::{Pill, glyph},
@@ -16,7 +16,7 @@ use super::{
 };
 use rex_rune::settings::{
     NoticePosition, NotificationsConfig, PaneDensity, PaneHeader,
-    interface::{InterfaceConfig, ToolbarBehavior},
+    interface::{CloseConfirm, InterfaceConfig, ToolbarBehavior},
 };
 use rune::{El, KeyEvent, PointerButton, ScrollPos, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::Switch;
@@ -37,6 +37,9 @@ const TOOLBARS: [ToolbarBehavior; 3] = [
     ToolbarBehavior::OnHover,
     ToolbarBehavior::Hidden,
 ];
+
+/// The Close confirmation choices, in the order the control lists them.
+const CLOSE_CONFIRMS: [CloseConfirm; 2] = [CloseConfirm::Always, CloseConfirm::Never];
 
 fn header_fade_switch(
     key: &str,
@@ -341,6 +344,25 @@ fn interface(s: &Workspace) -> El {
                         .key("tabs-fill"),
                 ),
             ])],
+        ),
+        section(
+            "Closing",
+            [card([select_row_with_notes(
+                "close-confirm",
+                "Ask before closing",
+                "Panes, tabs, sessions and floating layers.",
+                &["Always", "Never"],
+                &[None, Some("Closes without undo are permanent.")],
+                CLOSE_CONFIRMS
+                    .iter()
+                    .position(|c| *c == s.settings.interface.close_confirm)
+                    .unwrap_or_default(),
+                |s, i, _| {
+                    s.settings.interface.close_confirm =
+                        CLOSE_CONFIRMS[i.min(CLOSE_CONFIRMS.len() - 1)];
+                    s.save();
+                },
+            )])],
         ),
         section(
             "Downloads",

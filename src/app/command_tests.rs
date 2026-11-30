@@ -689,6 +689,53 @@ fn undo_close_is_local_unbound_and_available_only_on_the_connected_active_host()
 }
 
 #[test]
+fn commands_close_exact_targets_without_asking_under_never() {
+    use rex_rune::{connection::HumanClose, settings::interface::CloseConfirm};
+
+    for (id, kind, payload) in [
+        (
+            "pane.close",
+            HumanClose::Pane,
+            json!({"session_id":"s","block_id":"block:b"}),
+        ),
+        (
+            "pane.close_others",
+            HumanClose::Pane,
+            json!({"session_id":"s","block_id":"block:c"}),
+        ),
+        (
+            "tab.close",
+            HumanClose::Tab,
+            json!({"session_id":"s","window_id":"split"}),
+        ),
+        (
+            "tab.close_others",
+            HumanClose::Tab,
+            json!({"session_id":"s","window_id":"single"}),
+        ),
+        (
+            "session.close",
+            HumanClose::Session,
+            json!({"session_id":"s"}),
+        ),
+    ] {
+        let (mut ws, first, second) = fixture();
+        ws.settings.interface.close_confirm = CloseConfirm::Never;
+        choose(&mut ws, id);
+        assert!(ws.panel.is_none(), "{id}");
+        assert!(
+            matches!(
+                first.try_recv(),
+                Ok(HostCommand::Close { kind: actual, payload: sent, epoch: None })
+                    if actual == kind && sent == payload
+            ),
+            "{id}"
+        );
+        assert!(first.is_empty() && second.is_empty(), "{id}");
+    }
+}
+
+#[test]
 fn undo_close_human_confirmations_mark_pane_tab_and_session_even_on_old_clients() {
     use rex_rune::connection::HumanClose;
     for revision in [13, 19, 20, 21] {

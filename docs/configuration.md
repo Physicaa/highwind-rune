@@ -89,7 +89,7 @@ these pages:
   evidence](parity-2026-11/M3.3-server-settings.md).
 - **Interface**: chrome theme, zoom, toolbar visibility, pane density, pane
   headers, active-pane outline, header fading, sidebar, tab position, tab icon
-  count, tab fill, download folder and notice corner.
+  count, tab fill, close confirmation, download folder and notice corner.
 - **Terminal**: font picker, style, size, Advanced font settings and ordered
   fallbacks, pane padding, theme, cursor, selection, sequence hints, each host's
   default shell and generated titles.
@@ -164,6 +164,15 @@ ownership or layout change, and no server request. See [generated
 titles](parity-2026-11/generated-titles.md).
 
 ## Interface
+
+**Ask before closing** in Interface → Closing (`interface.close_confirm`) applies
+to panes, tabs, sessions and floating layers, including Close other panes/tabs.
+**Always** is the default: it keeps the existing confirmations and still closes
+a verified-empty session without asking. **Never** (`"never"`) closes the
+captured target without asking. Uncached tabs and close actions returned by a
+server still require confirmation when offered. Closes without undo are
+permanent. Closing the app leaves server programs running. The default is
+omitted from the settings file, and unknown values fall back to **Always**.
 
 **Toolbar visibility** in Interface settings (`interface.toolbar`) offers **Always
 show** (`"always"`, the default and fallback for unknown values), **Show on

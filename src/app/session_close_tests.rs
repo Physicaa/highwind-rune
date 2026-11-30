@@ -125,6 +125,32 @@ fn unopened_and_nonempty_sessions_ask_immediately_without_a_block_check() {
 }
 
 #[test]
+fn never_closes_the_captured_session_without_checking_for_blocks() {
+    for view in [None, Some(ViewResponse::default()), Some(tab_view())] {
+        let (mut ws, commands) = fixture(view);
+        ws.settings.interface.close_confirm = rex_rune::settings::interface::CloseConfirm::Never;
+        let target = crate::app::panel::SessionTarget {
+            host: 0,
+            session: "s".into(),
+            label: "s-label".into(),
+        };
+        ws.hosts[0].model.sessions.push(session("other"));
+        ws.hosts[0].model.selected = Some("other".into());
+        ws.perform(
+            Intent::Session(target, SessionAction::Close),
+            &mut rune::Tx::default(),
+        );
+        assert!(ws.panel.is_none());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(HostCommand::Close { kind: HumanClose::Session, payload, epoch: None })
+                if payload == json!({"session_id":"s"})
+        ));
+        assert!(commands.is_empty());
+    }
+}
+
+#[test]
 fn a_new_tab_while_the_inventory_is_pending_restores_tab_count_confirmation() {
     let (mut ws, commands) = fixture(Some(ViewResponse::default()));
     start(&mut ws, &commands);
@@ -171,6 +197,7 @@ fn an_explicit_session_not_found_discards_the_check_before_the_list_catches_up()
 #[test]
 fn a_returned_client_action_cannot_request_an_unconfirmed_close() {
     let (mut ws, commands) = fixture(Some(ViewResponse::default()));
+    ws.settings.interface.close_confirm = rex_rune::settings::interface::CloseConfirm::Never;
     ws.hosts[0]
         .connection
         .model

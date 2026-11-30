@@ -359,6 +359,8 @@ pub enum Form {
 pub struct Choice {
     pub options: Vec<String>,
     pub current: Option<usize>,
+    /// Optional supporting text under the corresponding value.
+    pub notes: &'static [Option<&'static str>],
     /// Called with the chosen index after the list has closed.
     pub apply: fn(&mut Workspace, usize, &mut rune::Tx),
 }
