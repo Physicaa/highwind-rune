@@ -6,6 +6,10 @@
 
 - **Choose when closing asks first (#216).** Settings → Interface → **Ask before closing** offers **Always**, **If a program is in front**, and **Never** for tabs, panes, sessions and floating layers. The default keeps existing confirmations and the verified-empty session exception. The conditional choice uses foreground process reports and live Working or Needs you status; unreported background and suspended jobs are not detected. Never applies to direct closes of known targets, and closes without undo are permanent. Thanks to @adrienlemasle.
 
+### Fixed
+
+- **Terminal text stays aligned beside animations (#214):** Keep status text such as OpenCode's `esc interrupt` in its columns when spinner glyphs use a fallback font. Thanks to @adrienlemasle for the report.
+
 ## 0.15.0 - 2026-11-29
 
 Workspace drag and drop (#205), Rex Server snapshot 2714 and API 27 support (#207), upstream Rune upgrade to `e9233e38` (#206), calm steel-blue accent for `S2Code Dark` (#208), update-restart fix (#210), removable Windows `Ctrl+V` paste support (#215), and Windows source-build docs cleanup (#213).
