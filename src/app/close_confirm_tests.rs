@@ -368,7 +368,7 @@ async fn real_workspace_actions_silently_send_only_their_proven_targets() {
             .expect("session inventory arrives");
             ws.sync(0, &mut tx);
         } else {
-            ws.perform(Intent::ClientAction(action.into(), Value::Null), &mut tx);
+            ws.perform(Intent::ClientAction(action, Value::Null), &mut tx);
         }
         assert!(ws.panel.is_none(), "{action} should close without asking");
         for id in ids {
@@ -392,7 +392,7 @@ async fn bulk_rejection_offers_only_the_unsent_tab() {
     let (mut ws, rpc, server) = proven_workspace(true).await;
     let mut tx = rune::Tx::default();
     ws.perform(
-        Intent::ClientAction("client.tab.close_others".into(), Value::Null),
+        Intent::ClientAction("client.tab.close_others", Value::Null),
         &mut tx,
     );
     assert_eq!(next_close_rpc(&rpc).await["payload"]["window_id"], "b");
