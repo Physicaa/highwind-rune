@@ -2076,6 +2076,7 @@ mod tests {
     }
 
     const SCANNER_FONT: &[u8] = include_bytes!("../../tests/data/scanner-symbols.ttf");
+    const SCANNER_FAMILY: &str = "Noto Sans Symbols 2";
 
     #[test]
     fn opencode_scanner_keeps_the_status_text_in_its_columns() {
@@ -2106,6 +2107,8 @@ mod tests {
                 ])
                 .env(CHILD, "1")
                 .env("FONTCONFIG_FILE", config)
+                .env("FONTCONFIG_PATH", fixture.path())
+                .env_remove("FONTCONFIG_SYSROOT")
                 .env("XDG_CACHE_HOME", fixture.join("cache"))
                 .env("RUNE_SYSTEM_FONTS", "on")
                 .output()
@@ -2198,12 +2201,16 @@ mod tests {
             xs
         };
         let assert_scanner = |rt: &Runtime<Term>, scanner: &str| {
-            let cells: Vec<_> = rt
+            let runs: Vec<_> = rt
                 .elements()
                 .into_iter()
-                .filter_map(|e| match e.text.as_deref() {
-                    Some("■") => Some(('■', e.rect[0])),
-                    Some("⬝") => Some(('⬝', e.rect[0])),
+                .filter_map(|e| Some((e.text?, e.rect, e.text_style?.family)))
+                .collect();
+            let cells: Vec<_> = runs
+                .iter()
+                .filter_map(|(text, rect, _)| match text.as_str() {
+                    "■" => Some(('■', rect[0])),
+                    "⬝" => Some(('⬝', rect[0])),
                     _ => None,
                 })
                 .collect();
@@ -2214,7 +2221,13 @@ mod tests {
                 .collect();
             assert_eq!(
                 cells, expected,
-                "scanner glyphs start at exact cell origins"
+                "scanner glyphs start at exact cell origins; text, rect and face: {runs:?}"
+            );
+            assert!(
+                runs.iter()
+                    .any(|(text, _, family)| text == "⬝"
+                        && family.as_deref() == Some(SCANNER_FAMILY)),
+                "the scanner dot must resolve to the fixture; text, rect and face: {runs:?}"
             );
 
             let xs = glyph_x(rt, SCANNER);
@@ -2270,7 +2283,7 @@ mod tests {
     #[test]
     fn covered_arabic_cells_stay_in_one_shaped_run() {
         let fonts = &[SCANNER_FONT];
-        let families = ("Noto Sans Symbols 2", "Noto Sans Symbols 2");
+        let families = (SCANNER_FAMILY, SCANNER_FAMILY);
         // This primary face has Arabic joining forms, so separating the cells changes the glyphs.
         assert_batched("بب", fonts, families);
     }
