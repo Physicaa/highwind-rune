@@ -72,10 +72,15 @@ impl Workspace {
             .collect()
     }
 
-    /// Ask before closing every pane of `target`'s tab but `target`.
-    pub(super) fn close_other_panes(&mut self, target: PaneTarget) {
+    /// Close every pane of `target`'s tab but `target`, with confirmation per Settings.
+    pub(super) fn close_other_panes(&mut self, target: PaneTarget, tx: &mut rune::Tx) {
         let others = self.other_panes(&target);
         if others.is_empty() {
+            return;
+        }
+        if !self.ask_before_closing(|| others.iter().all(|id| self.at_own_shell(target.host, id))) {
+            self.close_panel(tx);
+            self.confirmed_pane_close(&target, &json!({"block_ids": others}));
             return;
         }
         let (title, which) = match others.len() {

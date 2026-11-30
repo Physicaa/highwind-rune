@@ -447,6 +447,21 @@ impl Workspace {
         self.set_tab_label(&target, "");
     }
 
+    /// Only Never can skip confirmation when the tab's panes are unknown.
+    pub(super) fn close_uncached_tab(&mut self, id: &str, tx: &mut Tx) {
+        self.close_panel(tx);
+        if let Some(session) = &self.model().selected {
+            self.send(
+                self.active,
+                HostCommand::Close {
+                    kind: HumanClose::Tab,
+                    payload: json!({"session_id":session,"window_id":id}),
+                    epoch: None,
+                },
+            );
+        }
+    }
+
     pub fn tab_action(&mut self, target: TabTarget, action: TabAction, tx: &mut Tx) {
         let Some((place, order)) = self.tab_order(&target) else {
             if self.panel.is_some() {
@@ -510,6 +525,17 @@ impl Workspace {
                 if others.is_empty() {
                     return;
                 }
+                if !self.ask_before_closing(|| {
+                    self.hosts[target.host].model.views[&target.session]
+                        .windows
+                        .iter()
+                        .filter(|w| w.window_id.as_ref() != Some(&target.window))
+                        .all(|w| w.window_id.is_some() && self.window_is_idle(target.host, w))
+                }) {
+                    self.close_panel(tx);
+                    self.confirmed_tab_close(&target, json!({"window_ids": others}));
+                    return;
+                }
                 let session = self.session_label(target.host, &target.session);
                 let (title, which) = match others.len() {
                     1 => (
@@ -535,6 +561,14 @@ impl Workspace {
                 self.panel.as_mut().unwrap().tab = Some(target);
             }
             TabAction::Close => {
+                if !self.ask_before_closing(|| {
+                    self.tab_window(&target)
+                        .is_some_and(|window| self.window_is_idle(target.host, window))
+                }) {
+                    self.close_panel(tx);
+                    self.confirmed_tab_close(&target, json!({"window_id": target.window}));
+                    return;
+                }
                 let title = format!("Close {}?", target.name);
                 let description = format!(
                     "Ends every program in this tab on {host}. Closing the app itself leaves programs running."

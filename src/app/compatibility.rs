@@ -202,7 +202,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) {
         }
         "pane.close_others" => {
             if let Some(target) = s.focused_block().and_then(|b| s.target(&b)) {
-                s.close_other_panes(target);
+                s.close_other_panes(target, tx);
             }
         }
         "pane.move" => s.move_pane(super::pane_moves::side(args).unwrap()),

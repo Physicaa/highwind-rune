@@ -123,6 +123,8 @@ use rune::{AppSpec, Env, Key, KeyEvent, Mods, Runtime};
 
 #[path = "appearance_tests.rs"]
 mod appearance_tests;
+#[path = "close_confirm_tests.rs"]
+mod close_confirm_tests;
 #[path = "drag_tests.rs"]
 mod drag_tests;
 

@@ -650,6 +650,15 @@ impl HostModel {
     pub fn focused(&self) -> Option<&str> {
         self.window()?.focused_block_id.as_deref()
     }
+
+    /// Positive evidence only; a missing or incomplete process report keeps the prompt.
+    pub fn at_own_shell(&self, block: &str) -> bool {
+        self.connected
+            && self
+                .places
+                .get(block)
+                .is_some_and(titles::Place::at_own_shell)
+    }
 }
 
 const SPLIT_ANCHOR_ID_MIN_API_REVISION: u32 = 1;
@@ -718,7 +727,7 @@ pub enum HostCommand {
         /// A verified-empty close is only valid on the connection that verified it.
         epoch: Option<u64>,
     },
-    /// Read all blocks of an apparently empty session once, including detached blocks.
+    /// Read a session's block inventory once before a possible close without confirmation.
     CheckEmptySession {
         epoch: u64,
         session: String,
@@ -2106,6 +2115,13 @@ async fn handle_event(
                     if let Some(block) = dropped_block {
                         forget.push(block);
                     }
+                    shared.update(|m| {
+                        for block in &forget {
+                            if let Some(place) = m.places.get_mut(block) {
+                                place.forget_foreground_shell();
+                            }
+                        }
+                    });
                     if should_refresh {
                         match refresh_for_event(control, shared, state, sweep, id).await {
                             Ok(()) => {

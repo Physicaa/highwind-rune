@@ -6,6 +6,7 @@ mod activity_chip;
 mod activity_list;
 mod appearance;
 mod bindings;
+mod close_confirm;
 mod commands;
 mod compatibility;
 mod copy_mode;

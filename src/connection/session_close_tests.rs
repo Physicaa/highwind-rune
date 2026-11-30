@@ -63,6 +63,11 @@ async fn checks_are_detached_deduplicated_and_supported_at_revision_zero() {
         (0, json!([]), Blocks::Empty),
         (20, json!([]), Blocks::Empty),
         (
+            27,
+            json!([{"block_id": "block:placed", "placement": "placed", "label": "shell"}]),
+            Blocks::Placed(vec!["block:placed".into()]),
+        ),
+        (
             24,
             json!([{"block_id": "block:detached", "placement": "detached", "label": "shell"}]),
             Blocks::Present,
@@ -83,7 +88,7 @@ async fn checks_are_detached_deduplicated_and_supported_at_revision_zero() {
         assert!(host.model.lock().unwrap().session_close_checks.is_empty());
 
         reply(&mut ws, &read, 4, json!({"blocks": blocks})).await;
-        outcome(&host, expected).await;
+        outcome(&host, expected.clone()).await;
         if expected == Blocks::Empty {
             host.commands
                 .send(HostCommand::Close {

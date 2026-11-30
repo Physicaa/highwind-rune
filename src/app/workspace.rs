@@ -17,8 +17,8 @@ use rex_rune::{
     layout::{Divider, shell_layout},
     platform::local::{default_socket_endpoint, env_endpoint},
     settings::{
-        Host, NoticePosition, Settings, TerminalThemeChoice, endpoint_label, local_host_label,
-        terminal::OptionSides, validate_host,
+        Host, NoticePosition, Settings, TerminalThemeChoice, endpoint_label,
+        interface::CloseConfirm, local_host_label, terminal::OptionSides, validate_host,
     },
     terminal_theme::{TerminalTheme, ThemeDirs, ThemeInfo},
 };
@@ -1862,6 +1862,9 @@ impl Workspace {
             // A tab of the session on screen is named in its confirmation (`tabs.rs`).
             Intent::CloseWindow(id) => match self.current_tab(&id) {
                 Some(target) => self.tab_action(target, super::tabs::TabAction::Close, tx),
+                None if self.settings.interface.close_confirm == CloseConfirm::Never => {
+                    self.close_uncached_tab(&id, tx);
+                }
                 None => self.confirm(
                     "Close this tab?",
                     "session.close_window",
@@ -2199,16 +2202,32 @@ impl Workspace {
     }
 
     fn close_session(&mut self, target: SessionTarget, tx: &mut Tx) {
-        let host = &mut self.hosts[target.host];
+        let host = &self.hosts[target.host];
         if host.session_close_checks.contains(&target.session) {
             return;
         }
+        let mode = self.settings.interface.close_confirm;
+        if mode == CloseConfirm::Never {
+            self.close_panel(tx);
+            self.send(
+                target.host,
+                HostCommand::Close {
+                    kind: HumanClose::Session,
+                    payload: json!({"session_id": target.session}),
+                    epoch: None,
+                },
+            );
+            return;
+        }
         if host.model.connected
-            && host
-                .model
-                .views
-                .get(&target.session)
-                .is_some_and(|view| view.windows.is_empty())
+            && host.model.views.get(&target.session).is_some_and(|view| {
+                view.windows.is_empty()
+                    || (mode == CloseConfirm::AskIfRunning
+                        && view
+                            .windows
+                            .iter()
+                            .all(|window| self.window_is_idle(target.host, window)))
+            })
             && host
                 .connection
                 .commands
@@ -2219,7 +2238,9 @@ impl Workspace {
                 })
                 .is_ok()
         {
-            host.session_close_checks.insert(target.session.clone());
+            self.hosts[target.host]
+                .session_close_checks
+                .insert(target.session.clone());
             // Keep the switcher so cancelling a later confirmation can return to it.
             if let Some(panel) = &mut self.panel
                 && matches!(panel.kind, PanelKind::Picker(true))
@@ -2256,12 +2277,33 @@ impl Workspace {
         else {
             return;
         };
-        let still_empty = host
+        let can_close = self.hosts[index]
             .model
             .views
             .get(&reply.session)
-            .is_some_and(|view| view.windows.is_empty());
-        if still_empty && reply.blocks == Blocks::Empty {
+            .is_some_and(|view| {
+                match &reply.blocks {
+                    Blocks::Empty => view.windows.is_empty(),
+                    Blocks::Placed(ids)
+                        if self.settings.interface.close_confirm == CloseConfirm::AskIfRunning =>
+                    {
+                        // The inventory sees detached blocks, while the latest view can see
+                        // panes added while the inventory was in flight. Require agreement.
+                        let visible = view
+                            .windows
+                            .iter()
+                            .flat_map(Self::window_blocks)
+                            .collect::<Option<HashSet<_>>>();
+                        visible.is_some_and(|mut visible| {
+                            visible.len() == ids.len()
+                                && ids.iter().all(|id| visible.remove(id.as_str()))
+                                && view.windows.iter().all(|w| self.window_is_idle(index, w))
+                        })
+                    }
+                    _ => false,
+                }
+            });
+        if can_close {
             if self.panel.as_ref().is_some_and(|panel| {
                 matches!(panel.kind, PanelKind::Picker(true))
                     && panel.session.as_ref().is_some_and(|target| {
@@ -2299,11 +2341,19 @@ impl Workspace {
             .map(|v| v.windows.len())
             .filter(|&n| n > 0);
         let consequence = match tab_count {
+            Some(_)
+                if blocks == Blocks::Present
+                    && self.settings.interface.close_confirm == CloseConfirm::AskIfRunning =>
+            {
+                format!(
+                    "Ends every program in this session on {host}, including any running outside its tabs."
+                )
+            }
             Some(n) => format!(
                 "Ends every program in its {n} tab{} on {host}.",
                 if n == 1 { "" } else { "s" }
             ),
-            None if blocks == Blocks::Present => format!(
+            None if matches!(blocks, Blocks::Present | Blocks::Placed(_)) => format!(
                 "This session still has background programs on {host}. Closing it ends them."
             ),
             None => format!("Ends every program in this session on {host}."),
@@ -2363,6 +2413,18 @@ impl Workspace {
                 self.panel.as_mut().unwrap().target = Some(target);
             }
             PaneAction::Close => {
+                if !self.ask_before_closing(|| self.at_own_shell(target.host, &target.block)) {
+                    self.close_panel(tx);
+                    self.send(
+                        target.host,
+                        HostCommand::Close {
+                            kind: HumanClose::Pane,
+                            payload: json!({"session_id":target.session,"block_id":target.block}),
+                            epoch: None,
+                        },
+                    );
+                    return;
+                }
                 let title = format!("Close {} in {}?", target.name, target.tab);
                 let description = format!(
                     "Ends the program in this pane on {}. Closing the app itself keeps programs running.",

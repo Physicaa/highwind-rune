@@ -16,7 +16,7 @@ use super::{
 };
 use rex_rune::settings::{
     NoticePosition, NotificationsConfig, PaneDensity, PaneHeader,
-    interface::{InterfaceConfig, ToolbarBehavior},
+    interface::{CloseConfirm, InterfaceConfig, ToolbarBehavior},
 };
 use rune::{El, KeyEvent, PointerButton, ScrollPos, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::Switch;
@@ -36,6 +36,13 @@ const TOOLBARS: [ToolbarBehavior; 3] = [
     ToolbarBehavior::Always,
     ToolbarBehavior::OnHover,
     ToolbarBehavior::Hidden,
+];
+
+/// The Close confirmation choices, in the order the control lists them.
+const CLOSE_CONFIRMS: [CloseConfirm; 3] = [
+    CloseConfirm::Always,
+    CloseConfirm::AskIfRunning,
+    CloseConfirm::Never,
 ];
 
 fn header_fade_switch(
@@ -341,6 +348,24 @@ fn interface(s: &Workspace) -> El {
                         .key("tabs-fill"),
                 ),
             ])],
+        ),
+        section(
+            "Closing",
+            [card([select_row(
+                "close-confirm",
+                "Ask before closing",
+                "Panes, tabs, sessions and floating layers.",
+                &["Always", "If a program is running", "Never"],
+                CLOSE_CONFIRMS
+                    .iter()
+                    .position(|c| *c == s.settings.interface.close_confirm)
+                    .unwrap_or_default(),
+                |s, i, _| {
+                    s.settings.interface.close_confirm =
+                        CLOSE_CONFIRMS[i.min(CLOSE_CONFIRMS.len() - 1)];
+                    s.save();
+                },
+            )])],
         ),
         section(
             "Downloads",

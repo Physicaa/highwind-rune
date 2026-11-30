@@ -1,7 +1,8 @@
 //! The Settings shell and the building blocks its pages share (`settings_kit`).
+use super::pane_verb_tests::Camera;
 use super::*;
 use crate::app::panel::SettingsSection;
-use rex_rune::settings::NoticePosition;
+use rex_rune::settings::{NoticePosition, interface::CloseConfirm};
 
 /// Settings open on `section`, in a window large enough for the whole dialog, at rest.
 fn settings_at(section: SettingsSection, scale: f32, size: (f32, f32)) -> Runtime<Workspace> {
@@ -262,6 +263,7 @@ fn a_select_row_lists_its_values_and_applies_the_chosen_one() {
         ]
     );
     let (control, list) = (rect(&rt, "notice-position"), rect(&rt, "menu-surface"));
+    assert!(close(list[2], 220.), "{list:?}");
     assert!(close(list[0] + list[2], control[0] + control[2]));
     assert!(
         close(list[1], control[1] + control[3] + 4.) || close(list[1] + list[3], control[1] - 4.),
@@ -326,6 +328,103 @@ fn a_select_row_lists_its_values_and_applies_the_chosen_one() {
     assert_eq!(rt.state.settings.notice_position, NoticePosition::TopRight);
     assert!(matches!(kind(&rt), Some(PanelKind::Settings)));
     std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+fn scroll_to_close_setting(rt: &mut Runtime<Workspace>) {
+    rt.update(|_, tx| tx.scroll_center("close-confirm"));
+    settle(rt);
+}
+
+#[test]
+fn closing_preference_is_searchable_and_saves_each_choice_locally() {
+    let mut rt = settings_at(SettingsSection::Interface, 1., (640., 480.));
+    let requests = capture_host(&mut rt.state, 0);
+    rt.update(|s, _| {
+        s.settings_nav.search.text = "Ask before closing".into();
+        s.settings_search_changed();
+    });
+    let hit = &rt.state.settings_nav.hits()[0];
+    assert_eq!(hit.label, "Ask before closing");
+    assert_eq!(hit.page, SettingsSection::Interface);
+    rt.update(|s, _| {
+        s.settings_nav.search.text.clear();
+        s.settings_search_changed();
+    });
+    scroll_to_close_setting(&mut rt);
+    for (index, saved) in [
+        (1, CloseConfirm::AskIfRunning),
+        (2, CloseConfirm::Never),
+        (0, CloseConfirm::Always),
+    ] {
+        click(&mut rt, "close-confirm");
+        settle(&mut rt);
+        click(&mut rt, &format!("entry:{index}"));
+        settle(&mut rt);
+        assert!(matches!(kind(&rt), Some(PanelKind::Settings)));
+        assert_eq!(rt.state.settings.interface.close_confirm, saved);
+        assert_eq!(
+            Settings::load(&rt.state.settings_path)
+                .unwrap()
+                .interface
+                .close_confirm,
+            saved
+        );
+    }
+    assert!(requests.is_empty() && rt.state.claimed.is_empty());
+}
+
+#[test]
+#[ignore = "run individually with REX_TEST_SNAP_DIR"]
+fn close_confirmation_settings_draw() {
+    let mut camera = Camera::new().expect("REX_TEST_SNAP_DIR");
+    let fonts = crate::app::fonts::load("IBM Plex Mono", &[]);
+    let _families = rune::text::with_families("Inter", "IBM Plex Mono");
+    let mut ws = workspace();
+    ws.perform(Intent::Settings, &mut rune::Tx::default());
+    ws.open_section(SettingsSection::Interface);
+    let size = if std::env::var_os("REX_CLOSE_MINIMUM").is_some() {
+        (640., 480.)
+    } else {
+        (1024., 700.)
+    };
+    let suffix = if size.0 == 640. {
+        "minimum"
+    } else {
+        "standard"
+    };
+    let mut rt = Runtime::with_text(
+        ws,
+        view,
+        size,
+        Env::new(true, 1.),
+        rune::text::TextSystem::new(fonts.files, fonts.families),
+    );
+    settle(&mut rt);
+    scroll_to_close_setting(&mut rt);
+    camera.snap(&mut rt, &format!("close-confirm-row-{suffix}"));
+    rt.update(|s, _| s.settings.interface.close_confirm = CloseConfirm::AskIfRunning);
+    settle(&mut rt);
+    click(&mut rt, "close-confirm");
+    settle(&mut rt);
+    let (control, list) = (rect(&rt, "close-confirm"), rect(&rt, "menu-surface"));
+    assert!(close(list[0] + list[2], control[0] + control[2]));
+    assert!(
+        close(list[1], control[1] + control[3] + 4.) || close(list[1] + list[3], control[1] - 4.),
+        "list {list:?}, control {control:?}"
+    );
+    let options: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.path.contains("menu-surface"))
+        .filter_map(|e| e.text.map(|text| (text, e.text_cut)))
+        .collect();
+    for label in ["Always", "If a program is running", "Never"] {
+        assert!(
+            options.iter().any(|(t, cut)| t == label && !cut),
+            "{options:?}"
+        );
+    }
+    camera.snap(&mut rt, &format!("close-confirm-popup-{suffix}"));
 }
 
 #[test]

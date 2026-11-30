@@ -105,6 +105,20 @@ pub(super) fn dismiss_layer() -> El {
         .on_secondary_press(|s: &mut Workspace, _, tx| dismiss(s, tx))
 }
 
+/// Measure in both row styles so moving selection never clips an option.
+fn row_text_width(label: &str) -> f32 {
+    rune::text::measure(label, &[], medium(13.), None)
+        .0
+        .max(rune::text::measure(label, &[], ui(13.), None).0)
+}
+
+/// What a row takes besides its label, measured: the surface's shadow insets, the scroller's
+/// scrollbar column, the row's own padding, the check's column and the chevron's with their
+/// gaps. A list sized `label + this` draws every option whole.
+const LIST_ROW_CHROME: f32 = 87.;
+/// A little room past the measured text, so rounding never cuts the last character.
+const LIST_LABEL_ROOM: f32 = 2.;
+
 /// A press outside a list closes it; one opened from a Settings control goes back to Settings.
 fn dismiss(s: &mut Workspace, tx: &mut Tx) {
     if s.panel
@@ -262,8 +276,14 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
     let discover = matches!(panel.kind, PanelKind::Discover);
     let width = (if matches!(panel.kind, PanelKind::Chromes(_)) {
         272.
-    } else if values {
-        220.
+    } else if let PanelKind::Choice(choice) = &panel.kind {
+        // Keep ordinary short lists at 220 pt; only widen for a long option.
+        let widest = choice
+            .options
+            .iter()
+            .map(|option| row_text_width(option))
+            .fold(0., f32::max);
+        (widest.ceil() + LIST_ROW_CHROME + LIST_LABEL_ROOM).clamp(220., 340.)
     } else if pane || matches!(panel.kind, PanelKind::ShortcutMenu) {
         280.
     } else if sessions || matches!(panel.kind, PanelKind::SshAgents) {

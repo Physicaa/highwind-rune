@@ -49,7 +49,7 @@ fn unified_at(
         Place {
             cwd: Some("/home/u/rex".into()),
             home: Some("/home/u".into()),
-            shell: None,
+            ..Default::default()
         },
     );
     let mut rt = runtime_at(ws, size);

@@ -385,9 +385,20 @@ impl Workspace {
         );
     }
 
-    /// Ask before closing a floating layer: its name, every pane in it and what ends. Declining
-    /// sends nothing; a target that changed by the time it is confirmed closes nothing.
+    /// Close a floating layer, naming its panes and what ends when confirmation is required.
     fn confirm_layer_close(&mut self, target: LayerTarget) {
+        if !self.ask_before_closing(|| {
+            self.layer_host(&target).is_some_and(|host| {
+                !target.panes.is_empty()
+                    && target
+                        .panes
+                        .iter()
+                        .all(|(id, _)| self.at_own_shell(host, id))
+            })
+        }) {
+            self.confirmed_layer_close(&target);
+            return;
+        }
         let title = format!("Close {}?", target.name);
         let description = close_words(&target);
         self.confirm(

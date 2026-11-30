@@ -24,10 +24,26 @@ pub enum TabIconColor {
     Never,
 }
 
+/// Whether closing asks first. Unknown future values keep the existing behavior.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseConfirm {
+    /// Ask unless every affected terminal is known to be at its own shell.
+    AskIfRunning,
+    Never,
+    /// Keep the existing confirmation, including the verified-empty session exception.
+    #[default]
+    #[serde(other)]
+    Always,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InterfaceConfig {
     pub toolbar: ToolbarBehavior,
+    /// When closing a tab, pane or session asks first.
+    #[serde(skip_serializing_if = "CloseConfirm::is_default")]
+    pub close_confirm: CloseConfirm,
     /// Share spare toolbar tab-track width; sidebar rows keep their existing layout.
     pub tabs_fill_available_space: bool,
     /// Maximum distinct cached program glyphs per tab (0–5); one preserves legacy behavior.
@@ -45,10 +61,17 @@ pub struct InterfaceConfig {
     pub fade_pane_headers_in_inactive_window: bool,
 }
 
+impl CloseConfirm {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 impl Default for InterfaceConfig {
     fn default() -> Self {
         Self {
             toolbar: ToolbarBehavior::default(),
+            close_confirm: CloseConfirm::default(),
             tabs_fill_available_space: false,
             tab_icon_count: 1,
             tab_icon_color: TabIconColor::default(),
@@ -294,6 +317,38 @@ mod tests {
             );
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn close_confirm_defaults_unknown_partial_and_disk_roundtrip() {
+        for value in [
+            json!({}),
+            json!({"interface": {}}),
+            json!({"interface": {"close_confirm": "future_mode"}}),
+        ] {
+            let settings: Settings = serde_json::from_value(value).unwrap();
+            assert_eq!(settings.interface.close_confirm, CloseConfirm::Always);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        for (mode, serialized) in [
+            (CloseConfirm::AskIfRunning, Some("ask_if_running")),
+            (CloseConfirm::Never, Some("never")),
+            (CloseConfirm::Always, None),
+        ] {
+            let mut settings = Settings::default();
+            settings.interface.close_confirm = mode;
+            settings.save(&path).unwrap();
+            assert_eq!(Settings::load(&path).unwrap().interface, settings.interface);
+            let disk: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                disk["interface"]
+                    .get("close_confirm")
+                    .and_then(|v| v.as_str()),
+                serialized
+            );
+        }
     }
 
     #[test]

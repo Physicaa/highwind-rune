@@ -50,7 +50,8 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   default, `"always"`, `"on_hover"` or `"hidden"`; an unknown value is Auto),
   horizontal pane padding (`pane_padding`: 0–32 pt, default 8 pt) and optional
   vertical padding (`interface.pane_padding_vertical`; absent follows the legacy
-  horizontal value on all four sides);
+  horizontal value on all four sides), and close confirmation
+  (`interface.close_confirm`, omitted for the default);
 - terminal font family (`font_family`), ordered fallback families
   (`font_fallbacks`), font size, the manual chrome palette (`chrome_theme`:
   a [built-in, custom or Ghostty palette ID](#themes), with `"midnight"` as the
@@ -89,7 +90,15 @@ these pages:
   evidence](parity-2026-11/M3.3-server-settings.md).
 - **Interface**: chrome theme, zoom, toolbar visibility, pane density, pane
   headers, active-pane outline, header fading, sidebar, tab position, tab icon
-  count, tab fill, download folder and notice corner.
+  count, tab fill, whether closing asks first, download folder and notice corner.
+  **Ask before closing** applies to panes, tabs, sessions and floating layers.
+  **Always** (the default, also accepted as `"always"`) keeps the existing
+  confirmations, with an exception for verified-empty sessions. **If a program
+  is running** (`"ask_if_running"`) skips the question only when existing Rex
+  process reports show each affected terminal's own shell in the foreground.
+  Closing an idle session also verifies that there are no detached blocks.
+  **Never** (`"never"`) skips the question for these explicit closes. An
+  unrecognized saved value uses the default. The preference is local.
 - **Terminal**: font picker, style, size, Advanced font settings and ordered
   fallbacks, pane padding, theme, cursor, selection, sequence hints, each host's
   default shell and generated titles.

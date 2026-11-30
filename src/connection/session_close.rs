@@ -1,4 +1,4 @@
-//! One-shot block inventories for a person's request to close a session with no tabs.
+//! One-shot block inventories for a person's request to close a session without asking.
 use super::{Client, Shared};
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use rexrs::api::{Method, session};
@@ -9,9 +9,11 @@ use std::{
 
 pub const TIMEOUT: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Blocks {
     Empty,
+    /// A complete inventory of IDs, all placed in windows.
+    Placed(Vec<String>),
     Present,
     Unknown,
     SessionGone,
@@ -29,6 +31,24 @@ pub struct Reply {
 #[derive(serde::Deserialize)]
 struct Inventory {
     blocks: Vec<session::Block>,
+}
+
+impl Inventory {
+    fn classify(self) -> Blocks {
+        if self.blocks.is_empty() {
+            return Blocks::Empty;
+        }
+        let ids = self
+            .blocks
+            .into_iter()
+            .map(|block| {
+                block
+                    .block_id
+                    .filter(|id| !id.is_empty() && block.placement == "placed")
+            })
+            .collect::<Option<Vec<_>>>();
+        ids.map_or(Blocks::Present, Blocks::Placed)
+    }
 }
 
 #[derive(Default)]
@@ -81,8 +101,7 @@ impl Reader {
         self.reads.push(Box::pin(async move {
             if let Ok(Ok(text)) = tokio::time::timeout_at(deadline, reply).await {
                 result.blocks = match crate::transport::detached_result::<Inventory>(&text) {
-                    Ok(inventory) if inventory.blocks.is_empty() => Blocks::Empty,
-                    Ok(_) => Blocks::Present,
+                    Ok(inventory) => inventory.classify(),
                     Err(rexrs::Error::Api(rexrs::ApiError::SessionNotFound { .. })) => {
                         Blocks::SessionGone
                     }

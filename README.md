@@ -40,9 +40,12 @@ client, launcher and icons, never the `rex` server.
   become tabs. Searchable switcher (`Ctrl K`), optional sidebar, Back/Forward
   history, server-side focus history (API 19+, across panes, tabs and sessions)
   and a `<tab> - <session> · <host>` window title.
-- **Tab management.** Tabs close behind a confirmation, rename, mute, reorder in
-  server order, close others or fill the toolbar; optional generated program and
-  directory titles.
+- **Tab management.** Rename, mute, reorder in server order, close other tabs or
+  fill the toolbar; optional generated program and directory titles.
+- **Close confirmations.** Settings → Interface → **Ask before closing** offers
+  **Always**, **If a program is running**, and **Never** for panes, tabs, sessions
+  and floating layers. The default keeps the existing confirmations and the
+  verified-empty session exception.
 - **Panes.** Splits right, left, down, up or best fit; resize, balance, move to a
   tab, zoom, swap, rename, copy the pane ID, close and focus by direction.
   Headers show the pane's own program icon before its name, its activity word

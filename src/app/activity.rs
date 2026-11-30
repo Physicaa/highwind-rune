@@ -748,6 +748,7 @@ mod tests {
                         cwd: Some("/home/u/rex".into()),
                         home: Some("/home/u".into()),
                         shell: Some(1),
+                        ..Default::default()
                     },
                 );
                 assert_eq!(

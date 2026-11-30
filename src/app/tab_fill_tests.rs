@@ -334,6 +334,7 @@ fn tab_fill_keeps_labels_status_progress_and_muted_marks() {
                     cwd: Some("/home/u/rex".into()),
                     home: Some("/home/u".into()),
                     shell: Some(1),
+                    ..Default::default()
                 },
             );
         });

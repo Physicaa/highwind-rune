@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Choose when closing asks first (#216).** Settings → Interface → **Ask before closing** offers **Always**, **If a program is running**, and **Never** for tabs, panes, sessions and floating layers. The default keeps existing confirmations and the verified-empty session exception. The conditional choice skips the prompt only when Rex Rune can identify the affected terminals' own shells in the foreground. Thanks to @adrienlemasle.
+
 ## 0.15.0 - 2026-11-29
 
 Workspace drag and drop (#205), Rex Server snapshot 2714 and API 27 support (#207), upstream Rune upgrade to `e9233e38` (#206), calm steel-blue accent for `S2Code Dark` (#208), update-restart fix (#210), removable Windows `Ctrl+V` paste support (#215), and Windows source-build docs cleanup (#213).
