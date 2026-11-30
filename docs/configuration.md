@@ -262,6 +262,11 @@ time, for expanded hosts while the sidebar shows tabs; it never attaches them or
 opens their terminals, and a failed read is retried after 1, 5 and then every 30
 seconds. **Top** keeps tabs in the toolbar.
 
+**Number tabs** in Interface → Sidebar and tabs (`interface.tab_numbers`, default
+`false`) shows each tab's position before its icons, in the toolbar and the
+sidebar. It is the number `client.tab.goto` takes, counting from 1 in the
+session's tab order.
+
 **Show tab icons** in Interface → Sidebar and tabs saves a count from 0 to 5
 (`interface.tab_icon_count`, default 1), with a small live preview. Zero removes
 icons and their spacing; additional icons show distinct existing program glyphs

@@ -5,6 +5,7 @@
 ### Added
 
 - **Rename tab… starts from the tab's name (#222):** The rename form opens with the current name selected, so typing replaces it and clicking into the field still places a caret. Thanks to @adrienlemasle for the request and the implementation.
+- **Number tabs (#227):** Settings → Interface → Sidebar and tabs → Number tabs (`interface.tab_numbers`, default off) shows each tab's position, the number Go to tab takes, in toolbar and sidebar tabs. Thanks to @otocon for the request and the implementation.
 
 ## 0.15.1 - 2026-12-01
 

@@ -133,11 +133,14 @@ fn identity(s: &Workspace) -> El {
     ))
 }
 
-/// The fill-mode floor reserves 40 pt of name, the actual icon strip and padding, and
-/// whole activity/mute marks. Status words are short; 7 pt per character is generous.
-fn fill_floor(icons: usize, word: Option<&str>, quiet: bool) -> f32 {
+/// The fill-mode floor reserves 40 pt of name, the actual icon strip and padding, the
+/// tab number (`number_digits` is the digit count of the highest number, `None` when
+/// tabs are not numbered) and whole activity/mute marks. Status words are short; 7 pt
+/// per character is generous.
+fn fill_floor(icons: usize, number_digits: Option<usize>, word: Option<&str>, quiet: bool) -> f32 {
     (28. + tab_icons::leading_width(icons)
         + 40.
+        + number_digits.map_or(0., |digits| 8. + digits as f32 * 7.)
         + word.map_or(0., |word| 8. + word.chars().count() as f32 * 7.)
         + if quiet { 8. + 14. } else { 0. })
     .max(96.)
@@ -163,7 +166,11 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
         .gap(2.)
         .on_layout(|s: &mut Workspace, r| s.tab_strip.content = r[2]);
     if let Some(view) = model.view() {
-        for tab in &view.windows {
+        let numbered = s.settings.interface.tab_numbers;
+        // The highest number is the tab count, so every tab reserves room for its digits
+        // and the fill floor never squeezes the name when 9 tabs become 10.
+        let number_digits = numbered.then(|| view.windows.len().to_string().len());
+        for (position, tab) in view.windows.iter().enumerate() {
             let Some(id) = tab.window_id.clone() else {
                 continue;
             };
@@ -214,6 +221,7 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
             tab_el = if fill {
                 let floor = fill_floor(
                     icons.len(),
+                    number_digits,
                     word.as_ref().map(|(word, _)| word.as_ref()),
                     quiet,
                 );
@@ -235,6 +243,14 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
                 );
             } else {
                 tab_el = tab_el.radius(8.).hover(tint(0.05));
+            }
+            if numbered {
+                tab_el = tab_el.child(
+                    text((position + 1).to_string())
+                        .key(format!("tab-number:{id}"))
+                        .font(medium(11.5))
+                        .color(rgb(muted())),
+                );
             }
             tab_el = tab_icons::append(
                 tab_el,

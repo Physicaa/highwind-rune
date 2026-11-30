@@ -44,6 +44,8 @@ pub struct InterfaceConfig {
     pub close_confirm: CloseConfirm,
     /// Share spare toolbar tab-track width; sidebar rows keep their existing layout.
     pub tabs_fill_available_space: bool,
+    /// Prefix each tab with its position, the number `client.tab.goto` takes.
+    pub tab_numbers: bool,
     /// Maximum distinct cached program glyphs per tab (0–5); one preserves legacy behavior.
     pub tab_icon_count: u8,
     pub tab_icon_color: TabIconColor,
@@ -71,6 +73,7 @@ impl Default for InterfaceConfig {
             toolbar: ToolbarBehavior::default(),
             close_confirm: CloseConfirm::default(),
             tabs_fill_available_space: false,
+            tab_numbers: false,
             tab_icon_count: 1,
             tab_icon_color: TabIconColor::default(),
             pane_padding_vertical: None,
@@ -262,6 +265,18 @@ mod tests {
             assert!(back.vertical_tabs);
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn tab_numbers_default_off_and_roundtrip() {
+        let settings: Settings = serde_json::from_value(json!({"interface": {}})).unwrap();
+        assert!(!settings.interface.tab_numbers);
+        let mut settings = Settings::default();
+        settings.interface.tab_numbers = true;
+        let encoded = serde_json::to_value(&settings).unwrap();
+        assert_eq!(encoded["interface"]["tab_numbers"], true);
+        let back: Settings = serde_json::from_value(encoded).unwrap();
+        assert!(back.interface.tab_numbers);
     }
 
     #[test]

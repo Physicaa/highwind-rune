@@ -344,6 +344,20 @@ fn interface(s: &Workspace) -> El {
                         .build(k)
                         .key("tabs-fill"),
                 ),
+                setting(
+                    "Number tabs",
+                    "Show each tab's position, the number Go to tab takes.",
+                    Switch::new(s.settings.interface.tab_numbers)
+                        .label("Number tabs")
+                        .hide_label()
+                        .on_toggle(|s: &mut Workspace| {
+                            s.settings.interface.tab_numbers = !s.settings.interface.tab_numbers;
+                            s.reveal_tab_again = true;
+                            s.save();
+                        })
+                        .build(k)
+                        .key("tab-numbers"),
+                ),
             ])],
         ),
         section(
