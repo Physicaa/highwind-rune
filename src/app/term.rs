@@ -1079,12 +1079,11 @@ fn glyph_run(content: String, style: RunStyle, x: f32, y: f32, m: &Metrics) -> E
     e.nowrap().font(font).color(color).absolute(x + m.inset, y)
 }
 
-/// (character, bold, italic, the grid's text style) → advances exactly one cell.
+/// (ASCII character, bold, italic, grid style, cell width, fonts) → advances one cell.
 type FitCache = std::collections::HashMap<(char, bool, bool, u64, u32, u64), bool>;
 
 thread_local! {
-    /// Whether a character, in a given face, advances exactly one cell: only those join
-    /// multi-character segments, so nothing after a fallback or wider glyph drifts.
+    /// Even ASCII needs a width check: the grid can be set in a proportional font.
     static FITS: std::cell::RefCell<FitCache> = Default::default();
 }
 
@@ -1101,17 +1100,16 @@ fn face(m: &Metrics, bold: bool, italic: bool) -> TextStyle {
 }
 
 fn fits_cell(ch: char, bold: bool, italic: bool, m: &Metrics) -> bool {
-    // A missing glyph can measure as one cell before Rune loads its fallback in the
-    // background. That load can change its advance without changing font_epoch().
-    // Anchor non-ASCII glyphs to their own columns so this cannot shift later cells.
-    if !ch.is_ascii() {
-        return false;
-    }
-    // All fonts permits proportional families too: even ASCII must advance one cell
-    // before it may join a segment. A non-fitting glyph is placed in its own cell.
-    // The style carries the size, the family, the face ordinary text is drawn in and the
-    // character spacing: every one of them changes what fits.
     let (bold, italic) = (bold && m.bold, italic && m.italic);
+    let fits = || {
+        let mut utf8 = [0; 4];
+        let advance = rune::text::advance(ch.encode_utf8(&mut utf8), face(m, bold, italic));
+        (advance - m.cell.0).abs() < 0.01
+    };
+    // Fallback arrival clears Rune's row memos but doesn't advance font_epoch().
+    if !ch.is_ascii() {
+        return fits();
+    }
     let mut style = DefaultHasher::new();
     m.style.hash(&mut style);
     let key = (
@@ -1122,12 +1120,7 @@ fn fits_cell(ch: char, bold: bool, italic: bool, m: &Metrics) -> bool {
         m.cell.0.to_bits(),
         rune::text::font_epoch(),
     );
-    FITS.with_borrow_mut(|cache| {
-        *cache.entry(key).or_insert_with(|| {
-            let advance = rune::text::advance(&ch.to_string(), face(m, bold, italic));
-            (advance - m.cell.0).abs() < 0.01
-        })
-    })
+    FITS.with_borrow_mut(|cache| *cache.entry(key).or_insert_with(fits))
 }
 
 /// One text element for a run of single-cell characters starting at column `col`, with a span
@@ -2082,6 +2075,8 @@ mod tests {
             .child(row_el(&s.cells, 0., 0, None, &m))
     }
 
+    const SCANNER_FONT: &[u8] = include_bytes!("../../tests/data/scanner-symbols.ttf");
+
     #[test]
     fn opencode_scanner_keeps_the_status_text_in_its_columns() {
         if !crate::app::platform::fonts::USES_FONTCONFIG {
@@ -2093,12 +2088,7 @@ mod tests {
             // to a fresh process so neither installed fonts nor other tests can warm it.
             let fixture = crate::app::scratch::Folder::new("scanner");
             std::fs::create_dir(fixture.join("fonts")).unwrap();
-            // This synthetic two-glyph face uses Rune's Linux symbol fallback family name.
-            std::fs::write(
-                fixture.join("fonts/scanner.ttf"),
-                include_bytes!("../../tests/data/scanner-symbols.ttf"),
-            )
-            .unwrap();
+            std::fs::write(fixture.join("fonts/scanner.ttf"), SCANNER_FONT).unwrap();
             let config = fixture.join("fonts.conf");
             std::fs::write(
                 &config,
@@ -2130,6 +2120,26 @@ mod tests {
             return;
         }
 
+        const SCALE: f32 = 1.5;
+        const CELL_PX: f32 = 9. * SCALE;
+        const SCANNER: u32 = 0xff0000;
+        const LABEL: u32 = 0x00ff00;
+        fn scanner_view(term: &Term, _: &mut Cx<Term>) -> El {
+            let m = Metrics {
+                px: SCALE,
+                ..metrics(15.)
+            };
+            let look = GridLook {
+                cursor: None,
+                cursor_force: None,
+                ime: None,
+                colors: TermColors::default(),
+            };
+            el().w_full()
+                .h_full()
+                .child(grid("scanner", term, &m, look))
+        }
+
         let fonts = {
             let _families = rune::text::with_families("IBM Plex Mono", "IBM Plex Mono");
             rune::text::TextSystem::new(
@@ -2137,11 +2147,18 @@ mod tests {
                 ("IBM Plex Mono", "IBM Plex Mono"),
             )
         };
+        let (commands, _) = flume::unbounded();
+        let mut term = Term::new(rex_rune::connection::Connection {
+            model: Default::default(),
+            commands: rex_rune::connection::TerminalSender::new(commands, "s".into(), "b".into()),
+            wake: flume::unbounded().1,
+        });
+        term.rect = [0., 0., 500., 50.];
         let mut rt = Runtime::with_text(
-            RowState { cells: vec![] },
-            view,
+            term,
+            scanner_view,
             (500., 50.),
-            Env::new(true, 1.5),
+            Env::new(true, SCALE),
             fonts,
         );
         let (wake, ready) = std::sync::mpsc::channel();
@@ -2155,43 +2172,129 @@ mod tests {
         })
         .unwrap();
         let mut renderer = rex_rune::terminal::Renderer::new().unwrap();
-        let mut draw = |rt: &mut Runtime<RowState>, scanner: &str| {
-            // Colour the status text separately so we can read just its painted glyphs.
-            terminal
-                .vt_write(format!("\r\x1b[31m{scanner}\x1b[32m esc interrupt\x1b[0m").as_bytes());
+        let mut set_scanner = |rt: &mut Runtime<Term>, scanner: &str| {
+            terminal.vt_write(
+                format!("\r\x1b[38;2;255;0;0m{scanner}\x1b[38;2;0;255;0m esc interrupt\x1b[0m")
+                    .as_bytes(),
+            );
             let frame = renderer.frame(&terminal).unwrap();
-            rt.update(|s, _| s.cells = frame.cells[0].clone());
-            rt.frame(1. / 60.);
-            let label = rgb(frame.cells[0][9].fg).premul_srgb(1.);
-            rt.instances
-                .iter()
-                .filter(|q| rune::compose::is_glyph(q) && q.fill == label)
-                .map(|q| q.rect[0])
-                .collect::<Vec<_>>()
+            rt.update(|term, _| term.frame = Some(Arc::new(frame)));
         };
-        let baseline = draw(&mut rt, "        ");
+        let glyph_x = |rt: &Runtime<Term>, color| {
+            let fill = rgb(color).premul_srgb(1.);
+            let has_ink = |rgba: [f32; 4]| {
+                // Rune can interpolate the red tint when a run splits; the glyph is still red.
+                let [r, g, b, _] = rgba;
+                rgba == fill || (color == SCANNER && r > g && r > b)
+            };
+            let mut xs: Vec<f32> = rt
+                .instances
+                .iter()
+                .filter(|q| rune::compose::is_glyph(q) && has_ink(q.fill))
+                .map(|q| q.rect[0])
+                .collect();
+            xs.sort_by(f32::total_cmp);
+            xs
+        };
+        let assert_scanner = |rt: &Runtime<Term>, scanner: &str| {
+            let xs = glyph_x(rt, SCANNER);
+            assert_eq!(
+                xs.len(),
+                8,
+                "all eight scanner glyphs paint: {scanner}, x {xs:?}"
+            );
+            for (col, (x, glyph)) in xs.into_iter().zip(scanner.chars()).enumerate() {
+                // The padded glyph masks start near the cell's edge, with the
+                // fixture's larger square bearing placing its mask 2 px farther in.
+                let mask_inset = if glyph == '■' { 2. } else { 0. };
+                let expected = col as f32 * CELL_PX + mask_inset;
+                assert!(
+                    (x - expected).abs() <= 1.,
+                    "{scanner}: {glyph} at {x}, expected {expected}"
+                );
+            }
+        };
+
+        set_scanner(&mut rt, "        ");
+        rt.frame(1. / 60.);
+        let baseline = glyph_x(&rt, LABEL);
         assert_eq!(baseline.len(), "escinterrupt".len());
         // OpenCode's prompt scanner uses eight cells, each either U+25A0 or U+2B1D.
         let first = "■⬝⬝⬝⬝⬝⬝⬝";
-        assert_eq!(
-            draw(&mut rt, first),
-            baseline,
-            "first frame before fallback"
-        );
-        let dot_advance = |rt: &mut Runtime<RowState>| {
-            rune::text::lend(&mut rt.text, || {
-                rune::text::advance("⬝", metrics(15.).style)
-            })
-        };
-        let missing = dot_advance(&mut rt);
-        ready.recv_timeout(Duration::from_secs(5)).unwrap();
-        for scanner in [first, "■■⬝⬝⬝⬝⬝⬝", "■■■■■■⬝⬝", "⬝⬝■■■■■■", "⬝⬝⬝⬝⬝⬝⬝■"]
-        {
-            assert_eq!(draw(&mut rt, scanner), baseline, "scanner frame {scanner}");
-        }
+        set_scanner(&mut rt, first);
+        rt.frame(1. / 60.);
+        assert_eq!(glyph_x(&rt, LABEL), baseline, "first frame before fallback");
+        let cold_runs: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
         assert!(
-            dot_advance(&mut rt) < missing,
-            "the fallback changed the dot's advance"
+            cold_runs.iter().any(|run| run.ends_with("⬝ esc interrupt")),
+            "the provisional dots and label start in the same run: {cold_runs:?}"
+        );
+        ready
+            .recv_timeout(Duration::from_secs(5))
+            .expect("drawing the cold row starts fallback loading");
+        // No new terminal output: only Rune's fallback wake can rebuild the memoized row.
+        rt.frame(1. / 60.);
+        assert_eq!(
+            glyph_x(&rt, LABEL),
+            baseline,
+            "after fallback, same VT frame"
+        );
+        assert_scanner(&rt, first);
+        for scanner in ["■■⬝⬝⬝⬝⬝⬝", "■■■■■■⬝⬝", "⬝⬝■■■■■■", "⬝⬝⬝⬝⬝⬝⬝■"]
+        {
+            set_scanner(&mut rt, scanner);
+            rt.frame(1. / 60.);
+            assert_eq!(glyph_x(&rt, LABEL), baseline, "scanner frame {scanner}");
+            assert_scanner(&rt, scanner);
+        }
+    }
+
+    #[test]
+    fn covered_arabic_cells_stay_in_one_shaped_run() {
+        let fonts = &[SCANNER_FONT];
+        let families = ("Noto Sans Symbols 2", "Noto Sans Symbols 2");
+        // This primary face has Arabic joining forms, so separating the cells changes the glyphs.
+        assert_batched("بب", fonts, families);
+    }
+
+    #[test]
+    fn ibm_plex_mono_cyrillic_cells_stay_in_one_shaped_run() {
+        assert_batched(
+            "Текст",
+            rune_theme_opencode::FONTS,
+            ("IBM Plex Mono", "IBM Plex Mono"),
+        );
+    }
+
+    fn assert_batched(text: &str, fonts: &[&'static [u8]], families: (&str, &str)) {
+        let fonts = {
+            let _families = rune::text::with_families(families.0, families.1);
+            rune::text::TextSystem::new(fonts, families)
+        };
+        let mut terminal = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+            cols: 20,
+            rows: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        terminal.vt_write(text.as_bytes());
+        let mut renderer = rex_rune::terminal::Renderer::new().unwrap();
+        let frame = renderer.frame(&terminal).unwrap();
+        let mut rt = Runtime::with_text(
+            RowState {
+                cells: frame.cells[0].clone(),
+            },
+            view,
+            (500., 50.),
+            Env::default(),
+            fonts,
+        );
+        rt.frame(1. / 60.);
+        let elements: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert_eq!(elements, [text]);
+        assert!(
+            rt.instances.iter().any(rune::compose::is_glyph),
+            "the shaped run paints"
         );
     }
 
