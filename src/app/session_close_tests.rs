@@ -143,7 +143,7 @@ fn never_closes_the_captured_session_without_checking_for_blocks() {
         assert!(ws.panel.is_none());
         assert!(matches!(
             commands.try_recv(),
-            Ok(HostCommand::Close { kind: HumanClose::Session, payload, epoch: None })
+            Ok(HostCommand::Close { kind: HumanClose::Session, payload, epoch: Some(EPOCH) })
                 if payload == json!({"session_id":"s"})
         ));
         assert!(commands.is_empty());

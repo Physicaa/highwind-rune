@@ -9,6 +9,7 @@
 ### Fixed
 
 - **Terminal text stays aligned beside animations (#214):** Keep status text such as OpenCode's `esc interrupt` in its columns when spinner glyphs use a fallback font. Thanks to @adrienlemasle for the report.
+- **Settings value lists fit longer choices (#216):** Popups widen to fit their longest option, including longer labels in the Option-key list.
 
 ## 0.15.0 - 2026-11-29
 

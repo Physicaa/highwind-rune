@@ -40,6 +40,7 @@ const TOOLBARS: [ToolbarBehavior; 3] = [
 
 /// The Close confirmation choices, in the order the control lists them.
 const CLOSE_CONFIRMS: [CloseConfirm; 2] = [CloseConfirm::Always, CloseConfirm::Never];
+const NO_UNDO_CLOSE_NOTE: &str = "Closes without undo are permanent.";
 
 fn header_fade_switch(
     key: &str,
@@ -350,9 +351,12 @@ fn interface(s: &Workspace) -> El {
             [card([select_row_with_notes(
                 "close-confirm",
                 "Ask before closing",
-                "Panes, tabs, sessions and floating layers.",
+                match s.settings.interface.close_confirm {
+                    CloseConfirm::Always => "Panes, tabs, sessions and floating layers.",
+                    CloseConfirm::Never => NO_UNDO_CLOSE_NOTE,
+                },
                 &["Always", "Never"],
-                &[None, Some("Closes without undo are permanent.")],
+                &[None, Some(NO_UNDO_CLOSE_NOTE)],
                 CLOSE_CONFIRMS
                     .iter()
                     .position(|c| *c == s.settings.interface.close_confirm)

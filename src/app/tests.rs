@@ -1210,17 +1210,24 @@ fn never_skips_only_captured_keyboard_closes() {
         assert_eq!(requests(&rx), [(method.into(), "s".into(), payload)]);
     }
 
-    let (mut ws, rx) = tabbed_workspace("split");
-    ws.settings.interface.close_confirm = CloseConfirm::Never;
-    ws.hosts[0].model.views.get_mut("s").unwrap().windows[1].focused_block_id = None;
-    let mut rt = runtime(ws);
-    ctrl_shift(&mut rt, 'w');
-    assert!(matches!(
-        &rt.state.panel.as_ref().unwrap().kind,
-        PanelKind::Confirm { method, payload, .. }
-            if method == "session.close_window" && payload["window_id"] == "split"
-    ));
-    assert!(rx.is_empty());
+    // Focus can be missing or incorrectly point to the pane in the other tab.
+    for focused in [None, Some("block:a")] {
+        let (mut ws, rx) = tabbed_workspace("split");
+        ws.settings.interface.close_confirm = CloseConfirm::Never;
+        ws.hosts[0].model.views.get_mut("s").unwrap().windows[1].focused_block_id =
+            focused.map(str::to_owned);
+        let mut rt = runtime(ws);
+        ctrl_shift(&mut rt, 'w');
+        assert!(
+            matches!(
+                &rt.state.panel.as_ref().unwrap().kind,
+                PanelKind::Confirm { method, payload, .. }
+                    if method == "session.close_window" && payload["window_id"] == "split"
+            ),
+            "{focused:?}"
+        );
+        assert!(rx.is_empty(), "{focused:?}");
+    }
 }
 
 fn queue_close_action(ws: &mut Workspace, action: &str) {

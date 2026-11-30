@@ -2044,8 +2044,11 @@ impl Workspace {
         };
         let panes = window.layers.iter().flat_map(|l| &l.blocks).count();
         let id = window.window_id.clone();
+        // Only bypass confirmation when the focused block belongs to this tab.
         if panes > 1
             && let Some(target) = self.focused_block().and_then(|b| self.target(&b))
+            && (!self.skip_close_confirmation()
+                || rex_rune::layers::layer_of(window, &target.block).is_some())
         {
             self.perform(Intent::Pane(target, PaneAction::Close), tx);
         } else if let Some(id) = id {
@@ -2225,13 +2228,14 @@ impl Workspace {
             return;
         }
         if self.skip_close_confirmation() {
+            let epoch = self.hosts[target.host].model.connection_epoch;
             self.close_panel(tx);
             self.send(
                 target.host,
                 HostCommand::Close {
                     kind: HumanClose::Session,
                     payload: json!({"session_id": target.session}),
-                    epoch: None,
+                    epoch: Some(epoch),
                 },
             );
             return;

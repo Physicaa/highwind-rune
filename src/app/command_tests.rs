@@ -721,13 +721,15 @@ fn commands_close_exact_targets_without_asking_under_never() {
     ] {
         let (mut ws, first, second) = fixture();
         ws.settings.interface.close_confirm = CloseConfirm::Never;
+        ws.hosts[0].model.connection_epoch = 7;
+        let expected_epoch = (kind == HumanClose::Session).then_some(7);
         choose(&mut ws, id);
         assert!(ws.panel.is_none(), "{id}");
         assert!(
             matches!(
                 first.try_recv(),
-                Ok(HostCommand::Close { kind: actual, payload: sent, epoch: None })
-                    if actual == kind && sent == payload
+                Ok(HostCommand::Close { kind: actual, payload: sent, epoch })
+                    if actual == kind && sent == payload && epoch == expected_epoch
             ),
             "{id}"
         );

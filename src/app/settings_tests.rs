@@ -420,6 +420,13 @@ fn close_confirmation_settings_draw() {
         );
     }
     camera.snap(&mut rt, &format!("close-confirm-popup-{suffix}"));
+    click(&mut rt, "entry:1");
+    settle(&mut rt);
+    assert!(matches!(kind(&rt), Some(PanelKind::Settings)));
+    assert!(rt.elements().iter().any(|e| {
+        e.text.as_deref() == Some("Closes without undo are permanent.") && !e.text_cut
+    }));
+    camera.snap(&mut rt, &format!("close-confirm-row-never-{suffix}"));
 }
 
 #[test]
