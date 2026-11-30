@@ -1185,6 +1185,126 @@ fn ctrl_shift_w_closes_a_lone_panes_tab_or_a_splits_focused_pane() {
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
+#[test]
+fn never_skips_only_captured_keyboard_closes() {
+    use rex_rune::settings::interface::CloseConfirm;
+    use serde_json::json;
+
+    for (tab, method, payload) in [
+        (
+            "single",
+            "session.close_window",
+            json!({"session_id":"s","window_id":"single"}),
+        ),
+        (
+            "split",
+            "block.close",
+            json!({"session_id":"s","block_id":"block:b"}),
+        ),
+    ] {
+        let (mut ws, rx) = tabbed_workspace(tab);
+        ws.settings.interface.close_confirm = CloseConfirm::Never;
+        let mut rt = runtime(ws);
+        ctrl_shift(&mut rt, 'w');
+        assert!(rt.state.panel.is_none());
+        assert_eq!(requests(&rx), [(method.into(), "s".into(), payload)]);
+    }
+
+    // Focus can be missing or incorrectly point to the pane in the other tab.
+    for focused in [None, Some("block:a")] {
+        let (mut ws, rx) = tabbed_workspace("split");
+        ws.settings.interface.close_confirm = CloseConfirm::Never;
+        ws.hosts[0].model.views.get_mut("s").unwrap().windows[1].focused_block_id =
+            focused.map(str::to_owned);
+        let mut rt = runtime(ws);
+        ctrl_shift(&mut rt, 'w');
+        assert!(
+            matches!(
+                &rt.state.panel.as_ref().unwrap().kind,
+                PanelKind::Confirm { method, payload, .. }
+                    if method == "session.close_window" && payload["window_id"] == "split"
+            ),
+            "{focused:?}"
+        );
+        assert!(rx.is_empty(), "{focused:?}");
+    }
+}
+
+fn queue_close_action(ws: &mut Workspace, action: &str) {
+    let mut next = ws.model().clone();
+    next.client_actions
+        .push(rex_rune::connection::actions::Queued {
+            session: next.selected.clone(),
+            block: next.focused().map(str::to_owned),
+            generation: ws.keymap_generation,
+            action: rexrs::api::client::ClientAction {
+                action: action.into(),
+                args: None,
+            },
+        });
+    let index = ws.active;
+    *ws.hosts[index].connection.model.lock().unwrap() = next;
+    ws.sync(index, &mut rune::Tx::default());
+}
+
+#[test]
+fn returned_closes_still_ask_under_never() {
+    use rex_rune::settings::interface::CloseConfirm;
+    use serde_json::json;
+
+    for (action, method, field, value) in [
+        ("client.close", "block.close", "block_id", json!("block:b")),
+        ("pane.close", "block.close", "block_id", json!("block:b")),
+        (
+            "pane.close_others",
+            "block.close",
+            "block_ids",
+            json!(["block:c"]),
+        ),
+        (
+            "client.tab.close",
+            "session.close_window",
+            "window_id",
+            json!("split"),
+        ),
+        (
+            "client.tab.close_others",
+            "session.close_window",
+            "window_ids",
+            json!(["single"]),
+        ),
+    ] {
+        let (mut ws, rx) = tabbed_workspace("split");
+        ws.settings.interface.close_confirm = CloseConfirm::Never;
+        queue_close_action(&mut ws, action);
+        assert!(
+            matches!(
+                &ws.panel.as_ref().unwrap().kind,
+                PanelKind::Confirm { method: actual, payload, .. }
+                    if actual == method && payload[field] == value
+            ),
+            "{action}"
+        );
+        assert!(requests(&rx).is_empty(), "{action}");
+
+        let mut tx = rune::Tx::default();
+        ws.cancel_panel(&mut tx);
+        ws.perform(
+            Intent::ClientAction("client.close", serde_json::Value::Null),
+            &mut tx,
+        );
+        assert!(ws.panel.is_none());
+        assert_eq!(
+            requests(&rx),
+            [(
+                "block.close".into(),
+                "s".into(),
+                json!({"session_id":"s","block_id":"block:b"})
+            )]
+        );
+    }
+}
+
 fn session(id: &str) -> rexrs::api::session::Session {
     rexrs::api::session::Session {
         session_id: id.into(),

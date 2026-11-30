@@ -89,7 +89,7 @@ these pages:
   evidence](parity-2026-11/M3.3-server-settings.md).
 - **Interface**: chrome theme, zoom, toolbar visibility, pane density, pane
   headers, active-pane outline, header fading, sidebar, tab position, tab icon
-  count, tab fill, download folder and notice corner.
+  count, tab fill, close confirmation, download folder and notice corner.
 - **Terminal**: font picker, style, size, Advanced font settings and ordered
   fallbacks, pane padding, theme, cursor, selection, sequence hints, each host's
   default shell and generated titles.
@@ -165,6 +165,15 @@ titles](parity-2026-11/generated-titles.md).
 
 ## Interface
 
+**Ask before closing** in Interface → Closing (`interface.close_confirm`) applies
+to panes, tabs, sessions and floating layers, including Close other panes/tabs.
+**Always** is the default: it keeps the existing confirmations and still closes
+a verified-empty session without asking. **Never** (`"never"`) closes the
+captured target without asking. Uncached tabs and close actions returned by a
+server still require confirmation when offered. Closes without undo are
+permanent. Closing the app leaves server programs running. The default is
+omitted from the settings file, and unknown values fall back to **Always**.
+
 **Toolbar visibility** in Interface settings (`interface.toolbar`) offers **Always
 show** (`"always"`, the default and fallback for unknown values), **Show on
 hover** (`"on_hover"`) and **Hidden** (`"hidden"`). The latter two give the
@@ -219,8 +228,9 @@ limits](parity-2026-11/M2.7-header-fading.md).
 
 A pane's header shows its program's icon, then its name, a `Zoomed` chip while it
 fills its tab, its program's activity, and four buttons: Split right, Split down,
-Zoom (or Restore) and Close. The buttons act on that pane, focused or not; Close
-asks first, naming the pane, tab and host. Zoom is dimmed on the only pane of a
+Zoom (or Restore) and Close. The buttons act on that pane, focused or not.
+With **Always** (the default), Close asks first, naming the pane, tab and host.
+With **Never**, Close acts immediately. Zoom is dimmed on the only pane of a
 tab, and the header's Close is dimmed on the last pane of a session (one tab with
 one pane), as in Rex for macOS; the pane menu, Commands and the tab's menu still
 close it. **Pane headers** (`pane_header`) chooses where headers are: **Auto**

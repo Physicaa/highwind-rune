@@ -72,10 +72,17 @@ impl Workspace {
             .collect()
     }
 
-    /// Ask before closing every pane of `target`'s tab but `target`.
-    pub(super) fn close_other_panes(&mut self, target: PaneTarget) {
+    /// Close every pane of `target`'s tab but `target`, with confirmation per Settings.
+    pub(super) fn close_other_panes(&mut self, target: PaneTarget, tx: &mut rune::Tx) {
         let others = self.other_panes(&target);
         if others.is_empty() {
+            return;
+        }
+        // The panes named now are the ones that close, not ones opened meanwhile.
+        let payload = json!({"session_id": target.session, "block_ids": others});
+        if self.skip_close_confirmation() {
+            self.close_panel(tx);
+            self.confirmed_pane_close(&target, &payload);
             return;
         }
         let (title, which) = match others.len() {
@@ -92,13 +99,7 @@ impl Workspace {
             "Ends the program in {which} on {}; {} stays open. Closing the app itself keeps programs running.",
             self.settings.hosts[target.host].label, target.name
         );
-        // The panes named now are the ones that close, not ones opened meanwhile.
-        self.confirm(
-            &title,
-            "block.close",
-            json!({"session_id": target.session, "block_ids": others}),
-            &description,
-        );
+        self.confirm(&title, "block.close", payload, &description);
         self.panel.as_mut().unwrap().target = Some(target);
     }
 

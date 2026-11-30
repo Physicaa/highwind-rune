@@ -602,6 +602,34 @@ fn closing_a_layer_names_every_pane_and_sends_one_close_only_on_confirm() {
     assert_eq!(sent[0].0, "session.close_layer");
     assert_eq!(keys(&sent[0].2), ["layer_id", "session_id"]);
     assert_eq!(sent[0].2["layer_id"], "group");
+
+    ws.settings.interface.close_confirm = rex_rune::settings::interface::CloseConfirm::Never;
+    ws.hosts[0]
+        .model
+        .views
+        .get_mut("s")
+        .unwrap()
+        .active_window_id = Some("other".into());
+    ws.perform(Intent::Layer(target, LayerAction::Close), &mut tx());
+    assert!(ws.panel.is_none());
+    assert_eq!(
+        requests(&rx),
+        sent,
+        "close the captured layer, not the active one"
+    );
+}
+
+#[test]
+fn a_returned_layer_close_still_asks_under_never() {
+    let (mut ws, rx) = tiled_and_floating("block:f");
+    ws.settings.interface.close_confirm = rex_rune::settings::interface::CloseConfirm::Never;
+    queue_close_action(&mut ws, "pane.close_layer");
+    assert!(matches!(
+        &ws.panel.as_ref().unwrap().kind,
+        PanelKind::Confirm { method, payload, .. }
+            if method == "session.close_layer" && payload["layer_id"] == "floating"
+    ));
+    assert!(requests(&rx).is_empty());
 }
 
 #[test]

@@ -369,6 +369,9 @@ impl Workspace {
                     }),
                 );
             }
+            LayerAction::Close if self.skip_close_confirmation() => {
+                self.confirmed_layer_close(&target);
+            }
             LayerAction::Close => self.confirm_layer_close(target),
         }
     }

@@ -17,8 +17,8 @@ use rex_rune::{
     layout::{Divider, shell_layout},
     platform::local::{default_socket_endpoint, env_endpoint},
     settings::{
-        Host, NoticePosition, Settings, TerminalThemeChoice, endpoint_label, local_host_label,
-        terminal::OptionSides, validate_host,
+        Host, NoticePosition, Settings, TerminalThemeChoice, endpoint_label,
+        interface::CloseConfirm, local_host_label, terminal::OptionSides, validate_host,
     },
     terminal_theme::{TerminalTheme, ThemeDirs, ThemeInfo},
 };
@@ -74,6 +74,7 @@ pub struct Workspace {
     pub images: Option<rune::ImageCache>,
     pub options: Options,
     pub settings: Settings,
+    force_close_confirmation: bool,
     pub settings_path: PathBuf,
     /// Tests: the private folder this window's settings file lives in, removed with the
     /// window. A relaunch on the same path borrows the first window's folder and owns none.
@@ -336,6 +337,7 @@ impl Workspace {
             images: None,
             options,
             settings,
+            force_close_confirmation: false,
             settings_path: path,
             #[cfg(test)]
             test_folder: None,
@@ -885,12 +887,14 @@ impl Workspace {
                 );
                 continue;
             }
-            super::actions::run(
-                self,
-                &queued.action.action,
-                queued.action.args.as_ref().unwrap_or(&Value::Null),
-                tx,
-            );
+            self.with_close_confirmation(|s| {
+                super::actions::run(
+                    s,
+                    &queued.action.action,
+                    queued.action.args.as_ref().unwrap_or(&Value::Null),
+                    tx,
+                );
+            });
         }
         if let Some(copy) = clipboard
             && self.window_focused
@@ -2021,20 +2025,38 @@ impl Workspace {
         panel.anchor = Some((anchor.0 / scale, anchor.1 / scale));
     }
 
+    pub(super) fn skip_close_confirmation(&self) -> bool {
+        !self.force_close_confirmation
+            && self.settings.interface.close_confirm == CloseConfirm::Never
+    }
+
+    /// Returned actions and ambiguous keyboard targets keep the existing prompt.
+    fn with_close_confirmation(&mut self, run: impl FnOnce(&mut Self)) {
+        let previous = std::mem::replace(&mut self.force_close_confirmation, true);
+        run(self);
+        self.force_close_confirmation = previous;
+    }
+
     /// Ctrl Shift W: closes the focused pane of a split tab, or the tab when it has one pane.
-    /// Both ask first.
     pub fn close_focused(&mut self, tx: &mut Tx) {
         let Some(window) = self.model().window() else {
             return;
         };
         let panes = window.layers.iter().flat_map(|l| &l.blocks).count();
         let id = window.window_id.clone();
+        // Only bypass confirmation when the focused block belongs to this tab.
         if panes > 1
             && let Some(target) = self.focused_block().and_then(|b| self.target(&b))
+            && (!self.skip_close_confirmation()
+                || rex_rune::layers::layer_of(window, &target.block).is_some())
         {
             self.perform(Intent::Pane(target, PaneAction::Close), tx);
         } else if let Some(id) = id {
-            self.perform(Intent::CloseWindow(id), tx);
+            if panes > 1 {
+                self.with_close_confirmation(|s| s.perform(Intent::CloseWindow(id), tx));
+            } else {
+                self.perform(Intent::CloseWindow(id), tx);
+            }
         }
     }
 
@@ -2199,10 +2221,26 @@ impl Workspace {
     }
 
     fn close_session(&mut self, target: SessionTarget, tx: &mut Tx) {
-        let host = &mut self.hosts[target.host];
-        if host.session_close_checks.contains(&target.session) {
+        if self.hosts[target.host]
+            .session_close_checks
+            .contains(&target.session)
+        {
             return;
         }
+        if self.skip_close_confirmation() {
+            let epoch = self.hosts[target.host].model.connection_epoch;
+            self.close_panel(tx);
+            self.send(
+                target.host,
+                HostCommand::Close {
+                    kind: HumanClose::Session,
+                    payload: json!({"session_id": target.session}),
+                    epoch: Some(epoch),
+                },
+            );
+            return;
+        }
+        let host = &mut self.hosts[target.host];
         if host.model.connected
             && host
                 .model
@@ -2363,17 +2401,25 @@ impl Workspace {
                 self.panel.as_mut().unwrap().target = Some(target);
             }
             PaneAction::Close => {
+                let payload = json!({"session_id":target.session,"block_id":target.block});
+                if self.skip_close_confirmation() {
+                    self.close_panel(tx);
+                    self.send(
+                        target.host,
+                        HostCommand::Close {
+                            kind: HumanClose::Pane,
+                            payload,
+                            epoch: None,
+                        },
+                    );
+                    return;
+                }
                 let title = format!("Close {} in {}?", target.name, target.tab);
                 let description = format!(
                     "Ends the program in this pane on {}. Closing the app itself keeps programs running.",
                     self.settings.hosts[target.host].label
                 );
-                self.confirm(
-                    &title,
-                    "block.close",
-                    json!({"session_id":target.session,"block_id":target.block}),
-                    &description,
-                );
+                self.confirm(&title, "block.close", payload, &description);
                 self.panel.as_mut().unwrap().target = Some(target);
             }
             PaneAction::Reconnect => {

@@ -510,6 +510,13 @@ impl Workspace {
                 if others.is_empty() {
                     return;
                 }
+                // The tabs named now are the ones that close, not ones opened meanwhile.
+                let payload = json!({"window_ids": others});
+                if self.skip_close_confirmation() {
+                    self.close_panel(tx);
+                    self.confirmed_tab_close(&target, payload);
+                    return;
+                }
                 let session = self.session_label(target.host, &target.session);
                 let (title, which) = match others.len() {
                     1 => (
@@ -525,26 +532,21 @@ impl Workspace {
                     "Ends every program in {which} of {session} on {host}; {} stays open. Closing the app itself leaves programs running.",
                     target.name
                 );
-                // The tabs named now are the ones that close, not ones opened meanwhile.
-                self.confirm(
-                    &title,
-                    "session.close_window",
-                    json!({"window_ids": others}),
-                    &description,
-                );
+                self.confirm(&title, "session.close_window", payload, &description);
                 self.panel.as_mut().unwrap().tab = Some(target);
             }
             TabAction::Close => {
+                let payload = json!({"window_id": target.window});
+                if self.skip_close_confirmation() {
+                    self.close_panel(tx);
+                    self.confirmed_tab_close(&target, payload);
+                    return;
+                }
                 let title = format!("Close {}?", target.name);
                 let description = format!(
                     "Ends every program in this tab on {host}. Closing the app itself leaves programs running."
                 );
-                self.confirm(
-                    &title,
-                    "session.close_window",
-                    json!({"window_id": target.window}),
-                    &description,
-                );
+                self.confirm(&title, "session.close_window", payload, &description);
                 self.panel.as_mut().unwrap().tab = Some(target);
             }
         }

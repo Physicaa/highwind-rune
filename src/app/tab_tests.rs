@@ -534,6 +534,44 @@ fn close_other_tabs_asks_once_and_closes_only_the_tabs_it_named() {
 }
 
 #[test]
+fn never_closes_the_tab_menu_target_and_still_asks_for_an_uncached_tab() {
+    let (mut ws, rx) = three_tabs("a");
+    ws.settings.interface.close_confirm = rex_rune::settings::interface::CloseConfirm::Never;
+    let mut rt = runtime(ws);
+    secondary_click(&mut rt, "tab:b");
+    choose(&mut rt, "Close tab…");
+    assert!(rt.state.panel.is_none());
+    assert_eq!(
+        requests(&rx),
+        [(
+            "session.close_window".into(),
+            "s".into(),
+            json!({"session_id":"s","window_id":"b"})
+        )]
+    );
+
+    secondary_click(&mut rt, "tab:b");
+    choose(&mut rt, "Close other tabs…");
+    assert!(rt.state.panel.is_none());
+    assert_eq!(
+        requests(&rx),
+        ["a", "c"].map(|id| (
+            "session.close_window".into(),
+            "s".into(),
+            json!({"session_id":"s","window_id":id})
+        ))
+    );
+
+    rt.update(|s, tx| s.perform(Intent::CloseWindow("uncached".into()), tx));
+    assert!(matches!(
+        &rt.state.panel.as_ref().unwrap().kind,
+        PanelKind::Confirm { method, payload, .. }
+            if method == "session.close_window" && payload == &json!({"window_id":"uncached"})
+    ));
+    assert!(rx.is_empty());
+}
+
+#[test]
 fn closing_a_tab_names_it_and_a_tab_that_closed_leaves_its_panel() {
     let (ws, rx) = three_tabs("a");
     let mut rt = runtime(ws);

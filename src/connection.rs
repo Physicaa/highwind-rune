@@ -715,7 +715,7 @@ pub enum HostCommand {
     Close {
         kind: HumanClose,
         payload: Value,
-        /// A verified-empty close is only valid on the connection that verified it.
+        /// Session closes without a prompt are only valid on the captured connection.
         epoch: Option<u64>,
     },
     /// Read all blocks of an apparently empty session once, including detached blocks.
