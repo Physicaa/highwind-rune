@@ -44,6 +44,7 @@ struct Fixture {
     host: HostConnection,
     listener: TcpListener,
     wire: WebSocketStream<TcpStream>,
+    inventory_seq: u64,
 }
 
 impl Fixture {
@@ -51,11 +52,12 @@ impl Fixture {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let host = HostConnection::spawn(endpoint, None, None, None, false, None);
-        let wire = accept(&listener, "rex.control.v1").await;
+        let wire = fixture_socket(&listener).await;
         let mut fixture = Self {
             host,
             listener,
             wire,
+            inventory_seq: 0,
         };
         fixture.bootstrap(SESSION, windows, background).await;
         fixture
@@ -229,7 +231,7 @@ impl Fixture {
             7,
             session,
             target,
-            inventory,
+            inventory.map(|ids| (ids, self.inventory_seq)),
         )
     }
 
@@ -247,7 +249,10 @@ impl Fixture {
         until(&self.host, |m| m.conditional_close.is_some()).await;
         assert_eq!(
             self.host.model.lock().unwrap().conditional_close,
-            Some((7, expected))
+            Some(close_evidence::CloseResult {
+                key: close_evidence::CloseKey::Tracked(7),
+                review_after: (!expected).then_some(0),
+            })
         );
         if !expected {
             self.fence().await;
@@ -283,7 +288,11 @@ impl Fixture {
         let attempt = self
             .capture(SESSION, target, inventory)
             .expect("all affected panes are proven");
-        self.revalidate(attempt, true).await;
+        self.command(HostCommand::ConditionalClose(Box::new(attempt)));
+        self.expect_closes(methods).await;
+    }
+
+    async fn expect_closes(&mut self, methods: &[(&str, &str, &str)]) {
         for &(method, key, id) in methods {
             let req = self.request(method).await;
             let mut expected = json!({"session_id":SESSION});
@@ -305,6 +314,15 @@ impl Fixture {
         )
         .await;
         self.fence().await;
+        assert!(
+            self.host
+                .model
+                .lock()
+                .unwrap()
+                .conditional_close
+                .take()
+                .is_some_and(|r| r.review_after.is_none())
+        );
     }
 
     async fn inventory(&mut self, blocks: Value) -> session_close::Blocks {
@@ -316,14 +334,675 @@ impl Fixture {
         let req = self.request("session.list_blocks").await;
         reply(&mut self.wire, &req, 55, json!({"blocks":blocks})).await;
         until(&self.host, |m| !m.session_close_checks.is_empty()).await;
-        self.host
+        let reply = self
+            .host
             .model
             .lock()
             .unwrap()
             .session_close_checks
             .pop()
+            .unwrap();
+        self.inventory_seq = reply.seq;
+        reply.blocks
+    }
+}
+
+async fn fixture_socket(listener: &TcpListener) -> WebSocketStream<TcpStream> {
+    tokio::time::timeout(Duration::from_secs(5), accept(listener, "rex.control.v1"))
+        .await
+        .expect("private control connection")
+}
+
+#[tokio::test]
+async fn detached_membership_after_session_inventory_rejects_destroy() {
+    use session_close::Blocks;
+    for (empty, event, scope, seq, closes) in [
+        (true, "block_created", Some(SESSION), 56, false),
+        (false, "block_created", Some(SESSION), 56, false),
+        (false, "block_created", Some(SESSION), 54, true),
+        (true, "event_dropped", None, 56, false),
+        (true, "event_dropped", Some(SESSION), 56, false),
+        (true, "block_created", Some(OTHER), 56, true),
+        (true, "block_created", Some(SESSION), 54, true),
+    ] {
+        let windows = if empty {
+            vec![]
+        } else {
+            vec![window("a", PANE)]
+        };
+        let mut f = Fixture::start(&windows, None).await;
+        if !empty {
+            f.initial(&[(PANE, clear())]).await
+        }
+        let inventory = f
+            .inventory(if empty {
+                json!([])
+            } else {
+                json!([{"block_id":PANE,"placement":"placed","label":"shell"}])
+            })
+            .await;
+        let command = match inventory {
+            Blocks::Empty => HostCommand::Close {
+                kind: HumanClose::Session,
+                payload: json!({"session_id":SESSION}),
+                epoch: Some(f.epoch()),
+            },
+            Blocks::Placed(ids) => HostCommand::ConditionalClose(Box::new(
+                f.capture(SESSION, Target::Session, Some(&ids)).unwrap(),
+            )),
+            _ => panic!("unexpected inventory {inventory:?}"),
+        };
+        f.event(
+            scope,
+            seq,
+            event,
+            json!({
+                "block_id":"block:detached","event_type":"block_created"
+            }),
+        )
+        .await;
+        if event == "event_dropped" && scope.is_some() {
+            f.view_reply("session.attach", SESSION, 57, 1, &windows)
+                .await;
+        }
+        f.fence().await;
+        f.command(command);
+        if closes {
+            f.expect_closes(&[("session.destroy", "session_id", SESSION)])
+                .await;
+        } else {
+            f.fence().await;
+            assert_eq!(
+                f.host
+                    .model
+                    .lock()
+                    .unwrap()
+                    .conditional_close
+                    .as_ref()
+                    .unwrap()
+                    .review_after,
+                Some(0)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn bulk_progress_reviews_only_unsent_when_later_target_starts_work() {
+    for tabs in [false, true] {
+        let mut first = window("a", PANE);
+        let (windows, target, rpc, field) = if tabs {
+            (
+                vec![first, window("b", SECOND), window("c", THIRD_PANE)],
+                Target::OtherTabs { keep: "a".into() },
+                "session.close_window",
+                "window_id",
+            )
+        } else {
+            first["layers"][0]["blocks"]
+                .as_array_mut()
+                .unwrap()
+                .extend([block(SECOND), block(THIRD_PANE)]);
+            (
+                vec![first],
+                Target::OtherPanes {
+                    window: "a".into(),
+                    keep: PANE.into(),
+                },
+                "block.close",
+                "block_id",
+            )
+        };
+        let mut f = Fixture::start(&windows, None).await;
+        f.initial(&[(PANE, clear()), (SECOND, clear()), (THIRD_PANE, clear())])
+            .await;
+        f.command(HostCommand::ConditionalClose(Box::new(
+            f.capture(SESSION, target, None).unwrap(),
+        )));
+        let first = f.request(rpc).await;
+        assert_eq!(first["payload"][field], if tabs { "b" } else { SECOND });
+        f.report(
+            SESSION,
+            10,
+            THIRD_PANE,
+            "program_status_changed",
+            json!({"id":"job","record":{"state":"working"}}),
+        )
+        .await;
+        reply(&mut f.wire, &first, 11, json!({})).await;
+        f.view_reply("session.attach", SESSION, 12, 1, &windows)
+            .await;
+        f.fence().await;
+        assert_eq!(
+            f.host
+                .model
+                .lock()
+                .unwrap()
+                .conditional_close
+                .as_ref()
+                .unwrap()
+                .review_after,
+            Some(1)
+        );
+    }
+}
+
+#[tokio::test]
+async fn malformed_and_conflicting_activity_revokes_a_captured_close() {
+    for (event_session, block_id, name, report) in [
+        (
+            Some(SESSION),
+            None,
+            "program_status_changed",
+            json!({"record":{"state":"working"}}),
+        ),
+        (None, None, "process_changed", json!({})),
+        (
+            Some(OTHER),
+            Some(PANE),
+            "program_status_changed",
+            json!({"record":{"state":"working"}}),
+        ),
+    ] {
+        let windows = [window("a", PANE)];
+        let mut f = Fixture::start(&windows, None).await;
+        f.initial(&[(PANE, clear())]).await;
+        let attempt = f.capture(SESSION, pane(), None).unwrap();
+        let mut body = json!({"creator_name":activity::TERMINAL,"name":name,"payload":report});
+        if let Some(block) = block_id {
+            body["block_id"] = json!(block)
+        }
+        f.event(event_session, 6, "block_event", body).await;
+        f.fence().await;
+        f.revalidate(attempt, false).await;
+        f.asks(SESSION, pane(), None).await;
+    }
+}
+
+#[tokio::test]
+async fn login_observations_need_matching_nonzero_identity() {
+    let windows = [window("a", PANE)];
+    let mut f = Fixture::start(&windows, None).await;
+    f.initial(&[(PANE, clear())]).await;
+    for (seq, child, ancestor) in [
+        (
+            5,
+            json!({"name":"login","pid":21}),
+            json!({"name":"login","pid":22}),
+        ),
+        (6, json!({"name":"login"}), json!({"name":"login","pid":22})),
+        (
+            7,
+            json!({"name":"login","pid":22}),
+            json!({"name":"login","pid":0}),
+        ),
+        (8, json!({"name":"login"}), json!({"name":"login"})),
+    ] {
+        f.report(
+            SESSION,
+            seq,
+            PANE,
+            "process_changed",
+            json!({
+                "child":child,"ancestors":[ancestor],"foreground":{"name":"zsh","pid":41}
+            }),
+        )
+        .await;
+        f.asks(SESSION, pane(), None).await;
+    }
+    f.report(
+        SESSION,
+        9,
+        PANE,
+        "process_changed",
+        json!({
+            "child":{"name":"login","pid":22},"ancestors":[{"name":"login","pid":22}],
+            "foreground":{"name":"zsh","pid":41}
+        }),
+    )
+    .await;
+    f.fence().await;
+    f.closes(pane(), None, &[("block.close", "block_id", PANE)])
+        .await;
+}
+
+#[tokio::test]
+async fn stale_initial_status_cannot_hide_an_applied_working_event() {
+    let windows = [window("a", PANE)];
+    let mut f = Fixture::start(&[], Some(&windows)).await;
+    let status = f.request("com.superlogical.terminal.program_status").await;
+    f.status(OTHER, 6, "working").await;
+    f.fence().await;
+    reply(&mut f.wire, &status, 2, clear()).await;
+    until(&f.host, |m| m.status_read.contains(PANE)).await;
+    f.command(HostCommand::Select(OTHER.into()));
+    f.view_reply("session.view", OTHER, 7, 1, &windows).await;
+    let reads = f.read_batch(&[(PANE, false)]).await;
+    reply(&mut f.wire, &reads[&("title", PANE.into())], 7, json!({})).await;
+    reply(
+        &mut f.wire,
+        &reads[&("process", PANE.into())],
+        8,
+        own_shell(),
+    )
+    .await;
+    f.shell(OTHER, 9, PANE).await;
+    f.asks(OTHER, pane(), None).await;
+}
+
+#[tokio::test]
+async fn status_sequence_tie_leaves_baseline_unknown() {
+    let windows = [window("a", PANE)];
+    let mut f = Fixture::start(&windows, None).await;
+    f.initial(&[(PANE, clear())]).await;
+    f.status(SESSION, 6, "working").await;
+    f.removal(6, "job").await;
+    f.shell(SESSION, 7, PANE).await;
+    f.asks(SESSION, pane(), None).await;
+}
+
+#[tokio::test]
+async fn removal_older_than_status_baseline_cannot_clear_working() {
+    let mut f = Fixture::start(&[window("a", PANE)], None).await;
+    let reads = f.read_batch(&[(PANE, true)]).await;
+    for (method, seq, body) in [
+        ("process", 7, own_shell()),
+        ("title", 7, json!({})),
+        ("program_status", 10, busy("working")),
+    ] {
+        reply(&mut f.wire, &reads[&(method, PANE.into())], seq, body).await;
+    }
+    f.fence().await;
+    f.removal(9, "job").await;
+    f.shell(SESSION, 11, PANE).await;
+    f.asks(SESSION, pane(), None).await;
+}
+
+#[tokio::test]
+async fn block_closed_forgets_the_pane_before_its_view_refresh() {
+    let windows = [window("a", PANE)];
+    let mut f = Fixture::start(&windows, None).await;
+    f.initial(&[(PANE, clear())]).await;
+    let attempt = f.capture(SESSION, pane(), None).unwrap();
+    f.event(Some(SESSION), 5, "block_closed", json!({"block_id":PANE}))
+        .await;
+    let refresh = f.request("session.attach").await;
+    assert!(
+        f.host
+            .model
+            .lock()
             .unwrap()
-            .blocks
+            .close_read_stamp(SESSION, PANE)
+            .is_none()
+    );
+    reply(
+        &mut f.wire,
+        &refresh,
+        6,
+        json!({"client_id":"client:test","view":view(SESSION, 2, &[])}),
+    )
+    .await;
+    f.revalidate(attempt, false).await;
+}
+
+#[tokio::test]
+async fn replacement_status_does_not_revive_a_shell_candidate() {
+    let mut group = window("a", PANE);
+    group["layers"][0]["blocks"]
+        .as_array_mut()
+        .unwrap()
+        .push(block(SECOND));
+    let windows = [group];
+    let mut f = Fixture::start(&windows, None).await;
+    f.initial(&[(PANE, busy("working")), (SECOND, clear())])
+        .await;
+    f.event(
+        Some(SESSION),
+        8,
+        "event_dropped",
+        json!({"block_id":SECOND,"event_type":"block_event"}),
+    )
+    .await;
+    f.view_reply("session.attach", SESSION, 9, 1, &windows)
+        .await;
+    let reads = f.read_batch(&[(PANE, true), (SECOND, true)]).await;
+    let mut process = own_shell();
+    process["foreground"]["cwd"] = json!("/after-drop");
+    reply(&mut f.wire, &reads[&("process", PANE.into())], 10, process).await;
+    until(&f.host, |m| {
+        m.places.get(PANE).and_then(|p| p.cwd.as_deref()) == Some("/after-drop")
+    })
+    .await;
+    for (method, payload) in [
+        ("process", own_shell()),
+        ("program_status", clear()),
+        ("title", json!({})),
+    ] {
+        reply(&mut f.wire, &reads[&(method, SECOND.into())], 10, payload).await;
+    }
+    reply(
+        &mut f.wire,
+        &reads[&("program_status", PANE.into())],
+        10,
+        clear(),
+    )
+    .await;
+    reply(&mut f.wire, &reads[&("title", PANE.into())], 10, json!({})).await;
+    f.asks(SESSION, pane(), None).await;
+    f.shell(SESSION, 11, PANE).await;
+    f.fence().await;
+    assert!(f.capture(SESSION, pane(), None).is_some());
+}
+
+#[tokio::test]
+async fn ready_socket_event_precedes_a_ready_close_command() {
+    use tokio_tungstenite::{MaybeTlsStream, tungstenite::protocol::Role};
+    let windows = [window("a", PANE)];
+    let mut f = Fixture::start(&windows, None).await;
+    f.initial(&[(PANE, clear())]).await;
+    let model = f.host.model.lock().unwrap().clone();
+    let (notify, _) = flume::bounded(1);
+    let shared = Shared {
+        model: Arc::new(Mutex::new(model)),
+        wake: title_wake::HostWake::new(notify),
+    };
+
+    // A duplex socket makes both sides ready before dispatch, independent of TCP scheduling.
+    let (client, server) = tokio::io::duplex(16_384);
+    let client = WebSocketStream::from_raw_socket(
+        MaybeTlsStream::Plain(Box::new(client) as Box<dyn transport::Io>),
+        Role::Client,
+        None,
+    )
+    .await;
+    let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+    let (control, ()) = tokio::join!(
+        transport::discovery_from_socket(client, "close-test"),
+        async {
+            server.next().await.unwrap().unwrap();
+            server.send(Message::Text(json!({
+            "type":"welcome", "protocol":"rex.control.v1", "api_revision":27,
+            "limits":{"max_message_bytes":65536}, "client":{"id":"client:test", "reconnect_token":"test-token"}
+        }).to_string().into())).await.unwrap();
+        }
+    );
+    let mut control = control.unwrap();
+    let (commands, ready) = flume::bounded(1);
+    commands
+        .send(HostCommand::ConditionalClose(Box::new(
+            f.capture(SESSION, pane(), None).unwrap(),
+        )))
+        .unwrap();
+    let payload = json!({"type":"session_event","payload":{"session_id":SESSION,"event":{
+        "type":"block_event","payload":{"block_id":PANE,"creator_name":activity::TERMINAL,
+        "name":"program_status_changed","payload":{"id":"job","record":{"state":"working"}}}
+    }}});
+    server
+        .send(Message::Text(
+            json!({"type":"event","seq":9,"payload":payload})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let HostCommand::ConditionalClose(mut attempt) = ready.try_recv().unwrap() else {
+        unreachable!()
+    };
+    let mut events = VecDeque::new();
+    tokio::select! {
+        step = conditional_close_step(&mut control, &shared, &mut attempt, &mut events) => {
+            assert!(step.unwrap());
+        }
+        rpc = server.next() => panic!("sent before reading the ready event: {rpc:?}"),
+    }
+    let event = events.pop_front().expect("drained socket event");
+    handle_event(
+        event,
+        &mut control,
+        &shared,
+        &mut HashMap::new(),
+        &mut ControlState::default(),
+        &mut status_sweep::Reader::default(),
+        None,
+        &mut server_info::Reader::default(),
+        &mut hosts::Reader::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !conditional_close_step(&mut control, &shared, &mut attempt, &mut events)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        shared
+            .model
+            .lock()
+            .unwrap()
+            .conditional_close
+            .as_ref()
+            .unwrap()
+            .review_after,
+        Some(0)
+    );
+}
+
+#[tokio::test]
+async fn old_layout_observations_and_equal_drop_replies_cannot_mint_proof() {
+    let windows = [window("a", PANE)];
+    let mut f = Fixture::start(&[], None).await;
+    f.event(
+        Some(SESSION),
+        20,
+        "session_view_changed",
+        json!({"revision":2}),
+    )
+    .await;
+    f.view_reply("session.attach", SESSION, 20, 2, &windows)
+        .await;
+    let reads = f.read_batch(&[(PANE, true)]).await;
+    for (method, seq, body) in [
+        ("process", 19, own_shell()),
+        ("title", 20, json!({})),
+        ("program_status", 20, clear()),
+    ] {
+        reply(&mut f.wire, &reads[&(method, PANE.into())], seq, body).await;
+    }
+    f.asks(SESSION, pane(), None).await;
+    f.shell(SESSION, 19, PANE).await;
+    f.asks(SESSION, pane(), None).await;
+    f.shell(SESSION, 21, PANE).await;
+    f.fence().await;
+    assert!(f.capture(SESSION, pane(), None).is_some());
+
+    f.event(
+        Some(SESSION),
+        22,
+        "event_dropped",
+        json!({"block_id":PANE,"event_type":"block_event"}),
+    )
+    .await;
+    f.view_reply("session.attach", SESSION, 22, 2, &windows)
+        .await;
+    let reads = f.read_batch(&[(PANE, true)]).await;
+    for (method, body) in [
+        ("process", own_shell()),
+        ("title", json!({})),
+        ("program_status", clear()),
+    ] {
+        reply(&mut f.wire, &reads[&(method, PANE.into())], 22, body).await;
+    }
+    f.asks(SESSION, pane(), None).await;
+    f.shell(SESSION, 23, PANE).await;
+    f.fence().await;
+    assert!(f.capture(SESSION, pane(), None).is_some());
+}
+
+#[tokio::test]
+async fn an_expired_attempt_sends_no_close() {
+    let mut f = Fixture::start(&[window("a", PANE)], None).await;
+    f.initial(&[(PANE, clear())]).await;
+    let mut attempt = f.capture(SESSION, pane(), None).unwrap();
+    attempt.deadline = Instant::now();
+    f.revalidate(attempt, false).await;
+}
+
+#[tokio::test]
+async fn a_status_request_started_before_a_layer_move_cannot_supply_the_new_baseline() {
+    let mut window = window("a", PANE);
+    let mut f = Fixture::start(&[], Some(std::slice::from_ref(&window))).await;
+    let old_status = f.request("com.superlogical.terminal.program_status").await;
+    let layers = window["layers"].as_array_mut().unwrap();
+    let block = std::mem::take(&mut layers[0]["blocks"]);
+    layers.push(json!({"kind":"floating","layer_id":"moved","blocks":block}));
+    let windows = [window];
+    f.event(
+        Some(OTHER),
+        10,
+        "session_view_changed",
+        json!({"revision":2}),
+    )
+    .await;
+    f.view_reply("session.attach", OTHER, 10, 2, &windows).await;
+    f.command(HostCommand::Select(OTHER.into()));
+    f.view_reply("session.view", OTHER, 11, 2, &windows).await;
+    let reads = f.read_batch(&[(PANE, false)]).await;
+    reply(&mut f.wire, &reads[&("title", PANE.into())], 12, json!({})).await;
+    reply(
+        &mut f.wire,
+        &reads[&("process", PANE.into())],
+        12,
+        own_shell(),
+    )
+    .await;
+    f.fence().await;
+    reply(&mut f.wire, &old_status, 11, clear()).await;
+    until(&f.host, |m| m.status_read.contains(PANE)).await;
+    f.shell(OTHER, 13, PANE).await;
+    f.asks(OTHER, pane(), None).await;
+}
+
+#[tokio::test]
+async fn session_id_reuse_does_not_keep_an_old_pending_revision() {
+    for list_removal in [false, true] {
+        let windows = [window("a", PANE)];
+        let mut f = Fixture::start(&windows, None).await;
+        f.initial(&[(PANE, clear())]).await;
+        f.event(
+            Some(SESSION),
+            6,
+            "session_view_changed",
+            json!({"revision":80}),
+        )
+        .await;
+        f.view_reply("session.attach", SESSION, 7, 1, &windows)
+            .await;
+        f.asks(SESSION, pane(), None).await;
+        if list_removal {
+            f.event(None, 8, "session_moved", json!({})).await;
+            let list = f.request("session.attach_all").await;
+            reply(&mut f.wire, &list, 8, json!({"sessions":[]})).await;
+        } else {
+            f.event(None, 8, "session_destroyed", json!({"session_id":SESSION}))
+                .await;
+        }
+        f.fence().await;
+        f.event(None, 9, "session_created", json!({"session_id":SESSION}))
+            .await;
+        let list = f.request("session.attach_all").await;
+        reply(
+            &mut f.wire,
+            &list,
+            9,
+            json!({"sessions":[{"session_id":SESSION,"label":"Restored"}]}),
+        )
+        .await;
+        f.view_reply("session.view", SESSION, 9, 1, &windows).await;
+        let status = f.request("com.superlogical.terminal.program_status").await;
+        reply(&mut f.wire, &status, 10, clear()).await;
+        f.command(HostCommand::Select(SESSION.into()));
+        f.view_reply("session.attach", SESSION, 10, 1, &windows)
+            .await;
+        f.view_reply("session.view", SESSION, 10, 1, &windows).await;
+        let reads = f.read_batch(&[(PANE, false)]).await;
+        reply(&mut f.wire, &reads[&("title", PANE.into())], 11, json!({})).await;
+        reply(
+            &mut f.wire,
+            &reads[&("process", PANE.into())],
+            11,
+            own_shell(),
+        )
+        .await;
+        f.fence().await;
+        assert!(
+            f.capture(SESSION, pane(), None).is_some(),
+            "session reuse has a new revision history"
+        );
+    }
+}
+
+#[tokio::test]
+async fn verified_empty_close_does_not_require_a_pending_view_to_catch_up() {
+    let mut f = Fixture::start(&[], None).await;
+    f.event(
+        Some(SESSION),
+        5,
+        "session_view_changed",
+        json!({"revision": 2}),
+    )
+    .await;
+    f.view_reply("session.attach", SESSION, 6, 1, &[]).await;
+    assert_eq!(f.inventory(json!([])).await, session_close::Blocks::Empty);
+    f.command(HostCommand::Close {
+        kind: HumanClose::Session,
+        payload: json!({"session_id":SESSION}),
+        epoch: Some(f.epoch()),
+    });
+    f.expect_closes(&[("session.destroy", "session_id", SESSION)])
+        .await;
+}
+
+#[tokio::test]
+async fn verified_empty_close_needs_current_epoch_and_a_still_empty_view() {
+    for new_tab in [false, true] {
+        let mut f = Fixture::start(&[], None).await;
+        assert_eq!(f.inventory(json!([])).await, session_close::Blocks::Empty);
+        if new_tab {
+            // The post-request refresh can discover a new tab before a lifecycle event.
+            f.enqueue(
+                "session.focus_window",
+                json!({"session_id":SESSION,"window_id":"a"}),
+            );
+            let focus = f.request("session.focus_window").await;
+            reply(&mut f.wire, &focus, 56, json!({})).await;
+            f.view_reply(
+                "session.attach",
+                SESSION,
+                56,
+                2,
+                &[json!({"window_id":"a"})],
+            )
+            .await;
+            f.fence().await;
+        }
+        let epoch = if new_tab { f.epoch() } else { f.epoch() + 1 };
+        f.command(HostCommand::Close {
+            kind: HumanClose::Session,
+            payload: json!({"session_id":SESSION}),
+            epoch: Some(epoch),
+        });
+        f.fence().await;
+        assert_eq!(
+            f.host
+                .model
+                .lock()
+                .unwrap()
+                .conditional_close
+                .as_ref()
+                .unwrap()
+                .review_after,
+            Some(0)
+        );
     }
 }
 
@@ -407,7 +1086,7 @@ async fn reconnect_clears_identity_and_requires_a_fresh_clear_baseline() {
                 .is_none()
         );
         f.command(HostCommand::Reconnect);
-        f.wire = accept(&f.listener, "rex.control.v1").await;
+        f.wire = fixture_socket(&f.listener).await;
         f.bootstrap(SESSION, &windows, None).await;
         let reads = f.read_batch(&[(PANE, true)]).await;
         reply(
@@ -558,6 +1237,15 @@ async fn destroyed_source_and_late_read_cannot_authorize_the_destination() {
                 .await;
         }
         until(&f.host, |m| !m.views.contains_key(OTHER)).await;
+        assert!(
+            f.host
+                .model
+                .lock()
+                .unwrap()
+                .close_read_stamp(SESSION, PANE)
+                .is_some(),
+            "source removal resolves the duplicate placement before new reads"
+        );
         reply(&mut f.wire, &late, 8, clear()).await;
         let reads = f.read_batch(&[(PANE, true)]).await;
         for (name, body) in [
@@ -858,11 +1546,12 @@ async fn clear_status_and_own_shell_close_exactly_the_captured_targets() {
         empty.inventory(json!([])).await,
         session_close::Blocks::Empty
     );
+    empty.command(HostCommand::Close {
+        kind: HumanClose::Session,
+        payload: json!({"session_id":SESSION}),
+        epoch: Some(empty.epoch()),
+    });
     empty
-        .closes(
-            Target::Session,
-            Some(&[]),
-            &[("session.destroy", "session_id", SESSION)],
-        )
+        .expect_closes(&[("session.destroy", "session_id", SESSION)])
         .await;
 }

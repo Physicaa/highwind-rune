@@ -3,7 +3,7 @@ use super::{Client, Shared};
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use rexrs::api::{Method, session};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -22,6 +22,7 @@ pub enum Blocks {
 #[derive(Clone, Debug)]
 pub struct Reply {
     pub epoch: u64,
+    pub seq: u64,
     pub session: String,
     pub blocks: Blocks,
 }
@@ -54,7 +55,8 @@ impl Inventory {
 #[derive(Default)]
 pub(super) struct Reader {
     sessions: HashSet<String>,
-    reads: FuturesUnordered<BoxFuture<'static, Reply>>,
+    reads: FuturesUnordered<BoxFuture<'static, (Reply, Instant)>>,
+    verified_empty: HashMap<String, (u64, Instant)>,
 }
 
 impl Reader {
@@ -71,9 +73,11 @@ impl Reader {
         {
             return Ok(());
         }
+        self.verified_empty.remove(&session);
         let deadline = deadline.min(Instant::now() + TIMEOUT);
         let mut result = Reply {
             epoch,
+            seq: 0,
             session,
             blocks: Blocks::Unknown,
         };
@@ -100,15 +104,19 @@ impl Reader {
         self.sessions.insert(result.session.clone());
         self.reads.push(Box::pin(async move {
             if let Ok(Ok(text)) = tokio::time::timeout_at(deadline, reply).await {
-                result.blocks = match crate::transport::detached_result::<Inventory>(&text) {
-                    Ok(inventory) => inventory.classify(),
+                result.blocks = match crate::transport::detached_result_with_seq::<Inventory>(&text)
+                {
+                    Ok(reply) => {
+                        result.seq = reply.seq;
+                        reply.value.classify()
+                    }
                     Err(rexrs::Error::Api(rexrs::ApiError::SessionNotFound { .. })) => {
                         Blocks::SessionGone
                     }
                     Err(_) => Blocks::Unknown,
                 };
             }
-            result
+            (result, deadline.into_std())
         }));
         Ok(())
     }
@@ -118,9 +126,19 @@ impl Reader {
     }
 
     pub async fn finished(&mut self, shared: &Shared) {
-        let reply = self.reads.next().await.expect("in-flight session check");
+        let (reply, deadline) = self.reads.next().await.expect("in-flight session check");
         self.sessions.remove(&reply.session);
+        self.verified_empty
+            .retain(|_, (_, deadline)| *deadline > Instant::now());
+        if reply.blocks == Blocks::Empty {
+            self.verified_empty
+                .insert(reply.session.clone(), (reply.seq, deadline));
+        }
         record(shared, reply);
+    }
+
+    pub fn take_empty(&mut self, session: &str) -> Option<(u64, Instant)> {
+        self.verified_empty.remove(session)
     }
 }
 

@@ -44,7 +44,7 @@ pub struct HostState {
     /// Settings-source diagnostic sets already announced for this host, across reconnects.
     pub keymap_notices: HashSet<String>,
     /// Sessions awaiting a block inventory on this connection.
-    pub(super) session_close_checks: HashSet<String>,
+    pub(super) session_close_checks: HashMap<String, CloseConfirm>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -552,7 +552,7 @@ impl Workspace {
             model,
             prefetch: HashSet::new(),
             keymap_notices: HashSet::new(),
-            session_close_checks: HashSet::new(),
+            session_close_checks: HashMap::new(),
         }
     }
 
@@ -847,7 +847,7 @@ impl Workspace {
         self.reconcile_copy_mode();
         self.reconcile_focus_history(index, tx);
         for reply in session_close_checks {
-            self.finish_session_close_check(index, reply);
+            self.finish_session_close_check(index, reply, tx);
         }
         self.process_prompt_events(index, prompt_events, tx);
         self.announce_keymap_problems(index);
@@ -2222,7 +2222,7 @@ impl Workspace {
 
     fn close_session(&mut self, target: SessionTarget, tx: &mut Tx) {
         let host = &self.hosts[target.host];
-        if host.session_close_checks.contains(&target.session) {
+        if host.session_close_checks.contains_key(&target.session) {
             return;
         }
         let mode = self.close_confirmation_mode();
@@ -2258,7 +2258,7 @@ impl Workspace {
         {
             self.hosts[target.host]
                 .session_close_checks
-                .insert(target.session.clone());
+                .insert(target.session.clone(), mode);
             // Keep the switcher so cancelling a later confirmation can return to it.
             if let Some(panel) = &mut self.panel
                 && matches!(panel.kind, PanelKind::Picker(true))
@@ -2272,13 +2272,20 @@ impl Workspace {
         }
     }
 
-    fn finish_session_close_check(&mut self, index: usize, reply: session_close::Reply) {
+    fn finish_session_close_check(
+        &mut self,
+        index: usize,
+        reply: session_close::Reply,
+        tx: &mut Tx,
+    ) {
         let host = &mut self.hosts[index];
-        if !host.model.connected
-            || host.model.connection_epoch != reply.epoch
-            || !host.session_close_checks.remove(&reply.session)
-            || reply.blocks == Blocks::SessionGone
-        {
+        if !host.model.connected || host.model.connection_epoch != reply.epoch {
+            return;
+        }
+        let Some(mode) = host.session_close_checks.remove(&reply.session) else {
+            return;
+        };
+        if reply.blocks == Blocks::SessionGone {
             return;
         }
         let Some(label) = host
@@ -2290,30 +2297,37 @@ impl Workspace {
         else {
             return;
         };
-        let inventory = match &reply.blocks {
-            Blocks::Placed(ids) => Some(ids.clone()),
-            Blocks::Empty => Some(Vec::new()),
-            _ => None,
+        let target = SessionTarget {
+            host: index,
+            session: reply.session.clone(),
+            label,
         };
-        self.confirm_session_close(
-            SessionTarget {
-                host: index,
-                session: reply.session.clone(),
-                label,
-            },
-            reply.blocks,
-        );
-        if let Some(ids) = inventory {
-            self.try_conditional_close(
-                index,
-                &reply.session,
-                rex_rune::connection::close_evidence::Target::Session,
-                Some(&ids),
+        if self.queue_session_close(&target, &reply, mode) {
+            if self.panel.as_ref().is_some_and(|panel| {
+                matches!(panel.kind, PanelKind::Picker(true))
+                    && panel.session.as_ref().is_some_and(|target| {
+                        target.host == index && target.session == reply.session
+                    })
+            }) {
+                self.close_panel(tx);
+            }
+        } else if self.panel.is_none()
+            || self.panel.as_ref().is_some_and(|panel| {
+                matches!(panel.kind, PanelKind::Picker(true))
+                    && panel.session.as_ref().is_some_and(|captured| {
+                        captured.host == index && captured.session == reply.session
+                    })
+            })
+        {
+            self.confirm_session_close(target, reply.blocks);
+        } else {
+            self.inform(
+                "Close needs confirmation. Choose what to close again when you finish here.",
             );
         }
     }
 
-    fn confirm_session_close(&mut self, target: SessionTarget, blocks: Blocks) {
+    pub(super) fn confirm_session_close(&mut self, target: SessionTarget, blocks: Blocks) {
         let host = &self.settings.hosts[target.host].label;
         let tab_count = self.hosts[target.host]
             .model

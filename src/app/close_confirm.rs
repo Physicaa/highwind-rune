@@ -7,17 +7,29 @@ use super::{
 use rex_rune::{
     connection::{
         HostCommand,
-        close_evidence::{Attempt, Target},
+        close_evidence::{Attempt, CloseKey, CloseResult, Target},
     },
     settings::interface::CloseConfirm,
 };
 use rexrs::api::session::Window;
 
 pub(super) struct PendingClose {
+    receipt: CloseReceipt,
+    confirmation: Confirmation,
+}
+
+struct CloseReceipt {
     host: HostId,
     epoch: u64,
-    id: u64,
-    dialog: Panel,
+    key: CloseKey,
+}
+
+enum Confirmation {
+    Dialog(Box<Panel>),
+    Session(
+        super::panel::SessionTarget,
+        rex_rune::connection::session_close::Blocks,
+    ),
 }
 
 impl Workspace {
@@ -42,57 +54,158 @@ impl Workspace {
         index: usize,
         session: &str,
         target: Target,
-        inventory: Option<&[String]>,
+        inventory: Option<(&[String], u64)>,
     ) {
-        let verified_empty = target == Target::Session && inventory == Some(&[]);
-        if (!verified_empty && self.close_confirmation_mode() != CloseConfirm::AskIfRunning)
-            || self.pending_close.is_some()
-        {
+        if self.close_confirmation_mode() != CloseConfirm::AskIfRunning {
             return;
         }
-        let host = &self.hosts[index];
-        let id = self.next_close;
-        if let Some(attempt) = Attempt::capture(&host.model, id, session, target, inventory)
-            && host
-                .connection
-                .commands
-                .send(HostCommand::ConditionalClose(Box::new(attempt)))
-                .is_ok()
-        {
-            let (host, epoch) = (host.id, host.model.connection_epoch);
-            self.next_close += 1;
-            let dialog = self.take_panel().expect("captured close dialog");
+        if let Some(pending) = self.queue_conditional_close(index, session, target, inventory) {
             self.pending_close = Some(PendingClose {
-                host,
-                epoch,
-                id,
-                dialog,
+                receipt: pending,
+                confirmation: Confirmation::Dialog(Box::new(
+                    self.take_panel().expect("close dialog"),
+                )),
             });
         }
     }
 
-    pub(super) fn finish_conditional_close(&mut self, index: usize, result: Option<(u64, bool)>) {
-        let host = &self.hosts[index];
-        let Some(pending) = &self.pending_close else {
-            return;
-        };
-        if host.id != pending.host {
-            return;
+    fn queue_conditional_close(
+        &mut self,
+        index: usize,
+        session: &str,
+        target: Target,
+        inventory: Option<(&[String], u64)>,
+    ) -> Option<CloseReceipt> {
+        if self.pending_close.is_some() {
+            return None;
         }
-        let sent = match result {
-            Some((id, sent)) if id == pending.id => sent,
-            _ if !host.model.connected || host.model.connection_epoch != pending.epoch => false,
-            _ => return,
+        let host = &self.hosts[index];
+        let id = self.next_close;
+        let attempt = Attempt::capture(&host.model, id, session, target, inventory)?;
+        host.connection
+            .commands
+            .send(HostCommand::ConditionalClose(Box::new(attempt)))
+            .ok()?;
+        self.next_close += 1;
+        Some(CloseReceipt {
+            host: host.id,
+            epoch: host.model.connection_epoch,
+            key: CloseKey::Tracked(id),
+        })
+    }
+
+    pub(super) fn queue_session_close(
+        &mut self,
+        target: &super::panel::SessionTarget,
+        reply: &rex_rune::connection::session_close::Reply,
+        mode: CloseConfirm,
+    ) -> bool {
+        use rex_rune::connection::{HumanClose, session_close::Blocks};
+        if self.pending_close.is_some() {
+            return false;
+        }
+        let host = &self.hosts[target.host];
+        let receipt = match &reply.blocks {
+            Blocks::Empty
+                if host
+                    .model
+                    .views
+                    .get(&target.session)
+                    .is_some_and(|view| view.windows.is_empty()) =>
+            {
+                if host
+                    .connection
+                    .commands
+                    .send(HostCommand::Close {
+                        kind: HumanClose::Session,
+                        payload: serde_json::json!({"session_id": target.session}),
+                        epoch: Some(reply.epoch),
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+                Some(CloseReceipt {
+                    host: host.id,
+                    epoch: reply.epoch,
+                    key: CloseKey::Empty(target.session.clone()),
+                })
+            }
+            Blocks::Placed(ids) if mode == CloseConfirm::AskIfRunning => self
+                .queue_conditional_close(
+                    target.host,
+                    &target.session,
+                    Target::Session,
+                    Some((ids, reply.seq)),
+                ),
+            _ => None,
         };
-        let mut pending = self.pending_close.take().expect("matched close");
-        if !sent {
-            pending.dialog.close_epoch = Some((pending.host, pending.epoch));
-            self.panel = Some(pending.dialog);
+        if let Some(receipt) = receipt {
+            self.pending_close = Some(PendingClose {
+                receipt,
+                confirmation: Confirmation::Session(target.clone(), reply.blocks.clone()),
+            });
+            true
+        } else {
+            false
         }
     }
 
+    pub(super) fn finish_conditional_close(&mut self, index: usize, result: Option<CloseResult>) {
+        let (Some(pending), Some(result)) = (&self.pending_close, result) else {
+            return;
+        };
+        if self.hosts[index].id != pending.receipt.host || result.key != pending.receipt.key {
+            return;
+        }
+        let pending = self.pending_close.take().expect("matched close");
+        let Some(sent) = result.review_after else {
+            return;
+        };
+        if self.panel.is_some() {
+            self.inform("Close stopped. Choose what to close again when you finish here.");
+            return;
+        }
+        match pending.confirmation {
+            Confirmation::Session(target, blocks) => self.confirm_session_close(target, blocks),
+            Confirmation::Dialog(mut panel) => {
+                if sent != 0
+                    && let super::panel::PanelKind::Confirm {
+                        payload,
+                        description,
+                        ..
+                    } = &mut panel.kind
+                {
+                    let (field, singular, plural) = if panel.tab.is_some() {
+                        ("window_ids", "tab", "tabs")
+                    } else {
+                        ("block_ids", "pane", "panes")
+                    };
+                    let ids = payload[field].as_array_mut().expect("captured close list");
+                    ids.drain(..sent);
+                    let count = ids.len();
+                    let noun = if count == 1 { singular } else { plural };
+                    let host = &self.settings.hosts[index].label;
+                    panel.title = format!("Close the {count} remaining {noun}?");
+                    *description = format!(
+                        "Ends every program in the remaining {noun} on {host}. Closing the app itself leaves programs running."
+                    );
+                }
+                self.panel = Some(*panel);
+            }
+        }
+        self.panel
+            .as_mut()
+            .expect("restored close dialog")
+            .close_epoch = Some((pending.receipt.host, pending.receipt.epoch));
+    }
+
     pub(super) fn forget_pending_close(&mut self, host: HostId) {
-        if self.pending_close.as_ref().is_some_and(|p| p.host == host) {
+        if self
+            .pending_close
+            .as_ref()
+            .is_some_and(|p| p.receipt.host == host)
+        {
             self.pending_close = None;
         }
     }

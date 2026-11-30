@@ -429,7 +429,7 @@ pub struct HostModel {
     pub activity: HashMap<String, BTreeMap<String, StatusRecord>>,
     pub close_evidence: close_evidence::Evidence,
     /// Result of the UI's latest revalidated conditional close.
-    pub conditional_close: Option<(u64, bool)>,
+    pub conditional_close: Option<close_evidence::CloseResult>,
     /// Each terminal block's foreground program, when the server named one.
     pub programs: HashMap<String, String>,
     /// The executable behind each block's foreground program (a script's interpreter), for
@@ -1721,7 +1721,7 @@ async fn list_within(
             }
         }
         for id in gone {
-            m.close_evidence.forget_session(&id);
+            m.close_evidence.forget_session(&id, reply.seq);
             m.background_views.remove(&id);
             let blocks: Vec<String> = m
                 .views
@@ -1879,6 +1879,7 @@ fn remove_session(
     state: &mut ControlState,
     sweep: &mut status_sweep::Reader,
     id: &str,
+    seq: u64,
 ) {
     let blocks: Vec<_> = workers
         .iter()
@@ -1890,7 +1891,7 @@ fn remove_session(
     }
     let mut forgotten = blocks.clone();
     shared.update(|m| {
-        m.close_evidence.forget_session(id);
+        m.close_evidence.forget_session(id, seq);
         m.sessions.retain(|s| s.session_id != id);
         m.background_views.remove(id);
         if let Some(view) = m.views.remove(id) {
@@ -1906,6 +1907,7 @@ fn remove_session(
         if m.selected.as_deref() == Some(id) {
             m.selected = None;
         }
+        m.close_evidence.layout(&m.views, seq);
     });
     sweep.cancel_session(id);
     state.forget_session(id, forgotten);
@@ -2101,7 +2103,7 @@ async fn handle_event(
             match event_type {
                 "session_destroyed" => {
                     if let Some(id) = session_id {
-                        remove_session(shared, workers, state, sweep, id);
+                        remove_session(shared, workers, state, sweep, id, event.seq);
                     } else {
                         list(control, shared, state, sweep).await?;
                     }
@@ -2148,7 +2150,7 @@ async fn handle_event(
                                     ))
                                 ) =>
                             {
-                                remove_session(shared, workers, state, sweep, id);
+                                remove_session(shared, workers, state, sweep, id, event.seq);
                                 return Ok(());
                             }
                             Err(error) => return Err(error),
@@ -2198,7 +2200,7 @@ async fn handle_event(
                 .as_str()
                 .or(event.session_id.as_deref())
             {
-                remove_session(shared, workers, state, sweep, id);
+                remove_session(shared, workers, state, sweep, id, event.seq);
             }
         }
         "session_label_changed" => {
@@ -2478,7 +2480,6 @@ async fn run_host(
                 m.background_views.clear();
                 // Reports made while disconnected were missed; the per-connection pass refills them.
                 m.activity.clear();
-                m.close_evidence = Default::default();
                 m.status_read.clear();
                 m.programs.clear();
                 m.executables.clear();
@@ -2545,7 +2546,10 @@ async fn run_host(
             });
             let session_ids: HashSet<_> = shared.model.lock().expect("host model").sessions.iter().map(|s| s.session_id.clone()).collect();
             let stale: HashSet<_> = workers.values().filter(|w| !session_ids.contains(&w.session)).map(|w| w.session.clone()).collect();
-            for id in stale { remove_session(shared, &mut workers, &mut state, &mut sweep, &id); }
+            for id in stale {
+                let seq = state.bootstrap_seq;
+                remove_session(shared, &mut workers, &mut state, &mut sweep, &id, seq);
+            }
             let mut attached: HashSet<String> = workers.values().map(|w| w.session.clone()).collect();
             if let Some(id) = &selected { attached.insert(id.clone()); }
             for id in attached {
@@ -3125,31 +3129,42 @@ async fn run_host(
                                 &commands,
                             );
                         }
-                        if matches!(command, HostCommand::ConditionalClose(_)) {
-                            use futures_util::FutureExt;
-                            deferred_events.extend(control.drain_events());
-                            if deferred_events.is_empty()
-                                && let Some(event) = control.next_event().now_or_never()
-                            {
-                                deferred_events.push_back(event?);
+                        let verified_empty = match &command {
+                            HostCommand::Close { kind: HumanClose::Session, payload, epoch: Some(epoch) } => {
+                                payload["session_id"].as_str().map(|id| (id.to_owned(), *epoch))
                             }
-                            if !deferred_events.is_empty() {
-                                deferred_commands.push_front(command);
+                            _ => None,
+                        };
+                        if let Some((session, epoch)) = verified_empty {
+                            let Some((seq, deadline)) = session_close_checks.take_empty(&session) else {
+                                shared.update(|m| m.conditional_close = Some(close_evidence::CloseResult {
+                                    key: close_evidence::CloseKey::Empty(session),
+                                    review_after: Some(0),
+                                }));
                                 continue;
-                            }
+                            };
+                            command = HostCommand::ConditionalClose(Box::new(
+                                close_evidence::Attempt::verified_empty(session, epoch, seq, deadline)
+                            ));
                         }
                         let navigation = match &command { HostCommand::Navigate { id, .. } => Some(*id), _ => None };
-                        let outcome = handle_command(
-                            command,
-                            &mut control,
-                            shared,
-                            &mut workers,
-                            &mut state,
-                            &mut sweep,
-                            &mut inputs,
-                            &mut theme,
-                        )
-                        .await;
+                        let outcome = if let HostCommand::ConditionalClose(mut attempt) = command {
+                            match conditional_close_step(&mut control, shared, &mut attempt, &mut deferred_events).await {
+                                Ok(true) => {
+                                    deferred_commands.push_front(HostCommand::ConditionalClose(attempt));
+                                    Ok(CommandEffect::None)
+                                }
+                                Ok(false) if attempt.sent != 0 => {
+                                    after_request(&mut control, shared, &mut workers, &mut state, &mut sweep,
+                                        Some(attempt.session())).await.map(|()| CommandEffect::Full)
+                                }
+                                Ok(false) => Ok(CommandEffect::None),
+                                Err(error) => Err(error),
+                            }
+                        } else {
+                            handle_command(command, &mut control, shared, &mut workers, &mut state,
+                                &mut sweep, &mut inputs, &mut theme).await
+                        };
                         if let Some(id) = navigation {
                             shared.update(|m| m.navigation_result = Some((id, outcome.is_ok())));
                         }
@@ -3330,9 +3345,15 @@ async fn run_host(
                         });
                     }
                 }
-                HostCommand::ConditionalClose(attempt) => shared.update(|m| {
-                    m.conditional_close = Some((attempt.id, false));
-                }),
+                HostCommand::ConditionalClose(attempt) => attempt.settle(shared, true),
+                HostCommand::Close { kind: HumanClose::Session, payload, epoch: Some(_) } => {
+                    if let Some(session) = payload["session_id"].as_str() {
+                        shared.update(|m| m.conditional_close = Some(close_evidence::CloseResult {
+                            key: close_evidence::CloseKey::Empty(session.into()),
+                            review_after: Some(0),
+                        }));
+                    }
+                }
                 HostCommand::Claim { .. }
                 | HostCommand::PerformReply { .. }
                 | HostCommand::PromptReply { .. }
@@ -3466,12 +3487,63 @@ async fn after_request(
                     Some(rexrs::Error::Api(rexrs::ApiError::SessionNotFound { .. }))
                 ) =>
             {
-                remove_session(shared, workers, state, sweep, id)
+                let seq = state
+                    .view_seq
+                    .get(id)
+                    .copied()
+                    .unwrap_or(state.bootstrap_seq);
+                remove_session(shared, workers, state, sweep, id, seq)
             }
             result => result?,
         }
     }
     Ok(())
+}
+
+/// Send one RPC. Continuations return through the normal event drain before the next send.
+async fn conditional_close_step(
+    control: &mut Client,
+    shared: &Shared,
+    attempt: &mut close_evidence::Attempt,
+    events: &mut VecDeque<rexrs::Event>,
+) -> Result<bool> {
+    use futures_util::FutureExt;
+    if Instant::now() >= attempt.deadline {
+        attempt.settle(shared, true);
+        return Ok(false);
+    }
+    events.extend(control.drain_events());
+    if events.is_empty()
+        && let Some(event) = control.next_event().now_or_never()
+    {
+        match event {
+            Ok(event) => events.push_back(event),
+            Err(error) => {
+                attempt.settle(shared, true);
+                return Err(error.into());
+            }
+        }
+    }
+    if !events.is_empty() {
+        return Ok(true);
+    }
+    let next = attempt.next_request(&shared.model.lock().expect("host model"));
+    let Some((method, mut payload, last)) = next else {
+        attempt.settle(shared, true);
+        return Ok(false);
+    };
+    let revision = control.welcome().api_revision;
+    if method != "session.close_layer" && revision >= UNDO_CLOSE_MIN_API_REVISION {
+        payload["undoable"] = json!(true);
+    }
+    translate_request_for_revision(revision, method, &mut payload);
+    attempt.sent += 1;
+    let outcome = request(control, method, payload).await;
+    if last || outcome.is_err() {
+        // An uncertain RPC must not be offered for resending.
+        attempt.settle(shared, !last);
+    }
+    outcome.map(|_| !last)
 }
 
 async fn undo_close(
@@ -3781,30 +3853,6 @@ async fn handle_command(
                 }
             }
         }
-        HostCommand::ConditionalClose(attempt) => {
-            let requests = attempt.requests(&shared.model.lock().expect("host model"));
-            shared.update(|m| m.conditional_close = Some((attempt.id, requests.is_some())));
-            let Some(requests) = requests else {
-                return Ok(CommandEffect::None);
-            };
-            for (method, mut payload) in requests {
-                let revision = control.welcome().api_revision;
-                if method != "session.close_layer" && revision >= UNDO_CLOSE_MIN_API_REVISION {
-                    payload["undoable"] = json!(true);
-                }
-                translate_request_for_revision(revision, method, &mut payload);
-                request(control, method, payload).await?;
-            }
-            after_request(
-                control,
-                shared,
-                workers,
-                state,
-                sweep,
-                Some(attempt.session()),
-            )
-            .await?;
-        }
         HostCommand::Close { .. } | HostCommand::Request { .. } => {
             let (method, mut payload) = match command {
                 HostCommand::Close {
@@ -4034,6 +4082,7 @@ async fn handle_command(
         }
         HostCommand::ListDir(_)
         | HostCommand::CheckEmptySession { .. }
+        | HostCommand::ConditionalClose(_)
         | HostCommand::Visibility(_)
         | HostCommand::Action { .. }
         | HostCommand::Prompts(_)

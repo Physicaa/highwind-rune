@@ -46,6 +46,7 @@ fn deliver(ws: &mut Workspace, blocks: Blocks) {
         .session_close_checks
         .push(Reply {
             epoch: EPOCH,
+            seq: 5,
             session: "s".into(),
             blocks,
         });
@@ -84,7 +85,8 @@ fn verified_empty_session_closes_once_without_confirmation() {
     assert!(ws.panel.is_none());
     assert!(matches!(
         commands.try_recv(),
-        Ok(HostCommand::ConditionalClose(_))
+        Ok(HostCommand::Close { kind: HumanClose::Session, payload, epoch: Some(EPOCH) })
+            if payload == json!({"session_id":"s"})
     ));
     deliver(&mut ws, Blocks::Empty);
     assert!(commands.is_empty(), "a reply is consumed only once");
@@ -96,14 +98,21 @@ fn worker_rejection_restores_the_captured_confirmation() {
         let (mut ws, commands) = fixture(Some(ViewResponse::default()));
         start(&mut ws, &commands);
         deliver(&mut ws, Blocks::Empty);
-        let Ok(HostCommand::ConditionalClose(attempt)) = commands.try_recv() else {
+        let Ok(HostCommand::Close {
+            kind: HumanClose::Session,
+            ..
+        }) = commands.try_recv()
+        else {
             panic!("expected a revalidated close")
         };
         {
             let mut model = ws.hosts[0].connection.model.lock().unwrap();
             model.connection_epoch = epoch;
             model.selected = None;
-            model.conditional_close = Some((attempt.id, false));
+            model.conditional_close = Some(rex_rune::connection::close_evidence::CloseResult {
+                key: rex_rune::connection::close_evidence::CloseKey::Empty("s".into()),
+                review_after: Some(0),
+            });
         }
         let mut tx = rune::Tx::default();
         ws.sync(0, &mut tx);
@@ -119,6 +128,40 @@ fn worker_rejection_restores_the_captured_confirmation() {
     }
 }
 
+#[test]
+fn a_verified_empty_close_and_rejection_leave_a_new_panel_in_place() {
+    let (mut ws, commands) = fixture(Some(ViewResponse::default()));
+    start(&mut ws, &commands);
+    ws.open_panel(PanelKind::Settings, "Settings", &[]);
+    deliver(&mut ws, Blocks::Empty);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(HostCommand::Close {
+            kind: HumanClose::Session,
+            epoch: Some(EPOCH),
+            ..
+        })
+    ));
+    assert!(matches!(
+        ws.panel.as_ref().unwrap().kind,
+        PanelKind::Settings
+    ));
+    ws.hosts[0]
+        .connection
+        .model
+        .lock()
+        .unwrap()
+        .conditional_close = Some(rex_rune::connection::close_evidence::CloseResult {
+        key: rex_rune::connection::close_evidence::CloseKey::Empty("s".into()),
+        review_after: Some(0),
+    });
+    ws.sync(0, &mut rune::Tx::default());
+    assert!(matches!(
+        ws.panel.as_ref().unwrap().kind,
+        PanelKind::Settings
+    ));
+    assert!(requests(&commands).is_empty());
+}
 #[test]
 fn detached_blocks_and_unavailable_inventories_ask_to_confirm_without_a_tab_count() {
     for (blocks, expected) in [

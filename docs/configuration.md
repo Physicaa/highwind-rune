@@ -98,10 +98,12 @@ these pages:
   reported each affected terminal's own shell in the foreground on the current
   connection and placement, and each terminal has a complete status read with
   no **Working** or **Needs you** record. Missing or stale evidence asks first.
-  The client checks the evidence again before sending the close. The foreground
-  check cannot detect background or suspended jobs. An explicit session close
+  The client checks the evidence before each close request. If a bulk close
+  stops partway, confirmation applies only to requests that were not sent.
+  The foreground check cannot detect background or suspended jobs. An explicit session close
   with apparently idle tabs also makes one bounded `session.list_blocks` read
-  to check for detached blocks and verify which panes would close.
+  to check for detached blocks and verify which panes would close. A later
+  membership event or a relevant dropped event invalidates that inventory.
   **Never** (`"never"`) skips the question for directly requested closes of
   known targets. Closes without undo are permanent, including floating-layer
   closes and closes on Rex API revisions before 20. A returned server action,

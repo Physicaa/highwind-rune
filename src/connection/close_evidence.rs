@@ -2,6 +2,7 @@
 use super::{HostModel, Shared, activity, session};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Source {
@@ -76,6 +77,16 @@ impl Pane {
             Value::Array(ancestors) => ancestors.as_slice(),
             _ => return,
         };
+        let login = ancestors.last().filter(|p| p["name"] == "login");
+        if let Some(login) = login {
+            let id = pid(login);
+            if id.is_none()
+                || ((source == Source::Reply || !child.is_null())
+                    && (child["name"] != "login" || pid(child) != id))
+            {
+                return;
+            }
+        }
         let own = match (child, ancestors) {
             // A live observation at the prompt omits child and ancestry. Its PID
             // can match an established shell, but it cannot establish one.
@@ -134,6 +145,10 @@ fn shell_pid(process: &Value) -> Option<u64> {
     if !process["script"].is_null() || !super::titles::is_shell(name) {
         return None;
     }
+    pid(process)
+}
+
+fn pid(process: &Value) -> Option<u64> {
     process["pid"].as_u64().filter(|&pid| pid != 0)
 }
 
@@ -164,31 +179,43 @@ pub(super) fn observe_event(shared: &Shared, event: &rexrs::Event) {
             ) =>
         {
             shared.update(|m| {
-                if let Some(session) = session {
-                    m.close_evidence.event(session, event.seq, &event.payload);
+                if let (Some(session), Some(block)) = (session, block) {
+                    m.close_evidence
+                        .event(session, block, event.seq, &event.payload);
                 } else {
-                    m.close_evidence.invalidate(None, block, event.seq);
+                    m.close_evidence.invalidate(session, block, event.seq);
                 }
             })
         }
         "event_dropped" => shared.update(|m| {
             let session = session.filter(|id| m.sessions.iter().any(|s| s.session_id == *id));
             m.close_evidence.invalidate(session, block, event.seq);
+            m.close_evidence.membership_changed(session, event.seq);
         }),
         "block_closed" | "session_destroyed" => shared.update(|m| {
             m.close_evidence.invalidate(session, block, event.seq);
+            m.close_evidence.membership_changed(session, event.seq);
+        }),
+        "block_created" | "block_moved" | "window_created" | "window_closed"
+        | "session_created" => shared.update(|m| {
+            m.close_evidence.membership_changed(session, event.seq);
         }),
         "session_view_changed" => {
-            shared.update(|m| match (session, event.payload["revision"].as_u64()) {
-                (Some(session), Some(revision)) => {
-                    if m.views
-                        .get(session)
-                        .is_none_or(|view| view.revision < revision)
-                    {
-                        m.close_evidence.view_pending(session, revision);
+            shared.update(|m| {
+                // A revision hides what changed. A newer inventory covers it, including
+                // when the cached empty view has not caught up yet.
+                m.close_evidence.membership_changed(session, event.seq);
+                match (session, event.payload["revision"].as_u64()) {
+                    (Some(session), Some(revision)) => {
+                        if m.views
+                            .get(session)
+                            .is_none_or(|view| view.revision < revision)
+                        {
+                            m.close_evidence.view_pending(session, revision);
+                        }
                     }
+                    _ => m.close_evidence.invalidate(session, None, event.seq),
                 }
-                _ => m.close_evidence.invalidate(session, None, event.seq),
             })
         }
         _ => {}
@@ -200,6 +227,8 @@ pub struct Evidence {
     generation: u64,
     panes: HashMap<String, Pane>,
     pending: HashMap<String, u64>,
+    membership: HashMap<String, u64>,
+    unscoped_membership: u64,
 }
 
 impl Evidence {
@@ -278,7 +307,6 @@ impl Evidence {
                     pane.layout_seq.max(seq),
                 );
                 pane.process_seq = seq;
-                pane.activity_seq = seq;
             }
         }
     }
@@ -287,28 +315,49 @@ impl Evidence {
         self.panes.remove(block);
     }
 
-    pub(super) fn forget_session(&mut self, session: &str) {
+    pub(super) fn forget_session(&mut self, session: &str, seq: u64) {
         self.pending.remove(session);
-        self.panes.retain(|_, p| p.placement.session != session);
+        self.membership_changed(Some(session), seq);
     }
 
-    pub(super) fn event(&mut self, session: &str, seq: u64, event: &Value) {
-        if event["creator_name"] != activity::TERMINAL {
+    fn membership_changed(&mut self, session: Option<&str>, seq: u64) {
+        let floor = match session {
+            Some(session) => self.membership.entry(session.into()).or_default(),
+            None => &mut self.unscoped_membership,
+        };
+        *floor = (*floor).max(seq);
+    }
+
+    fn inventory_is_current(&self, session: &str, seq: u64) -> bool {
+        seq >= self
+            .unscoped_membership
+            .max(self.membership.get(session).copied().unwrap_or_default())
+    }
+
+    fn event(&mut self, session: &str, block: &str, seq: u64, event: &Value) {
+        if event["creator_name"]
+            .as_str()
+            .is_some_and(|name| name != activity::TERMINAL)
+        {
             return;
         }
-        if let Some(pane) = event["block_id"]
-            .as_str()
-            .and_then(|id| self.panes.get_mut(id))
-            && pane.placement.session == session
-            && seq > pane.layout_seq
-        {
-            match event["name"].as_str() {
-                Some("process_changed") => pane.process(seq, Source::Event, &event["payload"]),
-                Some(name @ ("program_status_changed" | "program_status_removed")) => {
-                    pane.status_event(seq, name, &event["payload"])
-                }
-                _ => {}
+        let Some(pane) = self.panes.get_mut(block) else {
+            return;
+        };
+        if seq <= pane.layout_seq {
+            return;
+        }
+        if pane.placement.session != session || event["creator_name"] != activity::TERMINAL {
+            // A report through a different session makes the cached placement suspect.
+            self.invalidate(None, Some(block), seq);
+            return;
+        }
+        match event["name"].as_str() {
+            Some("process_changed") => pane.process(seq, Source::Event, &event["payload"]),
+            Some(name @ ("program_status_changed" | "program_status_removed")) => {
+                pane.status_event(seq, name, &event["payload"])
             }
+            _ => {}
         }
     }
 }
@@ -396,12 +445,28 @@ pub enum Target {
     Session,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloseKey {
+    Tracked(u64),
+    Empty(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloseResult {
+    pub key: CloseKey,
+    /// On rejection, skip the requests already attempted, including an uncertain send.
+    pub review_after: Option<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Attempt {
-    pub id: u64,
+    pub key: CloseKey,
+    pub(super) deadline: Instant,
+    pub(super) sent: usize,
     epoch: u64,
     session: String,
     target: Target,
+    inventory_seq: Option<u64>,
     members: Vec<(String, Vec<String>)>,
     proofs: BTreeMap<String, IdleProof>,
 }
@@ -479,22 +544,9 @@ impl Attempt {
         id: u64,
         session: &str,
         target: Target,
-        inventory: Option<&[String]>,
+        inventory: Option<(&[String], u64)>,
     ) -> Option<Self> {
-        if !model.connected || model.close_evidence.pending.contains_key(session) {
-            return None;
-        }
         let view = model.views.get(session)?;
-        if target == Target::Session && inventory == Some(&[]) && view.windows.is_empty() {
-            return Some(Self {
-                id,
-                epoch: model.connection_epoch,
-                session: session.into(),
-                target,
-                members: Vec::new(),
-                proofs: BTreeMap::new(),
-            });
-        }
         let members = target.members(view)?;
         let mut proofs = BTreeMap::new();
         for block in members.iter().flat_map(|(_, blocks)| blocks) {
@@ -505,8 +557,8 @@ impl Attempt {
                 return None;
             }
         }
-        if matches!(target, Target::Session) {
-            let inventory = inventory?;
+        let inventory_seq = if target == Target::Session {
+            let (inventory, seq) = inventory?;
             let ids: HashSet<_> = inventory.iter().collect();
             if ids.len() != inventory.len()
                 || ids.len() != proofs.len()
@@ -514,63 +566,114 @@ impl Attempt {
             {
                 return None;
             }
-        }
+            Some(seq)
+        } else {
+            None
+        };
         Some(Self {
-            id,
+            key: CloseKey::Tracked(id),
+            deadline: Instant::now() + Duration::from_secs(3),
+            sent: 0,
             epoch: model.connection_epoch,
             session: session.into(),
             target,
+            inventory_seq,
             members,
             proofs,
         })
     }
 
-    pub(super) fn requests(&self, model: &HostModel) -> Option<Vec<(&'static str, Value)>> {
-        if !model.connected
-            || model.connection_epoch != self.epoch
-            || model.close_evidence.pending.contains_key(&self.session)
+    pub(super) fn verified_empty(session: String, epoch: u64, seq: u64, deadline: Instant) -> Self {
+        Self {
+            key: CloseKey::Empty(session.clone()),
+            deadline,
+            sent: 0,
+            epoch,
+            session,
+            target: Target::Session,
+            inventory_seq: Some(seq),
+            members: Vec::new(),
+            proofs: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn settle(&self, shared: &Shared, rejected: bool) {
+        shared.update(|m| {
+            m.conditional_close = Some(CloseResult {
+                key: self.key.clone(),
+                review_after: rejected.then_some(self.sent),
+            })
+        });
+    }
+
+    pub(super) fn next_request(&self, model: &HostModel) -> Option<(&'static str, Value, bool)> {
+        let empty = matches!(self.key, CloseKey::Empty(_));
+        if model.connection_epoch != self.epoch
+            || self.inventory_seq.is_some_and(|seq| {
+                !model
+                    .close_evidence
+                    .inventory_is_current(&self.session, seq)
+            })
         {
             return None;
         }
         let view = model.views.get(&self.session)?;
-        let members = if self.target == Target::Session && view.windows.is_empty() {
-            Vec::new()
-        } else {
-            self.target.members(view)?
-        };
-        if members != self.members
-            || self.proofs.iter().any(|(block, proof)| {
-                model.idle_proof(&self.session, block).as_ref() != Some(proof)
+        if empty {
+            return view
+                .windows
+                .is_empty()
+                .then(|| ("session.destroy", json!({"session_id": self.session}), true));
+        }
+        let members = self.target.members(view)?;
+        self.request_for_remaining(model, members)
+    }
+
+    fn request_for_remaining(
+        &self,
+        model: &HostModel,
+        mut members: Vec<(String, Vec<String>)>,
+    ) -> Option<(&'static str, Value, bool)> {
+        let mut expected = self.members.clone();
+        match &self.target {
+            Target::OtherTabs { .. } => {
+                let sent = expected
+                    .drain(..self.sent)
+                    .map(|(tab, _)| tab)
+                    .collect::<HashSet<_>>();
+                members.retain(|(tab, _)| !sent.contains(tab));
+            }
+            Target::OtherPanes { .. } => {
+                let sent = expected[0].1.drain(..self.sent).collect::<HashSet<_>>();
+                members[0].1.retain(|block| !sent.contains(block));
+            }
+            _ => {}
+        }
+        if members != expected
+            || expected.iter().flat_map(|(_, blocks)| blocks).any(|block| {
+                model.idle_proof(&self.session, block).as_ref() != self.proofs.get(block)
             })
         {
             return None;
         }
         let session = &self.session;
+        let (tab, blocks) = expected.first()?;
         Some(match &self.target {
-            Target::Pane { .. } | Target::OtherPanes { .. } => members
-                .iter()
-                .flat_map(|(_, blocks)| blocks)
-                .map(|block| {
-                    (
-                        "block.close",
-                        json!({"session_id": session, "block_id": block}),
-                    )
-                })
-                .collect(),
-            Target::Tab(_) | Target::OtherTabs { .. } => members
-                .iter()
-                .map(|(tab, _)| {
-                    (
-                        "session.close_window",
-                        json!({"session_id": session, "window_id": tab}),
-                    )
-                })
-                .collect(),
-            Target::Layer { layer, .. } => vec![(
+            Target::Pane { .. } | Target::OtherPanes { .. } => (
+                "block.close",
+                json!({"session_id": session, "block_id": blocks.first()?}),
+                blocks.len() == 1,
+            ),
+            Target::Tab(_) | Target::OtherTabs { .. } => (
+                "session.close_window",
+                json!({"session_id": session, "window_id": tab}),
+                expected.len() == 1,
+            ),
+            Target::Layer { layer, .. } => (
                 "session.close_layer",
                 json!({"session_id": session, "layer_id": layer}),
-            )],
-            Target::Session => vec![("session.destroy", json!({"session_id": session}))],
+                true,
+            ),
+            Target::Session => ("session.destroy", json!({"session_id": session}), true),
         })
     }
 }
