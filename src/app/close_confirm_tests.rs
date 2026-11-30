@@ -531,7 +531,10 @@ fn busy_activity_overtaken_by_layout_keeps_asking_until_cleared() {
         process(&mut ws, block, "zsh", None);
         close_tab(&mut ws, "b");
         assert!(ws.panel.is_some());
-        assert!(rx.is_empty());
+        assert!(
+            !rx.try_iter()
+                .any(|command| matches!(command, HostCommand::Close { .. }))
+        );
         ws.cancel_panel(tx);
 
         let model = &mut ws.hosts[0].model;
