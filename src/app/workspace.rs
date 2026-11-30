@@ -2311,19 +2311,8 @@ impl Workspace {
             }) {
                 self.close_panel(tx);
             }
-        } else if self.panel.is_none()
-            || self.panel.as_ref().is_some_and(|panel| {
-                matches!(panel.kind, PanelKind::Picker(true))
-                    && panel.session.as_ref().is_some_and(|captured| {
-                        captured.host == index && captured.session == reply.session
-                    })
-            })
-        {
-            self.confirm_session_close(target, reply.blocks);
         } else {
-            self.inform(
-                "Close needs confirmation. Choose what to close again when you finish here.",
-            );
+            self.confirm_session_close(target, reply.blocks);
         }
     }
 
