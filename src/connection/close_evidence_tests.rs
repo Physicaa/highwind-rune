@@ -516,6 +516,20 @@ async fn malformed_and_conflicting_activity_revokes_a_captured_close() {
         f.fence().await;
         f.revalidate(attempt, false).await;
         f.asks(SESSION, pane(), None).await;
+        if event_session == Some(OTHER) {
+            // Nor can a report from the wrong session modify the cached baseline
+            // and let a later shell event at the source authorize a close.
+            f.report(
+                OTHER,
+                7,
+                PANE,
+                "program_status_removed",
+                json!({"ids":["job"]}),
+            )
+            .await;
+            f.shell(SESSION, 8, PANE).await;
+            f.asks(SESSION, pane(), None).await;
+        }
     }
 }
 
