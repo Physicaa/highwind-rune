@@ -426,6 +426,8 @@ pub struct HostModel {
     pub terminals: HashMap<String, Connection>,
     /// Each terminal block's OSC 7501 records, by record id (empty for the root record).
     pub activity: HashMap<String, BTreeMap<String, StatusRecord>>,
+    /// Live busy record IDs by block, independent of foreground and Activity readbacks.
+    pub close_busy: HashMap<String, HashSet<String>>,
     /// Each terminal block's foreground program, when the server named one.
     pub programs: HashMap<String, String>,
     /// The executable behind each block's foreground program (a script's interpreter), for
@@ -514,6 +516,7 @@ impl HostModel {
     }
 
     pub fn apply_block_event(&mut self, session: &str, block: String, event: BlockEvent) {
+        self.observe_close_activity(&block, &event);
         match event {
             BlockEvent::StatusChanged { id, mut record } => {
                 let read = self.status_read.contains(&block);
@@ -612,6 +615,7 @@ impl HostModel {
 
     fn forget_block(&mut self, block: &str) {
         self.activity.remove(block);
+        self.close_busy.remove(block);
         self.status_read.remove(block);
         self.programs.remove(block);
         self.executables.remove(block);
@@ -658,15 +662,43 @@ impl HostModel {
                 .places
                 .get(block)
                 .is_some_and(titles::Place::at_own_shell)
-            && !self.activity.get(block).is_some_and(|records| {
-                records
-                    .values()
-                    .any(activity::StatusRecord::reports_running)
-            })
+            && !self.close_busy.contains_key(block)
+    }
+
+    fn observe_close_activity(&mut self, block: &str, event: &BlockEvent) {
+        let cleared = match event {
+            BlockEvent::StatusChanged { id, record } if record.reports_running() => {
+                self.close_busy
+                    .entry(block.into())
+                    .or_default()
+                    .insert(id.clone());
+                return;
+            }
+            BlockEvent::StatusChanged { id, record } if record.live => std::slice::from_ref(id),
+            BlockEvent::StatusRemoved { ids } => ids,
+            _ => return,
+        };
+        if let Some(busy) = self.close_busy.get_mut(block) {
+            for id in cleared {
+                busy.remove(id);
+            }
+            if busy.is_empty() {
+                self.close_busy.remove(block);
+            }
+        }
+    }
+
+    /// A layout can supersede the event for other consumers, but it contains no
+    /// activity or process evidence for conditional close.
+    pub fn observe_layout_suppressed_event(&mut self, block: &str, event: &BlockEvent) {
+        self.observe_close_activity(block, event);
+        if matches!(event, BlockEvent::Process { .. }) {
+            self.invalidate_close_evidence(block);
+        }
     }
 
     /// A report a layout cut discarded cannot leave old foreground evidence trusted.
-    pub fn invalidate_close_evidence(&mut self, block: &str) {
+    fn invalidate_close_evidence(&mut self, block: &str) {
         if let Some(place) = self.places.get_mut(block) {
             place.forget_foreground_shell();
         }
@@ -1110,18 +1142,17 @@ impl ControlState {
         if self.includes(event) {
             return true;
         }
-        // A newer layout can suppress metadata, but it cannot prove that a terminal
-        // is still idle. Discard the event without letting it authorize a close.
         if event.seq > self.bootstrap_seq
             && event.name == "block_event"
             && let Some((block, change)) = activity::parse_block_event(&event.payload)
-            && match change {
-                BlockEvent::Process { .. } => true,
-                BlockEvent::StatusChanged { record, .. } => record.reports_running(),
-                _ => false,
-            }
+            && matches!(
+                change,
+                BlockEvent::Process { .. }
+                    | BlockEvent::StatusChanged { .. }
+                    | BlockEvent::StatusRemoved { .. }
+            )
         {
-            shared.update(|m| m.invalidate_close_evidence(&block));
+            shared.update(|m| m.observe_layout_suppressed_event(&block, &change));
         }
         false
     }
@@ -2503,6 +2534,7 @@ async fn run_host(
                 m.background_views.clear();
                 // Reports made while disconnected were missed; the per-connection pass refills them.
                 m.activity.clear();
+                m.close_busy.clear();
                 m.status_read.clear();
                 m.programs.clear();
                 m.executables.clear();

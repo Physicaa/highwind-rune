@@ -507,18 +507,56 @@ fn live_working_and_needs_you_reports_keep_the_prompt_at_a_shell() {
 }
 
 #[test]
-fn losing_close_evidence_after_a_newer_layout_prevents_sending_the_close() {
-    let (mut ws, rx) = two_tabs();
-    all_at_prompts(&mut ws);
-    ws.settings.interface.close_confirm = CloseConfirm::AskIfRunning;
-    let mut refreshed = ws.hosts[0].model.clone();
-    refreshed.views.get_mut("s").unwrap().revision += 1;
-    refreshed.invalidate_close_evidence("block:b1");
-    *ws.hosts[0].connection.model.lock().unwrap() = refreshed;
-    ws.sync(0, &mut rune::Tx::default());
-    close_tab(&mut ws, "b");
-    assert!(ws.panel.is_some());
-    assert!(requests(&rx).is_empty());
+fn busy_activity_overtaken_by_layout_keeps_asking_until_cleared() {
+    for state in [ProgramState::Working, ProgramState::Blocked] {
+        let (mut ws, rx) = two_tabs();
+        all_at_prompts(&mut ws);
+        ws.settings.interface.close_confirm = CloseConfirm::AskIfRunning;
+        let block = "block:b1";
+        let busy_event = BlockEvent::StatusChanged {
+            id: "job".into(),
+            record: StatusRecord {
+                state,
+                live: true,
+                ..Default::default()
+            },
+        };
+        let tx = &mut rune::Tx::default();
+        let mut refreshed = ws.hosts[0].model.clone();
+        refreshed.views.get_mut("s").unwrap().revision += 1;
+        // The newer layout was applied before dispatching the queued activity event.
+        refreshed.observe_layout_suppressed_event(block, &busy_event);
+        *ws.hosts[0].connection.model.lock().unwrap() = refreshed;
+        ws.sync(0, tx);
+        process(&mut ws, block, "zsh", None);
+        close_tab(&mut ws, "b");
+        assert!(ws.panel.is_some());
+        assert!(rx.is_empty());
+        ws.cancel_panel(tx);
+
+        let model = &mut ws.hosts[0].model;
+        for id in ["other-job", "job"] {
+            model.apply_block_event(
+                "s",
+                block.into(),
+                BlockEvent::StatusRemoved {
+                    ids: vec![id.into()],
+                },
+            );
+            assert_eq!(model.pane_is_idle(block), id == "job");
+        }
+        process(&mut ws, block, "zsh", None);
+        close_tab(&mut ws, "b");
+        assert!(ws.panel.is_none());
+        assert_eq!(
+            requests(&rx),
+            [(
+                "session.close_window".into(),
+                "s".into(),
+                json!({"session_id":"s", "window_id":"b"})
+            )]
+        );
+    }
 }
 
 #[test]

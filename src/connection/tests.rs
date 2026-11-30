@@ -1395,6 +1395,23 @@ fn a_layout_reply_overtaking_live_metadata_revokes_idle_close_evidence() {
             !model.pane_is_idle(block),
             "the view must not authorize a silent close"
         );
+        drop(model);
+        shared.update(|m| {
+            m.apply_block_event(
+                SESSION,
+                block.into(),
+                activity::parse_process(&json!({"child":shell,"foreground":shell})),
+            );
+            assert_eq!(m.pane_is_idle(block), name == "process_changed");
+        });
+        let clear = rexrs::Event {
+            seq: 20,
+            payload: json!({"creator_name":activity::TERMINAL, "block_id":block,
+                "name":"program_status_removed", "payload":{"ids":["job"]}}),
+            ..event
+        };
+        assert!(!state.includes_live_event(&shared, &clear));
+        assert!(shared.model.lock().unwrap().pane_is_idle(block));
     }
 }
 
