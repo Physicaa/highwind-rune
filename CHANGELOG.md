@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Terminal text stays aligned beside animations (#214):** Keep status text such as OpenCode's `esc interrupt` in its columns when spinner glyphs use a fallback font. Thanks to @adrienlemasle for the report.
+
 ## 0.15.0 - 2026-11-29
 
 Workspace drag and drop (#205), Rex Server snapshot 2714 and API 27 support (#207), upstream Rune upgrade to `e9233e38` (#206), calm steel-blue accent for `S2Code Dark` (#208), update-restart fix (#210), removable Windows `Ctrl+V` paste support (#215), and Windows source-build docs cleanup (#213).

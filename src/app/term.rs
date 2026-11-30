@@ -1101,6 +1101,12 @@ fn face(m: &Metrics, bold: bool, italic: bool) -> TextStyle {
 }
 
 fn fits_cell(ch: char, bold: bool, italic: bool, m: &Metrics) -> bool {
+    // A missing glyph can measure as one cell before Rune loads its fallback in the
+    // background. That load can change its advance without changing font_epoch().
+    // Anchor non-ASCII glyphs to their own columns so this cannot shift later cells.
+    if !ch.is_ascii() {
+        return false;
+    }
     // All fonts permits proportional families too: even ASCII must advance one cell
     // before it may join a segment. A non-fitting glyph is placed in its own cell.
     // The style carries the size, the family, the face ordinary text is drawn in and the
@@ -2074,6 +2080,119 @@ mod tests {
         el().w_full()
             .h_full()
             .child(row_el(&s.cells, 0., 0, None, &m))
+    }
+
+    #[test]
+    fn opencode_scanner_keeps_the_status_text_in_its_columns() {
+        if !crate::app::platform::fonts::USES_FONTCONFIG {
+            return;
+        }
+        const CHILD: &str = "REX_TEST_SCANNER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Rune and fontconfig keep process-wide caches. Supply exactly one fallback
+            // to a fresh process so neither installed fonts nor other tests can warm it.
+            let fixture = crate::app::scratch::Folder::new("scanner");
+            std::fs::create_dir(fixture.join("fonts")).unwrap();
+            // This synthetic two-glyph face uses Rune's Linux symbol fallback family name.
+            std::fs::write(
+                fixture.join("fonts/scanner.ttf"),
+                include_bytes!("../../tests/data/scanner-symbols.ttf"),
+            )
+            .unwrap();
+            let config = fixture.join("fonts.conf");
+            std::fs::write(
+                &config,
+                r#"<fontconfig>
+                    <dir prefix="relative">fonts</dir>
+                    <cachedir prefix="xdg">fontconfig</cachedir>
+                </fontconfig>"#,
+            )
+            .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::term::tests::opencode_scanner_keeps_the_status_text_in_its_columns",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .env("FONTCONFIG_FILE", config)
+                .env("XDG_CACHE_HOME", fixture.join("cache"))
+                .env("RUNE_SYSTEM_FONTS", "on")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{}\n{}",
+                stdout,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let fonts = {
+            let _families = rune::text::with_families("IBM Plex Mono", "IBM Plex Mono");
+            rune::text::TextSystem::new(
+                rune_theme_opencode::FONTS,
+                ("IBM Plex Mono", "IBM Plex Mono"),
+            )
+        };
+        let mut rt = Runtime::with_text(
+            RowState { cells: vec![] },
+            view,
+            (500., 50.),
+            Env::new(true, 1.5),
+            fonts,
+        );
+        let (wake, ready) = std::sync::mpsc::channel();
+        rt.text.set_async_fallback_waker(Some(Arc::new(move || {
+            wake.send(()).ok();
+        })));
+        let mut terminal = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+            cols: 34,
+            rows: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut renderer = rex_rune::terminal::Renderer::new().unwrap();
+        let mut draw = |rt: &mut Runtime<RowState>, scanner: &str| {
+            // Colour the status text separately so we can read just its painted glyphs.
+            terminal
+                .vt_write(format!("\r\x1b[31m{scanner}\x1b[32m esc interrupt\x1b[0m").as_bytes());
+            let frame = renderer.frame(&terminal).unwrap();
+            rt.update(|s, _| s.cells = frame.cells[0].clone());
+            rt.frame(1. / 60.);
+            let label = rgb(frame.cells[0][9].fg).premul_srgb(1.);
+            rt.instances
+                .iter()
+                .filter(|q| rune::compose::is_glyph(q) && q.fill == label)
+                .map(|q| q.rect[0])
+                .collect::<Vec<_>>()
+        };
+        let baseline = draw(&mut rt, "        ");
+        assert_eq!(baseline.len(), "escinterrupt".len());
+        // OpenCode's prompt scanner uses eight cells, each either U+25A0 or U+2B1D.
+        let first = "■⬝⬝⬝⬝⬝⬝⬝";
+        assert_eq!(
+            draw(&mut rt, first),
+            baseline,
+            "first frame before fallback"
+        );
+        let dot_advance = |rt: &mut Runtime<RowState>| {
+            rune::text::lend(&mut rt.text, || {
+                rune::text::advance("⬝", metrics(15.).style)
+            })
+        };
+        let missing = dot_advance(&mut rt);
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        for scanner in [first, "■■⬝⬝⬝⬝⬝⬝", "■■■■■■⬝⬝", "⬝⬝■■■■■■", "⬝⬝⬝⬝⬝⬝⬝■"]
+        {
+            assert_eq!(draw(&mut rt, scanner), baseline, "scanner frame {scanner}");
+        }
+        assert!(
+            dot_advance(&mut rt) < missing,
+            "the fallback changed the dot's advance"
+        );
     }
 
     #[test]
