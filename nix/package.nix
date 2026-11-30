@@ -99,6 +99,8 @@ rustPlatform.buildRustPackage {
   ];
 
   preCheck = ''
+    # Rune dlopens fontconfig; the installed launcher wrapper is not used by Cargo tests.
+    export LD_LIBRARY_PATH="${lib.makeLibraryPath [ fontconfig ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     cargo fmt --all -- --check
     cargo clippy --offline --locked --release --all-targets --all-features -- -D warnings
   '';

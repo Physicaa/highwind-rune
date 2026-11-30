@@ -56,6 +56,9 @@ pub fn installed() -> impl Iterator<Item = (&'static str, bool)> {
 }
 
 #[cfg(test)]
+pub const USES_FONTCONFIG: bool = cfg!(target_os = "linux");
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
