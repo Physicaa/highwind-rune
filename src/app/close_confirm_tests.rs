@@ -507,6 +507,46 @@ fn live_working_and_needs_you_reports_keep_the_prompt_at_a_shell() {
 }
 
 #[test]
+fn transferring_a_busy_tab_keeps_the_close_prompt_in_the_destination() {
+    let (mut ws, rx) = two_tabs();
+    ws.settings.interface.close_confirm = CloseConfirm::AskIfRunning;
+    let block = "block:b1";
+    let model = &mut ws.hosts[0].model;
+    model.apply_block_event(
+        "s",
+        block.into(),
+        BlockEvent::StatusChanged {
+            id: "build".into(),
+            record: StatusRecord {
+                state: ProgramState::Working,
+                live: true,
+                ..Default::default()
+            },
+        },
+    );
+    let moved = model.views.get_mut("s").unwrap().windows.pop().unwrap();
+    model.forget_block_layout(block);
+    assert!(!model.activity.contains_key(block));
+    model.sessions.push(session("destination"));
+    model.selected = Some("destination".into());
+    let view = model.views.entry("destination".into()).or_default();
+    view.active_window_id = moved.window_id.clone();
+    view.windows.push(moved);
+    let shell = json!({"pid": 1, "name": "zsh"});
+    model.apply_block_event(
+        "destination",
+        block.into(),
+        rex_rune::connection::activity::parse_process(&json!({"child":shell,"foreground":shell})),
+    );
+
+    close_tab(&mut ws, "b");
+    assert!(matches!(&ws.panel.as_ref().unwrap().kind,
+        PanelKind::Confirm { method, payload, .. }
+            if method == "session.close_window" && payload["window_id"] == "b"));
+    assert!(rx.is_empty());
+}
+
+#[test]
 fn busy_activity_overtaken_by_layout_keeps_asking_until_cleared() {
     for state in [ProgramState::Working, ProgramState::Blocked] {
         let (mut ws, rx) = two_tabs();

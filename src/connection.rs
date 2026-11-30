@@ -614,8 +614,14 @@ impl HostModel {
     }
 
     fn forget_block(&mut self, block: &str) {
-        self.activity.remove(block);
         self.close_busy.remove(block);
+        self.forget_block_layout(block);
+    }
+
+    /// A block missing from a layout may have moved to another session. Keep its
+    /// busy record IDs until fresh activity clears them or the block is destroyed.
+    pub fn forget_block_layout(&mut self, block: &str) {
+        self.activity.remove(block);
         self.status_read.remove(block);
         self.programs.remove(block);
         self.executables.remove(block);
@@ -1622,7 +1628,7 @@ fn replace_view(
                 // Reconcile drops the worker; clear these reads even for unstreamed blocks.
                 sweep.cancel_block(&block);
                 state.forget_block(&block);
-                m.forget_block(&block);
+                m.forget_block_layout(&block);
             }
         }
         apply_view_to_model(m, id, view);
