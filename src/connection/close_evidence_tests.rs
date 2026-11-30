@@ -501,7 +501,7 @@ async fn malformed_and_conflicting_activity_revokes_a_captured_close() {
             Some(OTHER),
             Some(PANE),
             "program_status_changed",
-            json!({"record":{"state":"working"}}),
+            json!({"id":"job","record":{"state":"working"}}),
         ),
     ] {
         let windows = [window("a", PANE)];
@@ -934,6 +934,7 @@ async fn session_id_reuse_does_not_keep_an_old_pending_revision() {
         f.view_reply("session.view", SESSION, 9, 1, &windows).await;
         let status = f.request("com.superlogical.terminal.program_status").await;
         reply(&mut f.wire, &status, 10, clear()).await;
+        until(&f.host, |m| m.status_read.contains(PANE)).await;
         f.command(HostCommand::Select(SESSION.into()));
         f.view_reply("session.attach", SESSION, 10, 1, &windows)
             .await;
