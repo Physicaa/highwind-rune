@@ -60,11 +60,10 @@ impl Workspace {
             return;
         }
         if let Some(pending) = self.queue_conditional_close(index, session, target, inventory) {
-            self.pending_close = Some(PendingClose {
+            let dialog = Box::new(self.take_panel().expect("close dialog"));
+            self.pending_close.push(PendingClose {
                 receipt: pending,
-                confirmation: Confirmation::Dialog(Box::new(
-                    self.take_panel().expect("close dialog"),
-                )),
+                confirmation: Confirmation::Dialog(dialog),
             });
         }
     }
@@ -76,7 +75,7 @@ impl Workspace {
         target: Target,
         inventory: Option<(&[String], u64)>,
     ) -> Option<CloseReceipt> {
-        if self.pending_close.is_some() {
+        if !self.pending_close.is_empty() {
             return None;
         }
         let host = &self.hosts[index];
@@ -101,9 +100,6 @@ impl Workspace {
         mode: CloseConfirm,
     ) -> bool {
         use rex_rune::connection::{HumanClose, session_close::Blocks};
-        if self.pending_close.is_some() {
-            return false;
-        }
         let host = &self.hosts[target.host];
         let receipt = match &reply.blocks {
             Blocks::Empty
@@ -141,7 +137,7 @@ impl Workspace {
             _ => None,
         };
         if let Some(receipt) = receipt {
-            self.pending_close = Some(PendingClose {
+            self.pending_close.push(PendingClose {
                 receipt,
                 confirmation: Confirmation::Session(target.clone(), reply.blocks.clone()),
             });
@@ -151,14 +147,13 @@ impl Workspace {
         }
     }
 
-    pub(super) fn finish_conditional_close(&mut self, index: usize, result: Option<CloseResult>) {
-        let (Some(pending), Some(result)) = (&self.pending_close, result) else {
+    pub(super) fn finish_conditional_close(&mut self, index: usize, result: CloseResult) {
+        let Some(position) = self.pending_close.iter().position(|pending| {
+            pending.receipt.host == self.hosts[index].id && pending.receipt.key == result.key
+        }) else {
             return;
         };
-        if self.hosts[index].id != pending.receipt.host || result.key != pending.receipt.key {
-            return;
-        }
-        let pending = self.pending_close.take().expect("matched close");
+        let pending = self.pending_close.remove(position);
         let Some(sent) = result.review_after else {
             return;
         };
@@ -201,13 +196,7 @@ impl Workspace {
     }
 
     pub(super) fn forget_pending_close(&mut self, host: HostId) {
-        if self
-            .pending_close
-            .as_ref()
-            .is_some_and(|p| p.receipt.host == host)
-        {
-            self.pending_close = None;
-        }
+        self.pending_close.retain(|p| p.receipt.host != host);
     }
 
     pub(super) fn window_blocks(window: &Window) -> impl Iterator<Item = Option<&str>> {

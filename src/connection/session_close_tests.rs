@@ -130,6 +130,9 @@ async fn refusals_invalid_inventories_and_timeouts_are_unknown_and_never_retried
         Some(json!({"error":{"code":"internal","message":"cannot list blocks","status":500}})),
         Some(json!({"payload":{}})),
         Some(json!({"payload":{"blocks":null}})),
+        Some(
+            json!({"payload":{"blocks":[{"block_id":"block:placed","placement":"placed","label":"shell"}]}}),
+        ),
         None,
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

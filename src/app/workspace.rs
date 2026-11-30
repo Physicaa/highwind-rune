@@ -75,7 +75,7 @@ pub struct Workspace {
     pub options: Options,
     pub settings: Settings,
     pub(super) force_close_confirmation: bool,
-    pub(super) pending_close: Option<super::close_confirm::PendingClose>,
+    pub(super) pending_close: Vec<super::close_confirm::PendingClose>,
     pub(super) next_close: u64,
     pub settings_path: PathBuf,
     /// Tests: the private folder this window's settings file lives in, removed with the
@@ -396,7 +396,7 @@ impl Workspace {
             opened_links: Vec::new(),
             last_tab: (None, 0, false, 0),
             force_close_confirmation: false,
-            pending_close: None,
+            pending_close: Vec::new(),
             next_close: 0,
             reveal_tab_again: false,
             tab_strip: TabStrip::default(),
@@ -609,7 +609,7 @@ impl Workspace {
         self.settings.recent_paths.remove(&host.endpoint);
         // Menus and drags name hosts by position, which just shifted.
         drop(self.take_panel());
-        self.pending_close = None;
+        self.pending_close.clear();
         self.drag = None;
         self.layer_drag = None;
         if self.active == index {
@@ -734,7 +734,7 @@ impl Workspace {
             let shared_writes = std::mem::take(&mut shared.shared_writes);
             let view_fetches = std::mem::take(&mut shared.view_fetches);
             let session_close_checks = std::mem::take(&mut shared.session_close_checks);
-            let close_result = shared.conditional_close.take();
+            let close_result = std::mem::take(&mut shared.conditional_close);
             let mut cloned = shared.clone();
             cloned.prompt_events.clear();
             (
@@ -835,7 +835,9 @@ impl Workspace {
             self.hosts[index].session_close_checks.clear();
         }
         self.hosts[index].model = model;
-        self.finish_conditional_close(index, close_result);
+        for result in close_result {
+            self.finish_conditional_close(index, result);
+        }
         if self.session_inspector_out_of_context() {
             self.close_panel(tx);
         }

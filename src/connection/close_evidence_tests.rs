@@ -246,9 +246,9 @@ impl Fixture {
 
     async fn revalidate(&mut self, attempt: Attempt, expected: bool) {
         self.command(HostCommand::ConditionalClose(Box::new(attempt)));
-        until(&self.host, |m| m.conditional_close.is_some()).await;
+        until(&self.host, |m| !m.conditional_close.is_empty()).await;
         assert_eq!(
-            self.host.model.lock().unwrap().conditional_close,
+            self.host.model.lock().unwrap().conditional_close.pop(),
             Some(close_evidence::CloseResult {
                 key: close_evidence::CloseKey::Tracked(7),
                 review_after: (!expected).then_some(0),
@@ -257,7 +257,6 @@ impl Fixture {
         if !expected {
             self.fence().await;
         }
-        self.host.model.lock().unwrap().conditional_close = None;
     }
 
     async fn view_reply(
@@ -320,7 +319,7 @@ impl Fixture {
                 .lock()
                 .unwrap()
                 .conditional_close
-                .take()
+                .pop()
                 .is_some_and(|r| r.review_after.is_none())
         );
     }
@@ -418,7 +417,7 @@ async fn detached_membership_after_session_inventory_rejects_destroy() {
                     .lock()
                     .unwrap()
                     .conditional_close
-                    .as_ref()
+                    .last()
                     .unwrap()
                     .review_after,
                 Some(0)
@@ -479,7 +478,7 @@ async fn bulk_progress_reviews_only_unsent_when_later_target_starts_work() {
                 .lock()
                 .unwrap()
                 .conditional_close
-                .as_ref()
+                .last()
                 .unwrap()
                 .review_after,
             Some(1)
@@ -629,6 +628,9 @@ async fn removal_older_than_status_baseline_cannot_clear_working() {
     f.fence().await;
     f.removal(9, "job").await;
     f.shell(SESSION, 11, PANE).await;
+    f.asks(SESSION, pane(), None).await;
+    f.removal(10, "job").await;
+    f.shell(SESSION, 12, PANE).await;
     f.asks(SESSION, pane(), None).await;
 }
 
@@ -794,7 +796,7 @@ async fn ready_socket_event_precedes_a_ready_close_command() {
             .lock()
             .unwrap()
             .conditional_close
-            .as_ref()
+            .last()
             .unwrap()
             .review_after,
         Some(0)
@@ -1013,7 +1015,7 @@ async fn verified_empty_close_needs_current_epoch_and_a_still_empty_view() {
                 .lock()
                 .unwrap()
                 .conditional_close
-                .as_ref()
+                .last()
                 .unwrap()
                 .review_after,
             Some(0)
@@ -1377,6 +1379,11 @@ async fn pending_view_blocks_close_and_changed_membership_rejects_capture() {
     let mut f = Fixture::start(&[group.clone()], None).await;
     f.initial(&[(PANE, clear())]).await;
     let tab = Target::Tab("a".into());
+    let attempt = f.capture(SESSION, tab.clone(), None).unwrap();
+    f.event(Some(SESSION), 9, "block_created", block(SECOND))
+        .await;
+    f.fence().await;
+    f.revalidate(attempt, false).await;
     let attempt = f.capture(SESSION, tab.clone(), None).unwrap();
 
     f.event(

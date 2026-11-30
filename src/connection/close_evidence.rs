@@ -119,6 +119,7 @@ impl Pane {
             && seq >= *cut
         {
             let ok = seq > previous
+                && seq > *cut
                 && match name {
                     "program_status_changed" => record_id(body).is_some_and(|id| {
                         records.insert(id, veto(&body["record"]));
@@ -328,6 +329,11 @@ impl Evidence {
         *floor = (*floor).max(seq);
     }
 
+    fn membership_cut(&self, session: &str) -> [u64; 2] {
+        let scoped = self.membership.get(session).copied().unwrap_or_default();
+        [self.unscoped_membership, scoped]
+    }
+
     fn inventory_is_current(&self, session: &str, seq: u64) -> bool {
         seq >= self
             .unscoped_membership
@@ -394,7 +400,7 @@ impl HostModel {
             "program_status" => {
                 let first = !std::mem::replace(&mut pane.status_read, true);
                 let status = reply
-                    .filter(|r| r.seq >= pane.activity_seq)
+                    .filter(|r| r.seq > pane.activity_seq)
                     .and_then(status_baseline);
                 // Only the first, complete baseline can finish a parallel process read.
                 if !first || status.is_none() {
@@ -410,6 +416,7 @@ impl HostModel {
         let pane = self.close_evidence.panes.get(block)?;
         let (seq, source) = pane.candidate?;
         let (_, records) = pane.status.as_ref()?;
+        // Bootstrap can fill evidence before the connection is ready to send commands.
         (self.connected
             && pane.placement.session == session
             && !self.close_evidence.pending.contains_key(session)
@@ -434,7 +441,7 @@ fn status_baseline(reply: &rexrs::Reply<Value>) -> Option<(u64, BTreeMap<String,
     Some((reply.seq, records))
 }
 
-/// The captured close target. Bulk actions revalidate the whole affected set before the first RPC.
+/// The captured close target. Bulk actions revalidate unsent targets before each RPC.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Pane { window: String, block: String },
@@ -467,6 +474,7 @@ pub struct Attempt {
     session: String,
     target: Target,
     inventory_seq: Option<u64>,
+    membership_cut: Option<[u64; 2]>,
     members: Vec<(String, Vec<String>)>,
     proofs: BTreeMap<String, IdleProof>,
 }
@@ -570,6 +578,7 @@ impl Attempt {
         } else {
             None
         };
+        let membership_cut = model.close_evidence.membership_cut(session);
         Some(Self {
             key: CloseKey::Tracked(id),
             deadline: Instant::now() + Duration::from_secs(3),
@@ -578,6 +587,7 @@ impl Attempt {
             session: session.into(),
             target,
             inventory_seq,
+            membership_cut: inventory_seq.is_none().then_some(membership_cut),
             members,
             proofs,
         })
@@ -592,6 +602,7 @@ impl Attempt {
             session,
             target: Target::Session,
             inventory_seq: Some(seq),
+            membership_cut: None,
             members: Vec::new(),
             proofs: BTreeMap::new(),
         }
@@ -599,7 +610,7 @@ impl Attempt {
 
     pub(super) fn settle(&self, shared: &Shared, rejected: bool) {
         shared.update(|m| {
-            m.conditional_close = Some(CloseResult {
+            m.conditional_close.push(CloseResult {
                 key: self.key.clone(),
                 review_after: rejected.then_some(self.sent),
             })
@@ -609,6 +620,9 @@ impl Attempt {
     pub(super) fn next_request(&self, model: &HostModel) -> Option<(&'static str, Value, bool)> {
         let empty = matches!(self.key, CloseKey::Empty(_));
         if model.connection_epoch != self.epoch
+            || self
+                .membership_cut
+                .is_some_and(|cut| cut != model.close_evidence.membership_cut(&self.session))
             || self.inventory_seq.is_some_and(|seq| {
                 !model
                     .close_evidence

@@ -3,6 +3,7 @@ use super::*;
 use rex_rune::connection::{
     HumanClose,
     actions::Queued,
+    close_evidence::{CloseKey, CloseResult},
     session_close::{Blocks, Reply},
 };
 use rexrs::api::session::ViewResponse;
@@ -109,8 +110,8 @@ fn worker_rejection_restores_the_captured_confirmation() {
             let mut model = ws.hosts[0].connection.model.lock().unwrap();
             model.connection_epoch = epoch;
             model.selected = None;
-            model.conditional_close = Some(rex_rune::connection::close_evidence::CloseResult {
-                key: rex_rune::connection::close_evidence::CloseKey::Empty("s".into()),
+            model.conditional_close.push(CloseResult {
+                key: CloseKey::Empty("s".into()),
                 review_after: Some(0),
             });
         }
@@ -132,29 +133,36 @@ fn worker_rejection_restores_the_captured_confirmation() {
 fn a_verified_empty_close_and_rejection_leave_a_new_panel_in_place() {
     let (mut ws, commands) = fixture(Some(ViewResponse::default()));
     start(&mut ws, &commands);
+    let host = &mut ws.hosts[0];
+    host.model.sessions.push(session("other"));
+    host.model.views.insert("other".into(), Default::default());
+    host.model.selected = Some("other".into());
+    *host.connection.model.lock().unwrap() = host.model.clone();
+    ws.close_session_on_screen(&mut rune::Tx::default());
     ws.open_panel(PanelKind::Settings, "Settings", &[]);
+    let model = ws.hosts[0].connection.model.clone();
+    model.lock().unwrap().session_close_checks.push(Reply {
+        epoch: EPOCH,
+        seq: 5,
+        session: "other".into(),
+        blocks: Blocks::Empty,
+    });
     deliver(&mut ws, Blocks::Empty);
-    assert!(matches!(
-        commands.try_recv(),
-        Ok(HostCommand::Close {
-            kind: HumanClose::Session,
-            epoch: Some(EPOCH),
-            ..
-        })
-    ));
+    let closed: Vec<_> = requests(&commands)
+        .into_iter()
+        .map(|(_, id, _)| id)
+        .collect();
+    assert_eq!(closed, ["other", "s"]);
     assert!(matches!(
         ws.panel.as_ref().unwrap().kind,
         PanelKind::Settings
     ));
-    ws.hosts[0]
-        .connection
-        .model
-        .lock()
-        .unwrap()
-        .conditional_close = Some(rex_rune::connection::close_evidence::CloseResult {
-        key: rex_rune::connection::close_evidence::CloseKey::Empty("s".into()),
-        review_after: Some(0),
-    });
+    for session in ["other", "s"] {
+        model.lock().unwrap().conditional_close.push(CloseResult {
+            key: CloseKey::Empty(session.into()),
+            review_after: Some(0),
+        });
+    }
     ws.sync(0, &mut rune::Tx::default());
     assert!(matches!(
         ws.panel.as_ref().unwrap().kind,

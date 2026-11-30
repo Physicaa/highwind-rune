@@ -106,14 +106,14 @@ impl Reader {
             if let Ok(Ok(text)) = tokio::time::timeout_at(deadline, reply).await {
                 result.blocks = match crate::transport::detached_result_with_seq::<Inventory>(&text)
                 {
-                    Ok(reply) => {
+                    Ok(reply) if reply.seq != 0 => {
                         result.seq = reply.seq;
                         reply.value.classify()
                     }
                     Err(rexrs::Error::Api(rexrs::ApiError::SessionNotFound { .. })) => {
                         Blocks::SessionGone
                     }
-                    Err(_) => Blocks::Unknown,
+                    _ => Blocks::Unknown,
                 };
             }
             (result, deadline.into_std())

@@ -428,8 +428,7 @@ pub struct HostModel {
     /// Each terminal block's OSC 7501 records, by record id (empty for the root record).
     pub activity: HashMap<String, BTreeMap<String, StatusRecord>>,
     pub close_evidence: close_evidence::Evidence,
-    /// Result of the UI's latest revalidated conditional close.
-    pub conditional_close: Option<close_evidence::CloseResult>,
+    pub conditional_close: Vec<close_evidence::CloseResult>,
     /// Each terminal block's foreground program, when the server named one.
     pub programs: HashMap<String, String>,
     /// The executable behind each block's foreground program (a script's interpreter), for
@@ -3137,7 +3136,7 @@ async fn run_host(
                         };
                         if let Some((session, epoch)) = verified_empty {
                             let Some((seq, deadline)) = session_close_checks.take_empty(&session) else {
-                                shared.update(|m| m.conditional_close = Some(close_evidence::CloseResult {
+                                shared.update(|m| m.conditional_close.push(close_evidence::CloseResult {
                                     key: close_evidence::CloseKey::Empty(session),
                                     review_after: Some(0),
                                 }));
@@ -3348,7 +3347,7 @@ async fn run_host(
                 HostCommand::ConditionalClose(attempt) => attempt.settle(shared, true),
                 HostCommand::Close { kind: HumanClose::Session, payload, epoch: Some(_) } => {
                     if let Some(session) = payload["session_id"].as_str() {
-                        shared.update(|m| m.conditional_close = Some(close_evidence::CloseResult {
+                        shared.update(|m| m.conditional_close.push(close_evidence::CloseResult {
                             key: close_evidence::CloseKey::Empty(session.into()),
                             review_after: Some(0),
                         }));
