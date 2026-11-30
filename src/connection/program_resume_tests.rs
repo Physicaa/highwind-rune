@@ -199,6 +199,7 @@ impl Mock {
             &mut self.state,
             &mut self.sweep,
             id,
+            revision,
             view(id, revision, blocks),
         );
     }

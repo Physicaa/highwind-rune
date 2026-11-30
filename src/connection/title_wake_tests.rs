@@ -126,7 +126,7 @@ async fn title_events_store_immediately_and_only_wake_when_due() {
                 &mut workers,
                 &mut state,
             ),
-            1 => replace_view(&shared, &mut state, &mut sweep, SESSION, view("back")),
+            1 => replace_view(&shared, &mut state, &mut sweep, SESSION, 0, view("back")),
             _ => {
                 let mut bell = title("back", "", 0);
                 bell.payload["name"] = json!("bell");

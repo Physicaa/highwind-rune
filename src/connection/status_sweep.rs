@@ -132,6 +132,7 @@ pub(super) struct Reader {
 struct Read {
     session: String,
     block: String,
+    stamp: Option<super::close_evidence::ReadStamp>,
     reply: oneshot::Receiver<String>,
     deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
 }
@@ -153,6 +154,7 @@ impl Reader {
         control: &mut Client,
         session: String,
         block: String,
+        stamp: Option<super::close_evidence::ReadStamp>,
     ) -> rexrs::Result<()> {
         let reply = control
             .transport()
@@ -164,6 +166,7 @@ impl Reader {
         self.reads.push(Read {
             session,
             block,
+            stamp,
             reply,
             deadline: Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
                 Instant::now() + Duration::from_secs(8),
@@ -175,7 +178,14 @@ impl Reader {
     /// The first read to answer or to run out of time. Cancel-safe: a read is taken out
     /// only in the poll that returns it. The control socket keeps receiving in the host
     /// loop meanwhile.
-    pub async fn finished(&mut self) -> (String, String, Option<Value>) {
+    pub async fn finished(
+        &mut self,
+    ) -> (
+        String,
+        String,
+        Option<super::close_evidence::ReadStamp>,
+        Option<rexrs::Reply<Value>>,
+    ) {
         use std::{future::Future, pin::Pin, task::Poll};
         if self.reads.is_empty() {
             return std::future::pending().await;
@@ -194,11 +204,21 @@ impl Reader {
         })
         .await;
         let read = self.reads.remove(index);
-        let payload = text
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .filter(|v| v["error"].is_null() && v["payload"].is_object())
-            .map(|mut v| v["payload"].take());
-        (read.session, read.block, payload)
+        let payload = text.as_deref().and_then(|text| {
+            // Unlike the selected-session reads, the sweep has always required an
+            // explicit object payload before it marks Activity as read.
+            let envelope: super::transport::DetachedEnvelope<'_, Value> =
+                serde_json::from_str(text).ok()?;
+            if envelope.error.is_some() {
+                return None;
+            }
+            let value: Value = serde_json::from_str(envelope.payload?.get()).ok()?;
+            value.is_object().then_some(rexrs::Reply {
+                seq: envelope.seq,
+                value,
+            })
+        });
+        (read.session, read.block, read.stamp, payload)
     }
 }
 
@@ -261,11 +281,15 @@ mod tests {
             reads: vec![Read {
                 session: "s".into(),
                 block: "b".into(),
+                stamp: None,
                 reply,
                 deadline: Box::pin(tokio::time::sleep_until(tokio::time::Instant::now())),
             }],
         };
-        assert_eq!(reader.finished().await, ("s".into(), "b".into(), None));
+        assert_eq!(
+            reader.finished().await,
+            ("s".into(), "b".into(), None, None)
+        );
         assert_eq!(reader.in_flight(), 0);
         assert!(sender.send("late".into()).is_err());
     }
@@ -285,6 +309,7 @@ mod tests {
             reader.reads.push(Read {
                 session: "s".into(),
                 block: block.into(),
+                stamp: None,
                 reply,
                 deadline: far(),
             });
@@ -303,15 +328,18 @@ mod tests {
         // The last one sent answers first, then the first; the middle one never does.
         let c = senders.pop().unwrap();
         c.send(answer("c")).unwrap();
-        let (_, block, reply) = reader.finished().await;
+        let (_, block, _, reply) = reader.finished().await;
         assert_eq!(block, "c");
-        assert_eq!(reply.unwrap()["records"][0]["id"], "c");
+        assert_eq!(reply.unwrap().value["records"][0]["id"], "c");
         senders.remove(0).send(answer("a")).unwrap();
         assert_eq!(reader.finished().await.1, "a");
         assert_eq!(reader.in_flight(), 1);
         drop(senders);
         // Its sender gone (the connection's transport dropped it): a failed read.
-        assert_eq!(reader.finished().await, ("s".into(), "b".into(), None));
+        assert_eq!(
+            reader.finished().await,
+            ("s".into(), "b".into(), None, None)
+        );
         assert_eq!(reader.in_flight(), 0);
     }
 
@@ -330,18 +358,21 @@ mod tests {
                 Read {
                     session: "s1".into(),
                     block: "b1".into(),
+                    stamp: None,
                     reply: rx_a,
                     deadline: far(),
                 },
                 Read {
                     session: "s1".into(),
                     block: "b2".into(),
+                    stamp: None,
                     reply: rx_b,
                     deadline: far(),
                 },
                 Read {
                     session: "s2".into(),
                     block: "b3".into(),
+                    stamp: None,
                     reply: rx_c,
                     deadline: far(),
                 },
@@ -361,9 +392,9 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        let (session, block, reply) = reader.finished().await;
+        let (session, block, _, reply) = reader.finished().await;
         assert_eq!((session.as_str(), block.as_str()), ("s2", "b3"));
-        assert_eq!(reply.unwrap()["records"][0]["id"], "ok");
+        assert_eq!(reply.unwrap().value["records"][0]["id"], "ok");
         assert_eq!(reader.in_flight(), 0);
     }
 }

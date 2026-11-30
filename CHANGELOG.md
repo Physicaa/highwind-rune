@@ -4,7 +4,7 @@
 
 ### Added
 
-- **Choose when closing asks first (#216).** Settings → Interface → **Ask before closing** offers **Always**, **If a program is in front**, and **Never** for tabs, panes, sessions and floating layers. The default keeps existing confirmations and the verified-empty session exception. The conditional choice uses foreground process reports and live Working or Needs you status; unreported background and suspended jobs are not detected. Never applies to direct closes of known targets, and closes without undo are permanent. Thanks to @adrienlemasle.
+- **Choose when closing asks first (#216).** Settings → Interface → **Ask before closing** offers **Always**, **If a program is in front**, and **Never** for tabs, panes, sessions and floating layers. The default keeps existing confirmations and the verified-empty session exception. The conditional choice skips the prompt only when every affected pane has a current own-shell report and a complete status baseline without Working or Needs you records. Missing or stale evidence asks first. The foreground check cannot detect unreported background or suspended jobs. Never applies to direct closes of known targets, and closes without undo are permanent. Thanks to @adrienlemasle.
 
 ### Fixed
 

@@ -84,11 +84,39 @@ fn verified_empty_session_closes_once_without_confirmation() {
     assert!(ws.panel.is_none());
     assert!(matches!(
         commands.try_recv(),
-        Ok(HostCommand::Close { kind: HumanClose::Session, payload, epoch: Some(EPOCH) })
-            if payload == json!({"session_id":"s"})
+        Ok(HostCommand::ConditionalClose(_))
     ));
     deliver(&mut ws, Blocks::Empty);
     assert!(commands.is_empty(), "a reply is consumed only once");
+}
+
+#[test]
+fn worker_rejection_restores_the_captured_confirmation() {
+    for epoch in [EPOCH, EPOCH + 1] {
+        let (mut ws, commands) = fixture(Some(ViewResponse::default()));
+        start(&mut ws, &commands);
+        deliver(&mut ws, Blocks::Empty);
+        let Ok(HostCommand::ConditionalClose(attempt)) = commands.try_recv() else {
+            panic!("expected a revalidated close")
+        };
+        {
+            let mut model = ws.hosts[0].connection.model.lock().unwrap();
+            model.connection_epoch = epoch;
+            model.selected = None;
+            model.conditional_close = Some((attempt.id, false));
+        }
+        let mut tx = rune::Tx::default();
+        ws.sync(0, &mut tx);
+        description(&ws);
+        assert!(commands.is_empty());
+        ws.submit(&mut tx);
+        if epoch == EPOCH {
+            assert!(matches!(commands.try_recv(), Ok(HostCommand::Close {
+                kind: HumanClose::Session, payload, epoch: None,
+            }) if payload == json!({"session_id":"s"})));
+        }
+        assert!(commands.is_empty());
+    }
 }
 
 #[test]

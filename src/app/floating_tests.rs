@@ -814,11 +814,10 @@ fn the_confirmation_opens_on_keep_running_and_return_keeps_the_layer() {
 #[test]
 fn a_layer_close_follows_the_ask_before_closing_setting() {
     use rex_rune::settings::interface::CloseConfirm;
-    for (confirm, busy, asks) in [
-        (CloseConfirm::Always, false, true),
-        (CloseConfirm::AskIfRunning, false, false),
-        (CloseConfirm::AskIfRunning, true, true),
-        (CloseConfirm::Never, true, false),
+    for (confirm, asks) in [
+        (CloseConfirm::Always, true),
+        (CloseConfirm::AskIfRunning, true),
+        (CloseConfirm::Never, false),
     ] {
         let (mut ws, rx) = floating_workspace(
             13,
@@ -829,12 +828,6 @@ fn a_layer_close_follows_the_ask_before_closing_setting() {
             "block:f",
         );
         ws.settings.interface.close_confirm = confirm;
-        for block in ["block:f", "block:g"] {
-            super::close_confirm_tests::process(&mut ws, block, "zsh", None);
-        }
-        if busy {
-            super::close_confirm_tests::process(&mut ws, "block:g", "zsh", Some("vim"));
-        }
         run(&mut ws, "pane.close_layer");
         assert_eq!(ws.panel.is_some(), asks, "{confirm:?}");
         let sent = requests(&rx);

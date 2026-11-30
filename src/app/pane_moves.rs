@@ -78,7 +78,7 @@ impl Workspace {
         if others.is_empty() {
             return;
         }
-        if !self.ask_before_closing(|| others.iter().all(|id| self.pane_is_idle(target.host, id))) {
+        if self.close_confirmation_mode() == rex_rune::settings::interface::CloseConfirm::Never {
             self.close_panel(tx);
             self.confirmed_pane_close(&target, &json!({"block_ids": others}));
             return;
@@ -104,7 +104,18 @@ impl Workspace {
             json!({"session_id": target.session, "block_ids": others}),
             &description,
         );
-        self.panel.as_mut().unwrap().target = Some(target);
+        self.panel.as_mut().unwrap().target = Some(target.clone());
+        if let Some(window) = self.pane_window(&target).and_then(|w| w.window_id.clone()) {
+            self.try_conditional_close(
+                target.host,
+                &target.session,
+                rex_rune::connection::close_evidence::Target::OtherPanes {
+                    window,
+                    keep: target.block,
+                },
+                None,
+            );
+        }
     }
 
     /// A confirmed Close other panes: one `block.close` a pane, once. A pane that closed

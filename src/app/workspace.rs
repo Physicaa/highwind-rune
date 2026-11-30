@@ -75,6 +75,8 @@ pub struct Workspace {
     pub options: Options,
     pub settings: Settings,
     pub(super) force_close_confirmation: bool,
+    pub(super) pending_close: Option<super::close_confirm::PendingClose>,
+    pub(super) next_close: u64,
     pub settings_path: PathBuf,
     /// Tests: the private folder this window's settings file lives in, removed with the
     /// window. A relaunch on the same path borrows the first window's folder and owns none.
@@ -394,6 +396,8 @@ impl Workspace {
             opened_links: Vec::new(),
             last_tab: (None, 0, false, 0),
             force_close_confirmation: false,
+            pending_close: None,
+            next_close: 0,
             reveal_tab_again: false,
             tab_strip: TabStrip::default(),
             tab_pos: rune::Live::new([0.; 2]),
@@ -555,6 +559,7 @@ impl Workspace {
     /// Forget a host's terminals and claims; dropping its `HostState` shuts its worker down.
     pub(super) fn forget_host(&mut self, state: HostState) {
         let id = state.id;
+        self.forget_pending_close(id);
         if self.downloads.dragging.is_some_and(|(host, _)| host == id) {
             self.downloads.dragging = None;
         }
@@ -604,6 +609,7 @@ impl Workspace {
         self.settings.recent_paths.remove(&host.endpoint);
         // Menus and drags name hosts by position, which just shifted.
         drop(self.take_panel());
+        self.pending_close = None;
         self.drag = None;
         self.layer_drag = None;
         if self.active == index {
@@ -704,6 +710,7 @@ impl Workspace {
             shared_writes,
             view_fetches,
             session_close_checks,
+            close_result,
         ) = {
             let mut shared = self.hosts[index]
                 .connection
@@ -727,6 +734,7 @@ impl Workspace {
             let shared_writes = std::mem::take(&mut shared.shared_writes);
             let view_fetches = std::mem::take(&mut shared.view_fetches);
             let session_close_checks = std::mem::take(&mut shared.session_close_checks);
+            let close_result = shared.conditional_close.take();
             let mut cloned = shared.clone();
             cloned.prompt_events.clear();
             (
@@ -740,6 +748,7 @@ impl Workspace {
                 shared_writes,
                 view_fetches,
                 session_close_checks,
+                close_result,
             )
         };
         model.view_fetches = view_fetches;
@@ -826,6 +835,7 @@ impl Workspace {
             self.hosts[index].session_close_checks.clear();
         }
         self.hosts[index].model = model;
+        self.finish_conditional_close(index, close_result);
         if self.session_inspector_out_of_context() {
             self.close_panel(tx);
         }
@@ -837,7 +847,7 @@ impl Workspace {
         self.reconcile_copy_mode();
         self.reconcile_focus_history(index, tx);
         for reply in session_close_checks {
-            self.finish_session_close_check(index, reply, tx);
+            self.finish_session_close_check(index, reply);
         }
         self.process_prompt_events(index, prompt_events, tx);
         self.announce_keymap_problems(index);
@@ -2232,10 +2242,9 @@ impl Workspace {
             && host.model.views.get(&target.session).is_some_and(|view| {
                 view.windows.is_empty()
                     || (mode == CloseConfirm::AskIfRunning
-                        && view
-                            .windows
-                            .iter()
-                            .all(|window| self.window_is_idle(target.host, window)))
+                        && view.windows.iter().all(|window| {
+                            self.window_is_idle(target.host, &target.session, window)
+                        }))
             })
             && host
                 .connection
@@ -2263,12 +2272,7 @@ impl Workspace {
         }
     }
 
-    fn finish_session_close_check(
-        &mut self,
-        index: usize,
-        reply: session_close::Reply,
-        tx: &mut Tx,
-    ) {
+    fn finish_session_close_check(&mut self, index: usize, reply: session_close::Reply) {
         let host = &mut self.hosts[index];
         if !host.model.connected
             || host.model.connection_epoch != reply.epoch
@@ -2286,57 +2290,25 @@ impl Workspace {
         else {
             return;
         };
-        let can_close = self.hosts[index]
-            .model
-            .views
-            .get(&reply.session)
-            .is_some_and(|view| {
-                match &reply.blocks {
-                    Blocks::Empty => view.windows.is_empty(),
-                    Blocks::Placed(ids)
-                        if self.settings.interface.close_confirm == CloseConfirm::AskIfRunning =>
-                    {
-                        // The inventory sees detached blocks, while the latest view can see
-                        // panes added while the inventory was in flight. Require agreement.
-                        let visible = view
-                            .windows
-                            .iter()
-                            .flat_map(Self::window_blocks)
-                            .collect::<Option<HashSet<_>>>();
-                        visible.is_some_and(|mut visible| {
-                            visible.len() == ids.len()
-                                && ids.iter().all(|id| visible.remove(id.as_str()))
-                                && view.windows.iter().all(|w| self.window_is_idle(index, w))
-                        })
-                    }
-                    _ => false,
-                }
-            });
-        if can_close {
-            if self.panel.as_ref().is_some_and(|panel| {
-                matches!(panel.kind, PanelKind::Picker(true))
-                    && panel.session.as_ref().is_some_and(|target| {
-                        target.host == index && target.session == reply.session
-                    })
-            }) {
-                self.close_panel(tx);
-            }
-            self.send(
+        let inventory = match &reply.blocks {
+            Blocks::Placed(ids) => Some(ids.clone()),
+            Blocks::Empty => Some(Vec::new()),
+            _ => None,
+        };
+        self.confirm_session_close(
+            SessionTarget {
+                host: index,
+                session: reply.session.clone(),
+                label,
+            },
+            reply.blocks,
+        );
+        if let Some(ids) = inventory {
+            self.try_conditional_close(
                 index,
-                HostCommand::Close {
-                    kind: HumanClose::Session,
-                    payload: json!({"session_id": reply.session}),
-                    epoch: Some(reply.epoch),
-                },
-            );
-        } else {
-            self.confirm_session_close(
-                SessionTarget {
-                    host: index,
-                    session: reply.session,
-                    label,
-                },
-                reply.blocks,
+                &reply.session,
+                rex_rune::connection::close_evidence::Target::Session,
+                Some(&ids),
             );
         }
     }
@@ -2422,7 +2394,7 @@ impl Workspace {
                 self.panel.as_mut().unwrap().target = Some(target);
             }
             PaneAction::Close => {
-                if !self.ask_before_closing(|| self.pane_is_idle(target.host, &target.block)) {
+                if self.close_confirmation_mode() == CloseConfirm::Never {
                     self.close_panel(tx);
                     self.send(
                         target.host,
@@ -2445,7 +2417,18 @@ impl Workspace {
                     json!({"session_id":target.session,"block_id":target.block}),
                     &description,
                 );
-                self.panel.as_mut().unwrap().target = Some(target);
+                self.panel.as_mut().unwrap().target = Some(target.clone());
+                if let Some(window) = self.pane_window(&target).and_then(|w| w.window_id.clone()) {
+                    self.try_conditional_close(
+                        target.host,
+                        &target.session,
+                        rex_rune::connection::close_evidence::Target::Pane {
+                            window,
+                            block: target.block,
+                        },
+                        None,
+                    );
+                }
             }
             PaneAction::Reconnect => {
                 let key = (self.hosts[target.host].id, target.block);
@@ -3094,6 +3077,16 @@ impl Workspace {
             PanelKind::Confirm {
                 method, payload, ..
             } => {
+                if let Some((id, epoch)) = self.panel.as_ref().and_then(|p| p.close_epoch)
+                    && !self.host_index(id).is_some_and(|index| {
+                        let model = &self.hosts[index].model;
+                        model.connected && model.connection_epoch == epoch
+                    })
+                {
+                    self.close_panel(tx);
+                    self.inform("The connection changed. Choose what to close again.");
+                    return;
+                }
                 if method == "server.stop" {
                     let target = self.panel.as_ref().and_then(|p| p.stop_server.clone());
                     self.cancel_panel(tx);

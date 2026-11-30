@@ -510,13 +510,9 @@ impl Workspace {
                 if others.is_empty() {
                     return;
                 }
-                if !self.ask_before_closing(|| {
-                    self.hosts[target.host].model.views[&target.session]
-                        .windows
-                        .iter()
-                        .filter(|w| w.window_id.as_ref() != Some(&target.window))
-                        .all(|w| w.window_id.is_some() && self.window_is_idle(target.host, w))
-                }) {
+                if self.close_confirmation_mode()
+                    == rex_rune::settings::interface::CloseConfirm::Never
+                {
                     self.close_panel(tx);
                     self.confirmed_tab_close(&target, json!({"window_ids": others}));
                     return;
@@ -543,13 +539,20 @@ impl Workspace {
                     json!({"window_ids": others}),
                     &description,
                 );
-                self.panel.as_mut().unwrap().tab = Some(target);
+                self.panel.as_mut().unwrap().tab = Some(target.clone());
+                self.try_conditional_close(
+                    target.host,
+                    &target.session,
+                    rex_rune::connection::close_evidence::Target::OtherTabs {
+                        keep: target.window,
+                    },
+                    None,
+                );
             }
             TabAction::Close => {
-                if !self.ask_before_closing(|| {
-                    self.tab_window(&target)
-                        .is_some_and(|window| self.window_is_idle(target.host, window))
-                }) {
+                if self.close_confirmation_mode()
+                    == rex_rune::settings::interface::CloseConfirm::Never
+                {
                     self.close_panel(tx);
                     self.confirmed_tab_close(&target, json!({"window_id": target.window}));
                     return;
@@ -564,7 +567,13 @@ impl Workspace {
                     json!({"window_id": target.window}),
                     &description,
                 );
-                self.panel.as_mut().unwrap().tab = Some(target);
+                self.panel.as_mut().unwrap().tab = Some(target.clone());
+                self.try_conditional_close(
+                    target.host,
+                    &target.session,
+                    rex_rune::connection::close_evidence::Target::Tab(target.window),
+                    None,
+                );
             }
         }
     }

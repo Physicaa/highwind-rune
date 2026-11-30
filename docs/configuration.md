@@ -94,12 +94,14 @@ these pages:
   **Ask before closing** applies to panes, tabs, sessions and floating layers.
   **Always** (the default, also accepted as `"always"`) keeps the existing
   confirmations, with an exception for verified-empty sessions. **If a program
-  is in front** (`"ask_if_running"`) skips the question only when existing Rex
-  process reports show each affected terminal's own shell in the foreground
-  and no pane has a live **Working** or **Needs you** report. The foreground
+  is in front** (`"ask_if_running"`) skips the question only when Rex has
+  reported each affected terminal's own shell in the foreground on the current
+  connection and placement, and each terminal has a complete status read with
+  no **Working** or **Needs you** record. Missing or stale evidence asks first.
+  The client checks the evidence again before sending the close. The foreground
   check cannot detect background or suspended jobs. An explicit session close
   with apparently idle tabs also makes one bounded `session.list_blocks` read
-  to check for detached blocks before skipping the question.
+  to check for detached blocks and verify which panes would close.
   **Never** (`"never"`) skips the question for directly requested closes of
   known targets. Closes without undo are permanent, including floating-layer
   closes and closes on Rex API revisions before 20. A returned server action,

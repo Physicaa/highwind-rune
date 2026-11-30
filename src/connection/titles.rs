@@ -20,11 +20,6 @@ pub struct Place {
     pub home: Option<String>,
     /// The process the terminal started, by pid, when that is a shell.
     pub shell: Option<u64>,
-    /// The shell's identity from an explicit child or ancestry report, without the
-    /// title heuristic that an unaccompanied foreground shell is the terminal's own.
-    pub reported_shell: Option<u64>,
-    /// An identified shell in the foreground itself, never a PID from its ancestors.
-    pub foreground_shell: Option<u64>,
 }
 
 impl Place {
@@ -53,45 +48,18 @@ impl Place {
                 _ => None,
             }
         };
-        let foreground = &process["foreground"];
-        let shell_pid = |p: &Value| {
-            program_name(p)
-                .filter(|name| is_shell(name))
-                .and_then(|_| p["pid"].as_u64())
-                .filter(|&pid| pid != 0)
-        };
-        let reported_own = if child.is_object() && child["name"] != "login" {
-            Some(child)
-        } else {
-            match process["ancestors"].as_array().map(Vec::as_slice) {
-                Some([.., shell, login]) if login["name"] == "login" => Some(shell),
-                Some([login]) if login["name"] == "login" => Some(foreground),
-                Some([.., own]) if !child.is_object() => Some(own),
-                _ => None,
-            }
-        };
         Self {
             cwd: chain.iter().find_map(|p| path(&p["cwd"])),
             home: path(&process["home"]),
             shell: own
                 .filter(|p| program_name(p).is_some_and(|name| is_shell(&name)))
                 .and_then(|p| p["pid"].as_u64()),
-            reported_shell: reported_own.and_then(shell_pid),
-            foreground_shell: shell_pid(foreground),
         }
-    }
-
-    pub(super) fn at_own_shell(&self) -> bool {
-        self.foreground_shell.is_some() && self.foreground_shell == self.reported_shell
-    }
-
-    pub(super) fn forget_foreground_shell(&mut self) {
-        self.foreground_shell = None;
     }
 }
 
 /// Whether a program of this name is a shell, whose titles a generated one replaces.
-fn is_shell(name: &str) -> bool {
+pub(super) fn is_shell(name: &str) -> bool {
     matches!(
         name,
         "sh" | "bash"
@@ -148,14 +116,7 @@ impl HostModel {
     pub(super) fn set_place(&mut self, block: &str, place: Place) {
         let known = self.places.entry(block.to_owned()).or_default();
         let home = place.home.or(known.home.take());
-        let reported_shell = place
-            .reported_shell
-            .or(known.reported_shell.filter(|pid| Some(*pid) == place.shell));
-        *known = Place {
-            home,
-            reported_shell,
-            ..place
-        };
+        *known = Place { home, ..place };
     }
 
     /// Whether the block's title was set by the terminal's own shell, not by a program

@@ -387,15 +387,7 @@ impl Workspace {
 
     /// Close a floating layer, naming its panes and what ends when confirmation is required.
     fn confirm_layer_close(&mut self, target: LayerTarget) {
-        if !self.ask_before_closing(|| {
-            self.layer_host(&target).is_some_and(|host| {
-                !target.panes.is_empty()
-                    && target
-                        .panes
-                        .iter()
-                        .all(|(id, _)| self.pane_is_idle(host, id))
-            })
-        }) {
+        if self.close_confirmation_mode() == rex_rune::settings::interface::CloseConfirm::Never {
             self.confirmed_layer_close(&target);
             return;
         }
@@ -407,7 +399,18 @@ impl Workspace {
             json!({"session_id":target.session,"layer_id":target.layer}),
             &description,
         );
-        self.panel.as_mut().unwrap().layer = Some(target);
+        self.panel.as_mut().unwrap().layer = Some(target.clone());
+        if let Some(host) = self.layer_host(&target) {
+            self.try_conditional_close(
+                host,
+                &target.session,
+                rex_rune::connection::close_evidence::Target::Layer {
+                    window: target.window,
+                    layer: target.layer,
+                },
+                None,
+            );
+        }
     }
 
     /// The confirmed close: one `session.close_layer` for the layer the dialog named, and only

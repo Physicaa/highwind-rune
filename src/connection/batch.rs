@@ -125,15 +125,22 @@ pub(super) async fn query_activity(
                 } else {
                     input::TIMEOUT
                 };
-                pending
-                    .push(Pending::send(control, (block, name), &method, &target, budget).await?);
+                let stamp = shared
+                    .model
+                    .lock()
+                    .expect("host model")
+                    .close_read_stamp(&session, block);
+                pending.push(
+                    Pending::send(control, (block, name, stamp), &method, &target, budget).await?,
+                );
             }
         }
         while !pending.is_empty() {
-            let ((block, name), text) = next(&mut pending, control, shared, state, events).await?;
+            let ((block, name, stamp), text) =
+                next(&mut pending, control, shared, state, events).await?;
             let reply = match text
                 .as_deref()
-                .map(transport::detached_result::<Value>)
+                .map(transport::detached_result_with_seq::<Value>)
                 .transpose()
             {
                 Err(rexrs::Error::Api(_)) => None,
@@ -142,6 +149,10 @@ pub(super) async fn query_activity(
             if invalidated(state, events, &session, block) {
                 continue;
             }
+            if name != "title" {
+                shared.update(|m| m.close_read(&session, block, stamp, name, reply.as_ref()));
+            }
+            let reply = reply.map(|reply| reply.value);
             match (name, reply) {
                 ("program_status", reply) => {
                     status_sweep::record(shared, state, &session, block, reply, &HashSet::new())

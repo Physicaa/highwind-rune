@@ -17,7 +17,6 @@ fn saving_an_untouched_tab_rename_keeps_the_server_label_not_the_generated_name(
                 cwd: Some("/home/u/rex".into()),
                 home: Some("/home/u".into()),
                 shell: Some(1),
-                ..Default::default()
             },
         );
         let display = ws.active_tab().unwrap().name;
@@ -70,7 +69,6 @@ fn generated_names_agree_and_the_setting_saves_without_server_requests() {
             cwd: Some("/home/u/rex".into()),
             home: Some("/home/u".into()),
             shell: Some(1),
-            ..Default::default()
         },
     );
     model

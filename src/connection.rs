@@ -22,6 +22,7 @@ pub mod activity;
 mod batch;
 use batch::{declare_themes, query_activity};
 pub mod clipboard;
+pub mod close_evidence;
 pub mod directory;
 pub mod downloads;
 pub mod focus_history;
@@ -426,8 +427,9 @@ pub struct HostModel {
     pub terminals: HashMap<String, Connection>,
     /// Each terminal block's OSC 7501 records, by record id (empty for the root record).
     pub activity: HashMap<String, BTreeMap<String, StatusRecord>>,
-    /// Live busy record IDs by block, independent of foreground and Activity readbacks.
-    pub close_busy: HashMap<String, HashSet<String>>,
+    pub close_evidence: close_evidence::Evidence,
+    /// Result of the UI's latest revalidated conditional close.
+    pub conditional_close: Option<(u64, bool)>,
     /// Each terminal block's foreground program, when the server named one.
     pub programs: HashMap<String, String>,
     /// The executable behind each block's foreground program (a script's interpreter), for
@@ -516,7 +518,6 @@ impl HostModel {
     }
 
     pub fn apply_block_event(&mut self, session: &str, block: String, event: BlockEvent) {
-        self.observe_close_activity(&block, &event);
         match event {
             BlockEvent::StatusChanged { id, mut record } => {
                 let read = self.status_read.contains(&block);
@@ -614,13 +615,7 @@ impl HostModel {
     }
 
     fn forget_block(&mut self, block: &str) {
-        self.close_busy.remove(block);
-        self.forget_block_layout(block);
-    }
-
-    /// A block missing from a layout may have moved to another session. Keep its
-    /// busy record IDs until fresh activity clears them or the block is destroyed.
-    pub fn forget_block_layout(&mut self, block: &str) {
+        self.close_evidence.forget(block);
         self.activity.remove(block);
         self.status_read.remove(block);
         self.programs.remove(block);
@@ -659,55 +654,6 @@ impl HostModel {
     }
     pub fn focused(&self) -> Option<&str> {
         self.window()?.focused_block_id.as_deref()
-    }
-
-    /// Closing without asking requires the terminal's own shell and no live busy report.
-    pub fn pane_is_idle(&self, block: &str) -> bool {
-        self.connected
-            && self
-                .places
-                .get(block)
-                .is_some_and(titles::Place::at_own_shell)
-            && !self.close_busy.contains_key(block)
-    }
-
-    fn observe_close_activity(&mut self, block: &str, event: &BlockEvent) {
-        let cleared = match event {
-            BlockEvent::StatusChanged { id, record } if record.reports_running() => {
-                self.close_busy
-                    .entry(block.into())
-                    .or_default()
-                    .insert(id.clone());
-                return;
-            }
-            BlockEvent::StatusChanged { id, record } if record.live => std::slice::from_ref(id),
-            BlockEvent::StatusRemoved { ids } => ids,
-            _ => return,
-        };
-        if let Some(busy) = self.close_busy.get_mut(block) {
-            for id in cleared {
-                busy.remove(id);
-            }
-            if busy.is_empty() {
-                self.close_busy.remove(block);
-            }
-        }
-    }
-
-    /// A layout can supersede the event for other consumers, but it contains no
-    /// activity or process evidence for conditional close.
-    pub fn observe_layout_suppressed_event(&mut self, block: &str, event: &BlockEvent) {
-        self.observe_close_activity(block, event);
-        if matches!(event, BlockEvent::Process { .. }) {
-            self.invalidate_close_evidence(block);
-        }
-    }
-
-    /// A report a layout cut discarded cannot leave old foreground evidence trusted.
-    fn invalidate_close_evidence(&mut self, block: &str) {
-        if let Some(place) = self.places.get_mut(block) {
-            place.forget_foreground_shell();
-        }
     }
 }
 
@@ -774,9 +720,10 @@ pub enum HostCommand {
     Close {
         kind: HumanClose,
         payload: Value,
-        /// A verified-empty close is only valid on the connection that verified it.
+        /// If supplied, only send on this connection.
         epoch: Option<u64>,
     },
+    ConditionalClose(Box<close_evidence::Attempt>),
     /// Read a session's block inventory once before a possible close without confirmation.
     CheckEmptySession {
         epoch: u64,
@@ -1143,25 +1090,6 @@ impl ControlState {
         }
         event.seq > floor
     }
-
-    fn includes_live_event(&self, shared: &Shared, event: &rexrs::Event) -> bool {
-        if self.includes(event) {
-            return true;
-        }
-        if event.seq > self.bootstrap_seq
-            && event.name == "block_event"
-            && let Some((block, change)) = activity::parse_block_event(&event.payload)
-            && matches!(
-                change,
-                BlockEvent::Process { .. }
-                    | BlockEvent::StatusChanged { .. }
-                    | BlockEvent::StatusRemoved { .. }
-            )
-        {
-            shared.update(|m| m.observe_layout_suppressed_event(&block, &change));
-        }
-        false
-    }
 }
 
 fn select_session(sessions: &[session::Session], wanted: Option<&str>) -> Option<String> {
@@ -1242,6 +1170,7 @@ impl Shared {
             m.status = status.into();
             m.connected = connected;
             if !connected {
+                m.close_evidence = Default::default();
                 m.protocol.api_revision = None;
                 m.rtt.clear();
                 self.wake.reset_titles();
@@ -1598,11 +1527,11 @@ async fn attach_within(
         tokio::time::timeout(timeout, control.call_with_seq(session::Attach::new(id))).await??;
     state.view_seq.insert(id.into(), reply.seq);
     state.attached.insert(id.into());
-    replace_view(shared, state, sweep, id, reply.value.view);
+    replace_view(shared, state, sweep, id, reply.seq, reply.value.view);
     Ok(())
 }
-fn apply_view(shared: &Shared, id: &str, view: session::ViewResponse) {
-    shared.update(|m| apply_view_to_model(m, id, view));
+fn apply_view(shared: &Shared, id: &str, seq: u64, view: session::ViewResponse) {
+    shared.update(|m| apply_view_to_model(m, id, seq, view));
 }
 
 fn replace_view(
@@ -1610,6 +1539,7 @@ fn replace_view(
     state: &mut ControlState,
     sweep: &mut status_sweep::Reader,
     id: &str,
+    seq: u64,
     view: session::ViewResponse,
 ) {
     shared.update(|m| {
@@ -1628,10 +1558,10 @@ fn replace_view(
                 // Reconcile drops the worker; clear these reads even for unstreamed blocks.
                 sweep.cancel_block(&block);
                 state.forget_block(&block);
-                m.forget_block_layout(&block);
+                m.forget_block(&block);
             }
         }
-        apply_view_to_model(m, id, view);
+        apply_view_to_model(m, id, seq, view);
         if !added.is_empty() {
             state
                 .ports_reads
@@ -1641,7 +1571,7 @@ fn replace_view(
     });
 }
 
-fn apply_view_to_model(m: &mut HostModel, id: &str, view: session::ViewResponse) {
+fn apply_view_to_model(m: &mut HostModel, id: &str, seq: u64, view: session::ViewResponse) {
     if m.views
         .get(id)
         .is_some_and(|old| old.revision > view.revision)
@@ -1664,7 +1594,9 @@ fn apply_view_to_model(m: &mut HostModel, id: &str, view: session::ViewResponse)
                 block.owner.as_deref() == Some(&m.client_id);
         }
     }
+    m.close_evidence.view(id, view.revision);
     m.views.insert(id.into(), view);
+    m.close_evidence.layout(&m.views, seq);
 }
 
 const VIEW_FETCH_CAP: usize = 64;
@@ -1692,7 +1624,7 @@ async fn refresh(
     )
     .await??;
     state.view_seq.insert(id.into(), reply.seq);
-    replace_view(shared, state, sweep, id, reply.value);
+    replace_view(shared, state, sweep, id, reply.seq, reply.value);
     Ok(())
 }
 
@@ -1721,7 +1653,7 @@ async fn refresh_background_within(
         tokio::time::timeout(timeout, control.call_with_seq(session::Attach::new(id))).await??;
     state.view_seq.insert(id.into(), reply.seq);
     state.attached.insert(id.into());
-    replace_view(shared, state, sweep, id, reply.value.view);
+    replace_view(shared, state, sweep, id, reply.seq, reply.value.view);
     Ok(())
 }
 
@@ -1789,6 +1721,7 @@ async fn list_within(
             }
         }
         for id in gone {
+            m.close_evidence.forget_session(&id);
             m.background_views.remove(&id);
             let blocks: Vec<String> = m
                 .views
@@ -1803,6 +1736,7 @@ async fn list_within(
         if m.selected.as_ref().is_some_and(|id| !current.contains(id)) {
             m.selected = None;
         }
+        m.close_evidence.layout(&m.views, reply.seq);
     });
     for (id, blocks) in removed {
         sweep.cancel_session(&id);
@@ -1956,6 +1890,7 @@ fn remove_session(
     }
     let mut forgotten = blocks.clone();
     shared.update(|m| {
+        m.close_evidence.forget_session(id);
         m.sessions.retain(|s| s.session_id != id);
         m.background_views.remove(id);
         if let Some(view) = m.views.remove(id) {
@@ -2001,7 +1936,12 @@ fn apply_bootstrap(
             .view_seq
             .insert(attached.session.session_id.clone(), reply.seq);
         state.attached.insert(attached.session.session_id.clone());
-        apply_view(shared, &attached.session.session_id, attached.view);
+        apply_view(
+            shared,
+            &attached.session.session_id,
+            reply.seq,
+            attached.view,
+        );
     }
     state.add_tickets(boot.data_tickets, started);
 }
@@ -2050,6 +1990,9 @@ async fn handle_event(
     server_reads: &mut server_info::Reader,
     hosts_reads: &mut hosts::Reader,
 ) -> Result<()> {
+    if event.seq > state.bootstrap_seq {
+        close_evidence::observe_event(shared, &event);
+    }
     // Directed requests, not session updates: even an unattached session or a sequence below
     // bootstrap's cutoff needs an answer on this same connection.
     if event.name == "client_perform_requested" {
@@ -2112,7 +2055,7 @@ async fn handle_event(
             _ => {}
         }
     }
-    if !state.includes_live_event(shared, &event) {
+    if !state.includes(&event) {
         return Ok(());
     }
     match event.name.as_str() {
@@ -2184,11 +2127,6 @@ async fn handle_event(
                     if let Some(block) = dropped_block {
                         forget.push(block);
                     }
-                    shared.update(|m| {
-                        for block in &forget {
-                            m.invalidate_close_evidence(block);
-                        }
-                    });
                     if should_refresh {
                         match refresh_for_event(control, shared, state, sweep, id).await {
                             Ok(()) => {
@@ -2540,7 +2478,7 @@ async fn run_host(
                 m.background_views.clear();
                 // Reports made while disconnected were missed; the per-connection pass refills them.
                 m.activity.clear();
-                m.close_busy.clear();
+                m.close_evidence = Default::default();
                 m.status_read.clear();
                 m.programs.clear();
                 m.executables.clear();
@@ -2755,7 +2693,8 @@ async fn run_host(
                             Some(status_sweep::Work::Status(session, block)) => {
                                 state.status_queried.insert(block.clone());
                                 state.status_reading.insert(block.clone(), HashSet::new());
-                                sweep.start(&mut control, session, block).await?;
+                                let stamp = shared.model.lock().expect("host model").close_read_stamp(&session, &block);
+                                sweep.start(&mut control, session, block, stamp).await?;
                             }
                             work => {
                                 let id = match work {
@@ -2782,7 +2721,7 @@ async fn run_host(
                             };
                             if !placed {
                                 state.view_seq.insert(id.clone(), seq);
-                                apply_view(shared, &id, view);
+                                apply_view(shared, &id, seq, view);
                                 shared.update(|m| {
                                     if m.selected.as_deref() != Some(id.as_str()) {
                                         m.background_views.insert(id.clone());
@@ -2796,9 +2735,10 @@ async fn run_host(
                             }
                         }
                     }
-                    (session, block, reply) = sweep.finished(), if !exclusive && sweep.in_flight() > 0 => {
+                    (session, block, stamp, reply) = sweep.finished(), if !exclusive && sweep.in_flight() > 0 => {
                         let removed = state.status_reading.remove(&block).unwrap_or_default();
-                        status_sweep::record(shared, &mut state, &session, &block, reply, &removed);
+                        shared.update(|m| m.close_read(&session, &block, stamp, "program_status", reply.as_ref()));
+                        status_sweep::record(shared, &mut state, &session, &block, reply.map(|r| r.value), &removed);
                     }
                     finished = state.ports_reads.finished(), if !exclusive && state.ports_reads.in_flight() > 0 => {
                         ports::record_reply(shared, &mut state, finished);
@@ -2829,7 +2769,7 @@ async fn run_host(
                                         return;
                                     }
                                     if !m.views.contains_key(&session) {
-                                        apply_view_to_model(m, &session, view);
+                                        apply_view_to_model(m, &session, seq, view);
                                         if m.selected.as_deref() != Some(session.as_str()) {
                                             m.background_views.insert(session.clone());
                                         }
@@ -3185,6 +3125,19 @@ async fn run_host(
                                 &commands,
                             );
                         }
+                        if matches!(command, HostCommand::ConditionalClose(_)) {
+                            use futures_util::FutureExt;
+                            deferred_events.extend(control.drain_events());
+                            if deferred_events.is_empty()
+                                && let Some(event) = control.next_event().now_or_never()
+                            {
+                                deferred_events.push_back(event?);
+                            }
+                            if !deferred_events.is_empty() {
+                                deferred_commands.push_front(command);
+                                continue;
+                            }
+                        }
                         let navigation = match &command { HostCommand::Navigate { id, .. } => Some(*id), _ => None };
                         let outcome = handle_command(
                             command,
@@ -3377,6 +3330,9 @@ async fn run_host(
                         });
                     }
                 }
+                HostCommand::ConditionalClose(attempt) => shared.update(|m| {
+                    m.conditional_close = Some((attempt.id, false));
+                }),
                 HostCommand::Claim { .. }
                 | HostCommand::PerformReply { .. }
                 | HostCommand::PromptReply { .. }
@@ -3824,6 +3780,30 @@ async fn handle_command(
                     }
                 }
             }
+        }
+        HostCommand::ConditionalClose(attempt) => {
+            let requests = attempt.requests(&shared.model.lock().expect("host model"));
+            shared.update(|m| m.conditional_close = Some((attempt.id, requests.is_some())));
+            let Some(requests) = requests else {
+                return Ok(CommandEffect::None);
+            };
+            for (method, mut payload) in requests {
+                let revision = control.welcome().api_revision;
+                if method != "session.close_layer" && revision >= UNDO_CLOSE_MIN_API_REVISION {
+                    payload["undoable"] = json!(true);
+                }
+                translate_request_for_revision(revision, method, &mut payload);
+                request(control, method, payload).await?;
+            }
+            after_request(
+                control,
+                shared,
+                workers,
+                state,
+                sweep,
+                Some(attempt.session()),
+            )
+            .await?;
         }
         HostCommand::Close { .. } | HostCommand::Request { .. } => {
             let (method, mut payload) = match command {

@@ -656,6 +656,7 @@ impl Workspace {
         }
         let state = self.hosts.remove(index);
         self.forget_host(state);
+        self.pending_close = None;
         let host = self.settings.hosts.remove(index);
         self.settings.sessions.remove(&host.endpoint);
         self.settings.recent_paths.remove(&host.endpoint);
