@@ -447,21 +447,6 @@ impl Workspace {
         self.set_tab_label(&target, "");
     }
 
-    /// Only Never can skip confirmation when the tab's panes are unknown.
-    pub(super) fn close_uncached_tab(&mut self, id: &str, tx: &mut Tx) {
-        self.close_panel(tx);
-        if let Some(session) = &self.model().selected {
-            self.send(
-                self.active,
-                HostCommand::Close {
-                    kind: HumanClose::Tab,
-                    payload: json!({"session_id":session,"window_id":id}),
-                    epoch: None,
-                },
-            );
-        }
-    }
-
     pub fn tab_action(&mut self, target: TabTarget, action: TabAction, tx: &mut Tx) {
         let Some((place, order)) = self.tab_order(&target) else {
             if self.panel.is_some() {

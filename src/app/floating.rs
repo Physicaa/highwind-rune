@@ -393,7 +393,7 @@ impl Workspace {
                     && target
                         .panes
                         .iter()
-                        .all(|(id, _)| self.at_own_shell(host, id))
+                        .all(|(id, _)| self.pane_is_idle(host, id))
             })
         }) {
             self.confirmed_layer_close(&target);

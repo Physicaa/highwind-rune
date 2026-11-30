@@ -7,8 +7,8 @@ use super::{
     panel::{Intent, SettingsSection},
     settings_kit::{
         INSET, NAV_WIDTH, PANEL_HEIGHT, PANEL_WIDTH, Segment, button, card, disclosure, footnote,
-        page, row_frame, section, segmented, select_row, setting, stepper, theme_popup,
-        unavailable,
+        page, row_frame, section, segmented, select_row, select_row_with_notes, setting, stepper,
+        theme_popup, unavailable,
     },
     theme::*,
     widgets::{Pill, glyph},
@@ -351,11 +351,16 @@ fn interface(s: &Workspace) -> El {
         ),
         section(
             "Closing",
-            [card([select_row(
+            [card([select_row_with_notes(
                 "close-confirm",
                 "Ask before closing",
                 "Panes, tabs, sessions and floating layers.",
-                &["Always", "If a program is running", "Never"],
+                &["Always", "If a program is in front", "Never"],
+                &[
+                    None,
+                    Some("Background and suspended jobs are not detected."),
+                    Some("Closes without undo are permanent."),
+                ],
                 CLOSE_CONFIRMS
                     .iter()
                     .position(|c| *c == s.settings.interface.close_confirm)

@@ -82,6 +82,10 @@ pub struct StatusRecord {
 }
 
 impl StatusRecord {
+    pub(super) fn reports_running(&self) -> bool {
+        self.live && matches!(self.state, ProgramState::Working | ProgramState::Blocked)
+    }
+
     pub fn parse(value: &Value) -> Self {
         Self::parse_at(value, Instant::now(), SystemTime::now())
     }

@@ -814,11 +814,11 @@ fn the_confirmation_opens_on_keep_running_and_return_keeps_the_layer() {
 #[test]
 fn a_layer_close_follows_the_ask_before_closing_setting() {
     use rex_rune::settings::interface::CloseConfirm;
-    for (confirm, asks) in [
-        (CloseConfirm::Always, true),
-        // Both panes are at a prompt: nothing to lose, so AskIfRunning closes at once.
-        (CloseConfirm::AskIfRunning, false),
-        (CloseConfirm::Never, false),
+    for (confirm, busy, asks) in [
+        (CloseConfirm::Always, false, true),
+        (CloseConfirm::AskIfRunning, false, false),
+        (CloseConfirm::AskIfRunning, true, true),
+        (CloseConfirm::Never, true, false),
     ] {
         let (mut ws, rx) = floating_workspace(
             13,
@@ -832,31 +832,26 @@ fn a_layer_close_follows_the_ask_before_closing_setting() {
         for block in ["block:f", "block:g"] {
             super::close_confirm_tests::process(&mut ws, block, "zsh", None);
         }
+        if busy {
+            super::close_confirm_tests::process(&mut ws, "block:g", "zsh", Some("vim"));
+        }
         run(&mut ws, "pane.close_layer");
         assert_eq!(ws.panel.is_some(), asks, "{confirm:?}");
         let sent = requests(&rx);
         if asks {
             assert!(sent.is_empty(), "{confirm:?}: nothing closes unasked");
         } else {
-            assert_eq!(sent.len(), 1, "{confirm:?}: {sent:?}");
-            assert_eq!(sent[0].0, "session.close_layer");
+            assert_eq!(
+                sent,
+                [(
+                    "session.close_layer".into(),
+                    "s".into(),
+                    json!({"session_id":"s","layer_id":"group"}),
+                )],
+                "{confirm:?}: a layer close has no undo flag"
+            );
         }
     }
-
-    // A program in front in one of the layer's panes keeps the question.
-    let (mut ws, _rx) = floating_workspace(
-        13,
-        vec![
-            tiled(&["block:a"]),
-            layer("group", None, &["block:f", "block:g"]),
-        ],
-        "block:f",
-    );
-    ws.settings.interface.close_confirm = CloseConfirm::AskIfRunning;
-    super::close_confirm_tests::process(&mut ws, "block:f", "zsh", None);
-    super::close_confirm_tests::process(&mut ws, "block:g", "zsh", Some("vim"));
-    run(&mut ws, "pane.close_layer");
-    assert_eq!(ws.panel.as_ref().unwrap().title, "Close f +1?");
 }
 
 #[test]

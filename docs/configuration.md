@@ -94,11 +94,17 @@ these pages:
   **Ask before closing** applies to panes, tabs, sessions and floating layers.
   **Always** (the default, also accepted as `"always"`) keeps the existing
   confirmations, with an exception for verified-empty sessions. **If a program
-  is running** (`"ask_if_running"`) skips the question only when existing Rex
-  process reports show each affected terminal's own shell in the foreground.
-  Closing an idle session also verifies that there are no detached blocks.
-  **Never** (`"never"`) skips the question for these explicit closes. An
-  unrecognized saved value uses the default. The preference is local.
+  is in front** (`"ask_if_running"`) skips the question only when existing Rex
+  process reports show each affected terminal's own shell in the foreground
+  and no pane has a live **Working** or **Needs you** report. The foreground
+  check cannot detect background or suspended jobs. An explicit session close
+  with apparently idle tabs also makes one bounded `session.list_blocks` read
+  to check for detached blocks before skipping the question.
+  **Never** (`"never"`) skips the question for directly requested closes of
+  known targets. Closes without undo are permanent, including floating-layer
+  closes and closes on Rex API revisions before 20. A returned server action,
+  an uncached tab, or a split with missing focus information cannot use the
+  no-prompt preference. An unrecognized saved value uses the default.
 - **Terminal**: font picker, style, size, Advanced font settings and ordered
   fallbacks, pane padding, theme, cursor, selection, sequence hints, each host's
   default shell and generated titles.

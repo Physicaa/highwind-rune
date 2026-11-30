@@ -282,8 +282,16 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
             .options
             .iter()
             .map(|option| row_text_width(option))
+            .chain(
+                choice
+                    .notes
+                    .iter()
+                    .flatten()
+                    .map(|note| rune::text::measure(note, &[], ui(11.), None).0),
+            )
             .fold(0., f32::max);
-        (widest.ceil() + LIST_ROW_CHROME + LIST_LABEL_ROOM).clamp(220., 340.)
+        let max_width = if choice.notes.is_empty() { 340. } else { 380. };
+        (widest.ceil() + LIST_ROW_CHROME + LIST_LABEL_ROOM).clamp(220., max_width)
     } else if pane || matches!(panel.kind, PanelKind::ShortcutMenu) {
         280.
     } else if sessions || matches!(panel.kind, PanelKind::SshAgents) {
@@ -407,6 +415,17 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
     let mut section = None;
     let grouped = s.query().is_empty();
     for (i, entry) in entries.iter().enumerate() {
+        let subtitle = match &panel.kind {
+            PanelKind::Choice(choice) => choice.notes.get(i).copied().flatten(),
+            _ => None,
+        };
+        let height = if entry.footer {
+            28.
+        } else if subtitle.is_some() {
+            40.
+        } else {
+            row_height
+        };
         let key = entry.group_key.as_ref().unwrap_or(&entry.group);
         if !entry.footer && *key != group_key {
             section = None;
@@ -519,7 +538,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                         }
                         _ => None,
                     },
-                    subtitle: None,
+                    subtitle,
                     label: &entry.label,
                     detail: &entry.detail,
                     detail_max_w: match &entry.action {
@@ -531,7 +550,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                     },
                     tone: entry.tone,
                     keys: &entry.keys,
-                    height: if entry.footer { 28. } else { row_height },
+                    height,
                     // The Add host list marks an added machine with its chip instead.
                     check: (sessions || checks || (entry.current && !discover))
                         .then_some(entry.current),
@@ -565,7 +584,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
         if entry.footer {
             footer = footer.child(r);
         } else {
-            let h = row_height + 1.;
+            let h = height + 1.;
             spans.push((
                 y,
                 y + h,

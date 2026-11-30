@@ -651,13 +651,25 @@ impl HostModel {
         self.window()?.focused_block_id.as_deref()
     }
 
-    /// Positive evidence only; a missing or incomplete process report keeps the prompt.
-    pub fn at_own_shell(&self, block: &str) -> bool {
+    /// Closing without asking requires the terminal's own shell and no live busy report.
+    pub fn pane_is_idle(&self, block: &str) -> bool {
         self.connected
             && self
                 .places
                 .get(block)
                 .is_some_and(titles::Place::at_own_shell)
+            && !self.activity.get(block).is_some_and(|records| {
+                records
+                    .values()
+                    .any(activity::StatusRecord::reports_running)
+            })
+    }
+
+    /// A report a layout cut discarded cannot leave old foreground evidence trusted.
+    pub fn invalidate_close_evidence(&mut self, block: &str) {
+        if let Some(place) = self.places.get_mut(block) {
+            place.forget_foreground_shell();
+        }
     }
 }
 
@@ -1092,6 +1104,26 @@ impl ControlState {
             floor = floor.max(self.view_seq.get(id).copied().unwrap_or(0));
         }
         event.seq > floor
+    }
+
+    fn includes_live_event(&self, shared: &Shared, event: &rexrs::Event) -> bool {
+        if self.includes(event) {
+            return true;
+        }
+        // A newer layout can suppress metadata, but it cannot prove that a terminal
+        // is still idle. Discard the event without letting it authorize a close.
+        if event.seq > self.bootstrap_seq
+            && event.name == "block_event"
+            && let Some((block, change)) = activity::parse_block_event(&event.payload)
+            && match change {
+                BlockEvent::Process { .. } => true,
+                BlockEvent::StatusChanged { record, .. } => record.reports_running(),
+                _ => false,
+            }
+        {
+            shared.update(|m| m.invalidate_close_evidence(&block));
+        }
+        false
     }
 }
 
@@ -2043,7 +2075,7 @@ async fn handle_event(
             _ => {}
         }
     }
-    if !state.includes(&event) {
+    if !state.includes_live_event(shared, &event) {
         return Ok(());
     }
     match event.name.as_str() {
@@ -2117,9 +2149,7 @@ async fn handle_event(
                     }
                     shared.update(|m| {
                         for block in &forget {
-                            if let Some(place) = m.places.get_mut(block) {
-                                place.forget_foreground_shell();
-                            }
+                            m.invalidate_close_evidence(block);
                         }
                     });
                     if should_refresh {

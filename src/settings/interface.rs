@@ -28,7 +28,7 @@ pub enum TabIconColor {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CloseConfirm {
-    /// Ask unless every affected terminal is known to be at its own shell.
+    /// Ask unless all affected terminals are at their own shells without live busy status.
     AskIfRunning,
     Never,
     /// Keep the existing confirmation, including the verified-empty session exception.

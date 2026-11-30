@@ -510,6 +510,18 @@ pub fn select_row(
     current: usize,
     apply: fn(&mut Workspace, usize, &mut Tx),
 ) -> El {
+    select_row_with_notes(key, label, detail, options, &[], current, apply)
+}
+
+pub fn select_row_with_notes(
+    key: &str,
+    label: &str,
+    detail: &str,
+    options: &[&str],
+    notes: &'static [Option<&'static str>],
+    current: usize,
+    apply: fn(&mut Workspace, usize, &mut Tx),
+) -> El {
     let (control, title) = (key.to_owned(), label.to_owned());
     let list: Vec<String> = options.iter().map(|o| (*o).to_owned()).collect();
     let press = move |s: &mut Workspace, _: &mut Tx| {
@@ -519,6 +531,7 @@ pub fn select_row(
             Choice {
                 options: list.clone(),
                 current: Some(current),
+                notes,
                 apply,
             },
         )

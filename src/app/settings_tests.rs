@@ -418,7 +418,13 @@ fn close_confirmation_settings_draw() {
         .filter(|e| e.path.contains("menu-surface"))
         .filter_map(|e| e.text.map(|text| (text, e.text_cut)))
         .collect();
-    for label in ["Always", "If a program is running", "Never"] {
+    for label in [
+        "Always",
+        "If a program is in front",
+        "Background and suspended jobs are not detected.",
+        "Never",
+        "Closes without undo are permanent.",
+    ] {
         assert!(
             options.iter().any(|(t, cut)| t == label && !cut),
             "{options:?}"
@@ -436,6 +442,7 @@ fn a_choice_without_settings_behind_it_closes_and_ignores_a_stale_index() {
     let choice = || crate::app::panel::Choice {
         options: vec!["a".into(), "b".into()],
         current: Some(1),
+        notes: &[],
         apply,
     };
     ws.open_choice("nowhere", "Letters", choice());

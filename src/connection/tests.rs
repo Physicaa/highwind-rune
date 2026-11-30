@@ -1339,6 +1339,66 @@ async fn refreshing_sessions_reads_the_list_and_selected_layout_then_sweeps_new_
 }
 
 #[test]
+fn a_layout_reply_overtaking_live_metadata_revokes_idle_close_evidence() {
+    let (wake, _notifications) = flume::bounded(1);
+    let shared = Shared {
+        model: Arc::new(Mutex::new(HostModel {
+            connected: true,
+            ..Default::default()
+        })),
+        wake: title_wake::HostWake::new(wake),
+    };
+    let mut state = ControlState {
+        bootstrap_seq: 10,
+        ..Default::default()
+    };
+    let shell = json!({"pid":1, "name":"bash"});
+    for (name, payload) in [
+        (
+            "process_changed",
+            json!({"foreground":{"pid":7,"name":"vim"}, "ancestors":[shell]}),
+        ),
+        (
+            "program_status_changed",
+            json!({"id":"job","record":{"state":"working"}}),
+        ),
+    ] {
+        let block = "block:close";
+        shared.update(|m| {
+            m.apply_block_event(
+                SESSION,
+                block.into(),
+                activity::parse_process(&json!({"child":shell,"foreground":shell})),
+            );
+        });
+        assert!(shared.model.lock().unwrap().pane_is_idle(block));
+        let event = rexrs::Event {
+            seq: 19,
+            name: "block_event".into(),
+            session_id: Some(SESSION.into()),
+            payload: json!({"creator_name":activity::TERMINAL, "block_id":block, "name":name,
+                "payload":payload}),
+        };
+        state.view_seq.remove(SESSION);
+        assert!(
+            state.includes(&event),
+            "the event arrives while a view read is in flight"
+        );
+        state.view_seq.insert(SESSION.into(), 20);
+        assert!(
+            !state.includes_live_event(&shared, &event),
+            "the layout reply wins"
+        );
+        let model = shared.model.lock().unwrap();
+        assert_eq!(model.programs.get(block).map(String::as_str), Some("bash"));
+        assert!(
+            !model.pane_is_idle(block),
+            "the view must not authorize a silent close"
+        );
+    }
+}
+
+#[test]
 fn clipboard_events_are_not_replaced_by_a_view_snapshot() {
     let state = ControlState {
         bootstrap_seq: 10,

@@ -4,6 +4,8 @@ use super::*;
 use crate::app::{panel::PanelKind, tabs::TabAction};
 use rex_rune::connection::{
     HumanClose,
+    actions::Queued,
+    activity::{BlockEvent, ProgramState, StatusRecord},
     session_close::{Blocks, Reply},
 };
 use rex_rune::settings::interface::CloseConfirm;
@@ -142,11 +144,11 @@ fn partial_process_reports_and_programs_are_not_idle_shells() {
     };
     apply(model, json!({"foreground": shell}));
     assert!(
-        !model.at_own_shell("block:a1"),
+        !model.pane_is_idle("block:a1"),
         "own shell was never identified"
     );
     apply(model, json!({"child": shell, "foreground": shell}));
-    assert!(model.at_own_shell("block:a1"));
+    assert!(model.pane_is_idle("block:a1"));
     for payload in [
         json!({"foreground": {"name": "bash"}, "ancestors": [shell]}),
         json!({"foreground": {"pid": 7}, "ancestors": [shell]}),
@@ -155,7 +157,7 @@ fn partial_process_reports_and_programs_are_not_idle_shells() {
         json!({"foreground": {"pid": 3, "name": "claude"}}),
     ] {
         apply(model, payload);
-        assert!(!model.at_own_shell("block:a1"));
+        assert!(!model.pane_is_idle("block:a1"));
     }
     apply(
         model,
@@ -163,12 +165,12 @@ fn partial_process_reports_and_programs_are_not_idle_shells() {
     );
     apply(model, json!({"foreground": shell}));
     assert!(
-        model.at_own_shell("block:a1"),
+        model.pane_is_idle("block:a1"),
         "return to a previously identified shell"
     );
     model.connected = false;
     assert!(
-        !model.at_own_shell("block:a1"),
+        !model.pane_is_idle("block:a1"),
         "offline cache is insufficient"
     );
 }
@@ -308,17 +310,25 @@ fn conditional_session_close_requires_inventory_and_current_idle_shells() {
 }
 
 #[test]
-fn close_window_without_a_cached_tab_keeps_its_session_scope() {
-    let (mut ws, rx) = two_tabs();
-    ws.settings.interface.close_confirm = CloseConfirm::Never;
-    ws.perform(
-        Intent::CloseWindow("uncached".into()),
-        &mut rune::Tx::default(),
-    );
-    assert!(matches!(rx.try_recv(),
-        Ok(HostCommand::Close {kind: HumanClose::Tab, payload, ..})
-            if payload == json!({"session_id":"s", "window_id":"uncached"})
-    ));
+fn a_tab_without_a_cached_view_asks_in_every_mode() {
+    for mode in [
+        CloseConfirm::Always,
+        CloseConfirm::AskIfRunning,
+        CloseConfirm::Never,
+    ] {
+        let (mut ws, rx) = two_tabs();
+        ws.settings.interface.close_confirm = mode;
+        ws.perform(
+            Intent::CloseWindow("uncached".into()),
+            &mut rune::Tx::default(),
+        );
+        assert!(matches!(
+            &ws.panel.as_ref().unwrap().kind,
+            PanelKind::Confirm { method, payload, .. }
+                if method == "session.close_window" && payload == &json!({"window_id":"uncached"})
+        ));
+        assert!(rx.is_empty());
+    }
 }
 
 #[test]
@@ -333,48 +343,259 @@ fn unknown_pane_in_a_partially_described_tab_still_asks() {
 }
 
 #[test]
-fn close_other_panes_dismisses_commands_and_leaves_the_focused_program_alone() {
-    let (mut ws, rx) = two_tabs();
-    let mut tx = rune::Tx::default();
-    all_at_prompts(&mut ws);
-    process(&mut ws, "block:a1", "zsh", Some("vim"));
-    ws.settings.interface.close_confirm = CloseConfirm::AskIfRunning;
-    ws.picker(false);
-    ws.perform(
-        Intent::ClientAction("pane.close_others", Value::Null),
-        &mut tx,
-    );
-    assert!(ws.panel.is_none());
-    assert!(matches!(rx.try_recv(),
-        Ok(HostCommand::Close {kind: HumanClose::Pane, payload, ..})
-            if payload == json!({"session_id":"s", "block_id":"block:a2"})
-    ));
-    assert!(rx.is_empty());
+fn close_others_only_considers_and_sends_the_targets_that_would_close() {
+    for (mode, busy, asks) in [
+        (CloseConfirm::Always, false, true),
+        (CloseConfirm::Never, true, false),
+        (CloseConfirm::AskIfRunning, false, false),
+        (CloseConfirm::AskIfRunning, true, true),
+    ] {
+        for (tabs, method, field, id, block) in [
+            (false, "block.close", "block_id", "block:a2", "block:a2"),
+            (true, "session.close_window", "window_id", "b", "block:b1"),
+        ] {
+            let (mut ws, rx) = two_tabs();
+            all_at_prompts(&mut ws);
+            process(&mut ws, "block:a1", "zsh", Some("vim"));
+            if busy {
+                process(&mut ws, block, "zsh", Some("npm"));
+            }
+            ws.settings.interface.close_confirm = mode;
+            let mut tx = rune::Tx::default();
+            if tabs {
+                ws.perform(
+                    Intent::Window(ws.current_tab("a").unwrap(), TabAction::CloseOthers),
+                    &mut tx,
+                );
+            } else {
+                ws.picker(false);
+                ws.perform(
+                    Intent::ClientAction("pane.close_others", Value::Null),
+                    &mut tx,
+                );
+            }
+            let sent = requests(&rx);
+            if asks {
+                assert!(
+                    matches!(&ws.panel.as_ref().unwrap().kind,
+                        PanelKind::Confirm { method: actual, .. } if actual == method),
+                    "{mode:?} {method}"
+                );
+                assert!(sent.is_empty());
+            } else {
+                assert!(ws.panel.is_none(), "{mode:?} {method}");
+                assert_eq!(
+                    sent,
+                    [(
+                        method.into(),
+                        "s".into(),
+                        json!({"session_id":"s", field: id})
+                    )]
+                );
+            }
+        }
+    }
 }
 
 #[test]
-fn only_the_tabs_being_closed_decide_about_close_other_tabs() {
-    let (mut ws, _rx) = two_tabs();
-    all_at_prompts(&mut ws);
-    ws.settings.interface.close_confirm = CloseConfirm::AskIfRunning;
-    process(&mut ws, "block:a1", "zsh", Some("vim"));
-    // Close other tabs from tab "a": tab "b" is idle, so nothing asks.
-    let target = ws.current_tab("a").expect("a tab");
-    ws.perform(
-        Intent::Window(target, TabAction::CloseOthers),
-        &mut rune::Tx::default(),
-    );
-    assert!(ws.panel.is_none(), "the other tab runs nothing");
+fn close_shortcut_uses_the_preference_only_for_an_unambiguous_target() {
+    use CloseConfirm::{AskIfRunning, Never};
+    let focused = Some("block:a1");
+    let other_tab = Some("block:b1");
+    for (tab, focus, mode, busy, asks) in [
+        ("a", focused, Never, true, false),
+        ("a", focused, AskIfRunning, false, false),
+        ("a", focused, AskIfRunning, true, true),
+        ("a", None, Never, false, true),
+        ("a", None, AskIfRunning, false, true),
+        ("a", other_tab, Never, true, true),
+        ("b", other_tab, Never, true, false),
+        ("b", other_tab, AskIfRunning, false, false),
+    ] {
+        let (method, field, id) = if tab == "a" && focus == focused {
+            ("block.close", "block_id", "block:a1")
+        } else {
+            ("session.close_window", "window_id", tab)
+        };
+        let (mut ws, rx) = two_tabs();
+        all_at_prompts(&mut ws);
+        if busy {
+            process(
+                &mut ws,
+                if tab == "a" { "block:a1" } else { "block:b1" },
+                "zsh",
+                Some("vim"),
+            );
+        }
+        ws.settings.interface.close_confirm = mode;
+        let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+        view.active_window_id = Some(tab.into());
+        let window = view
+            .windows
+            .iter_mut()
+            .find(|w| w.window_id.as_deref() == Some(tab))
+            .unwrap();
+        window.focused_block_id = focus.map(str::to_owned);
+        let mut rt = runtime(ws);
+        ctrl_shift(&mut rt, 'w');
+        let sent = requests(&rx);
+        if asks {
+            assert!(matches!(&rt.state.panel.as_ref().unwrap().kind,
+                PanelKind::Confirm { method: actual, payload, .. }
+                    if actual == method && payload[field] == id));
+            assert!(sent.is_empty());
+        } else {
+            assert!(rt.state.panel.is_none());
+            assert_eq!(
+                sent,
+                [(
+                    method.into(),
+                    "s".into(),
+                    json!({"session_id":"s", field: id})
+                )]
+            );
+        }
+    }
+}
 
-    // With a program in "b", the question comes back.
-    let (mut ws, _rx) = two_tabs();
+#[test]
+fn a_suspended_job_without_live_activity_cannot_be_seen_at_the_shell() {
+    let (mut ws, rx) = two_tabs();
+    process(&mut ws, "block:b1", "zsh", Some("vim"));
+    // After Ctrl-Z Rex reports the shell in front. Its process reports have no job table.
+    process(&mut ws, "block:b1", "zsh", None);
+    ws.settings.interface.close_confirm = CloseConfirm::AskIfRunning;
+    close_tab(&mut ws, "b");
+    assert!(ws.panel.is_none());
+    assert_eq!(
+        requests(&rx),
+        [(
+            "session.close_window".into(),
+            "s".into(),
+            json!({"session_id":"s", "window_id":"b"})
+        )]
+    );
+}
+
+#[test]
+fn live_working_and_needs_you_reports_keep_the_prompt_at_a_shell() {
+    for (state, live, asks) in [
+        (ProgramState::Working, true, true),
+        (ProgramState::Blocked, true, true),
+        (ProgramState::Working, false, false),
+        (ProgramState::Done, true, false),
+    ] {
+        let (mut ws, rx) = two_tabs();
+        all_at_prompts(&mut ws);
+        ws.settings.interface.close_confirm = CloseConfirm::AskIfRunning;
+        ws.hosts[0].model.apply_block_event(
+            "s",
+            "block:b1".into(),
+            BlockEvent::StatusChanged {
+                id: "job".into(),
+                record: StatusRecord {
+                    live,
+                    state,
+                    ..Default::default()
+                },
+            },
+        );
+        close_tab(&mut ws, "b");
+        assert_eq!(ws.panel.is_some(), asks, "{state:?} live={live}");
+        assert_eq!(requests(&rx).len(), usize::from(!asks));
+    }
+}
+
+#[test]
+fn losing_close_evidence_after_a_newer_layout_prevents_sending_the_close() {
+    let (mut ws, rx) = two_tabs();
     all_at_prompts(&mut ws);
     ws.settings.interface.close_confirm = CloseConfirm::AskIfRunning;
-    process(&mut ws, "block:b1", "zsh", Some("npm"));
-    let target = ws.current_tab("a").expect("a tab");
-    ws.perform(
-        Intent::Window(target, TabAction::CloseOthers),
-        &mut rune::Tx::default(),
-    );
-    assert_eq!(ws.panel.as_ref().unwrap().title, "Close the other tab?");
+    let mut refreshed = ws.hosts[0].model.clone();
+    refreshed.views.get_mut("s").unwrap().revision += 1;
+    refreshed.invalidate_close_evidence("block:b1");
+    *ws.hosts[0].connection.model.lock().unwrap() = refreshed;
+    ws.sync(0, &mut rune::Tx::default());
+    close_tab(&mut ws, "b");
+    assert!(ws.panel.is_some());
+    assert!(requests(&rx).is_empty());
+}
+
+#[test]
+fn a_close_returned_after_focus_moves_requires_confirmation_under_never() {
+    for (action, method, field, target) in [
+        ("client.close", "block.close", "block_id", json!("block:a2")),
+        ("pane.close", "block.close", "block_id", json!("block:a2")),
+        (
+            "pane.close_others",
+            "block.close",
+            "block_ids",
+            json!(["block:a1"]),
+        ),
+        (
+            "client.tab.close",
+            "session.close_window",
+            "window_id",
+            json!("a"),
+        ),
+        (
+            "client.tab.close_others",
+            "session.close_window",
+            "window_ids",
+            json!(["b"]),
+        ),
+        (
+            "pane.close_layer",
+            "session.close_layer",
+            "layer_id",
+            json!("floating"),
+        ),
+    ] {
+        let (mut ws, rx) = two_tabs();
+        ws.settings.interface.close_confirm = CloseConfirm::Never;
+        assert_eq!(ws.focused_block().as_deref(), Some("block:a1"));
+        let mut next = ws.hosts[0].model.clone();
+        next.protocol.api_revision = Some(27);
+        let window = &mut next.views.get_mut("s").unwrap().windows[0];
+        let block = window.layers[0].blocks.pop().unwrap();
+        window.layers.push(
+            serde_json::from_value(json!({
+                "layer_id": "floating", "kind": "floating", "blocks": [block],
+            }))
+            .unwrap(),
+        );
+        window.focused_block_id = Some("block:a2".into());
+        next.client_actions.push(Queued {
+            session: Some("s".into()),
+            block: Some("block:a1".into()),
+            generation: ws.keymap_generation,
+            action: rexrs::api::client::ClientAction {
+                action: action.into(),
+                args: None,
+            },
+        });
+        *ws.hosts[0].connection.model.lock().unwrap() = next;
+        let mut tx = rune::Tx::default();
+        ws.sync(0, &mut tx);
+        assert_eq!(ws.focused_block().as_deref(), Some("block:a2"));
+        assert!(
+            matches!(&ws.panel.as_ref().unwrap().kind,
+            PanelKind::Confirm { method: actual, payload, .. }
+                if actual == method && payload[field] == target),
+            "{action}"
+        );
+        assert!(requests(&rx).is_empty(), "{action}");
+
+        ws.cancel_panel(&mut tx);
+        ws.perform(Intent::ClientAction("client.close", Value::Null), &mut tx);
+        assert!(ws.panel.is_none(), "direct input still honors Never");
+        assert_eq!(
+            requests(&rx),
+            [(
+                "block.close".into(),
+                "s".into(),
+                json!({"session_id":"s", "block_id":"block:a2"})
+            )]
+        );
+    }
 }

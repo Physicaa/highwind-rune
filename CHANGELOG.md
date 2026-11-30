@@ -4,7 +4,7 @@
 
 ### Added
 
-- **Choose when closing asks first (#216).** Settings → Interface → **Ask before closing** offers **Always**, **If a program is running**, and **Never** for tabs, panes, sessions and floating layers. The default keeps existing confirmations and the verified-empty session exception. The conditional choice skips the prompt only when Rex Rune can identify the affected terminals' own shells in the foreground. Thanks to @adrienlemasle.
+- **Choose when closing asks first (#216).** Settings → Interface → **Ask before closing** offers **Always**, **If a program is in front**, and **Never** for tabs, panes, sessions and floating layers. The default keeps existing confirmations and the verified-empty session exception. The conditional choice uses foreground process reports and live Working or Needs you status; unreported background and suspended jobs are not detected. Never applies to direct closes of known targets, and closes without undo are permanent. Thanks to @adrienlemasle.
 
 ## 0.15.0 - 2026-11-29
 

@@ -43,7 +43,7 @@ client, launcher and icons, never the `rex` server.
 - **Tab management.** Rename, mute, reorder in server order, close other tabs or
   fill the toolbar; optional generated program and directory titles.
 - **Close confirmations.** Settings → Interface → **Ask before closing** offers
-  **Always**, **If a program is running**, and **Never** for panes, tabs, sessions
+  **Always**, **If a program is in front**, and **Never** for panes, tabs, sessions
   and floating layers. The default keeps the existing confirmations and the
   verified-empty session exception.
 - **Panes.** Splits right, left, down, up or best fit; resize, balance, move to a

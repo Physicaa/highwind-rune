@@ -74,6 +74,7 @@ pub struct Workspace {
     pub images: Option<rune::ImageCache>,
     pub options: Options,
     pub settings: Settings,
+    pub(super) force_close_confirmation: bool,
     pub settings_path: PathBuf,
     /// Tests: the private folder this window's settings file lives in, removed with the
     /// window. A relaunch on the same path borrows the first window's folder and owns none.
@@ -392,6 +393,7 @@ impl Workspace {
             #[cfg(test)]
             opened_links: Vec::new(),
             last_tab: (None, 0, false, 0),
+            force_close_confirmation: false,
             reveal_tab_again: false,
             tab_strip: TabStrip::default(),
             tab_pos: rune::Live::new([0.; 2]),
@@ -885,12 +887,16 @@ impl Workspace {
                 );
                 continue;
             }
-            super::actions::run(
-                self,
-                &queued.action.action,
-                queued.action.args.as_ref().unwrap_or(&Value::Null),
-                tx,
-            );
+            // Returned actions are not client.perform. They may still offer a close
+            // confirmation, but only a direct local action can use the no-prompt preference.
+            self.with_close_confirmation(|s| {
+                super::actions::run(
+                    s,
+                    &queued.action.action,
+                    queued.action.args.as_ref().unwrap_or(&Value::Null),
+                    tx,
+                );
+            });
         }
         if let Some(copy) = clipboard
             && self.window_focused
@@ -1862,9 +1868,6 @@ impl Workspace {
             // A tab of the session on screen is named in its confirmation (`tabs.rs`).
             Intent::CloseWindow(id) => match self.current_tab(&id) {
                 Some(target) => self.tab_action(target, super::tabs::TabAction::Close, tx),
-                None if self.settings.interface.close_confirm == CloseConfirm::Never => {
-                    self.close_uncached_tab(&id, tx);
-                }
                 None => self.confirm(
                     "Close this tab?",
                     "session.close_window",
@@ -2025,7 +2028,7 @@ impl Workspace {
     }
 
     /// Ctrl Shift W: closes the focused pane of a split tab, or the tab when it has one pane.
-    /// Both ask first.
+    /// A split without a valid focused pane can only offer an explicit tab confirmation.
     pub fn close_focused(&mut self, tx: &mut Tx) {
         let Some(window) = self.model().window() else {
             return;
@@ -2033,10 +2036,16 @@ impl Workspace {
         let panes = window.layers.iter().flat_map(|l| &l.blocks).count();
         let id = window.window_id.clone();
         if panes > 1
-            && let Some(target) = self.focused_block().and_then(|b| self.target(&b))
+            && let Some(block) = window.focused_block_id.as_deref()
+            && Self::window_blocks(window).flatten().any(|id| id == block)
+            && let Some(target) = self.target(block)
         {
             self.perform(Intent::Pane(target, PaneAction::Close), tx);
         } else if let Some(id) = id {
+            if panes > 1 {
+                self.with_close_confirmation(|s| s.perform(Intent::CloseWindow(id), tx));
+                return;
+            }
             self.perform(Intent::CloseWindow(id), tx);
         }
     }
@@ -2206,7 +2215,7 @@ impl Workspace {
         if host.session_close_checks.contains(&target.session) {
             return;
         }
-        let mode = self.settings.interface.close_confirm;
+        let mode = self.close_confirmation_mode();
         if mode == CloseConfirm::Never {
             self.close_panel(tx);
             self.send(
@@ -2413,7 +2422,7 @@ impl Workspace {
                 self.panel.as_mut().unwrap().target = Some(target);
             }
             PaneAction::Close => {
-                if !self.ask_before_closing(|| self.at_own_shell(target.host, &target.block)) {
+                if !self.ask_before_closing(|| self.pane_is_idle(target.host, &target.block)) {
                     self.close_panel(tx);
                     self.send(
                         target.host,
