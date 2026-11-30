@@ -2121,7 +2121,8 @@ mod tests {
         }
 
         const SCALE: f32 = 1.5;
-        const CELL_PX: f32 = 9. * SCALE;
+        const CELL_PT: f32 = 9.;
+        const CELL_PX: f32 = CELL_PT * SCALE;
         const SCANNER: u32 = 0xff0000;
         const LABEL: u32 = 0x00ff00;
         fn scanner_view(term: &Term, _: &mut Cx<Term>) -> El {
@@ -2197,20 +2198,37 @@ mod tests {
             xs
         };
         let assert_scanner = |rt: &Runtime<Term>, scanner: &str| {
+            let cells: Vec<_> = rt
+                .elements()
+                .into_iter()
+                .filter_map(|e| match e.text.as_deref() {
+                    Some("■") => Some(('■', e.rect[0])),
+                    Some("⬝") => Some(('⬝', e.rect[0])),
+                    _ => None,
+                })
+                .collect();
+            let expected: Vec<_> = scanner
+                .chars()
+                .enumerate()
+                .map(|(col, glyph)| (glyph, col as f32 * CELL_PT))
+                .collect();
+            assert_eq!(
+                cells, expected,
+                "scanner glyphs start at exact cell origins"
+            );
+
             let xs = glyph_x(rt, SCANNER);
             assert_eq!(
                 xs.len(),
                 8,
                 "all eight scanner glyphs paint: {scanner}, x {xs:?}"
             );
-            for (col, (x, glyph)) in xs.into_iter().zip(scanner.chars()).enumerate() {
-                // The padded glyph masks start near the cell's edge, with the
-                // fixture's larger square bearing placing its mask 2 px farther in.
-                let mask_inset = if glyph == '■' { 2. } else { 0. };
-                let expected = col as f32 * CELL_PX + mask_inset;
+            for (col, x) in xs.into_iter().enumerate() {
+                // Quad bounds include the rasterizer's bearings, padding and pixel rounding.
+                let origin = col as f32 * CELL_PX;
                 assert!(
-                    (x - expected).abs() <= 1.,
-                    "{scanner}: {glyph} at {x}, expected {expected}"
+                    (x - origin).abs() < CELL_PX / 2.,
+                    "{scanner}: glyph at {x} paints away from column {col} (x={origin})"
                 );
             }
         };
