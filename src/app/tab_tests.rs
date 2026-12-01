@@ -674,6 +674,40 @@ fn window_id(ws: &Workspace, index: usize) -> String {
 }
 
 #[test]
+fn the_rename_form_opens_with_the_tabs_whole_name_selected() {
+    let (ws, rx) = three_tabs("a");
+    let mut rt = runtime(ws);
+    secondary_click(&mut rt, "tab:b");
+    choose(&mut rt, "Rename tab…");
+    // Settle a few frames: the runtime syncs the field's focus each commit, and the selection
+    // must survive that.
+    for _ in 0..4 {
+        rt.frame(1. / 60.);
+    }
+    let name = rt.state.panel.as_ref().expect("the rename form").inputs[0].clone();
+    assert_eq!(name.text, "two");
+    assert_eq!(
+        (name.anchor, name.focus),
+        (0, 3),
+        "the whole name is selected, so typing replaces it"
+    );
+
+    // The first key typed replaces the name rather than appending to it.
+    press(&mut rt, Key::Text("x".into()));
+    let edited = rt.state.panel.as_ref().unwrap().inputs[0].clone();
+    assert_eq!(edited.text, "x", "typing over the selection replaces it");
+    assert_eq!((edited.anchor, edited.focus), (1, 1), "the caret follows");
+
+    click(&mut rt, "save-form");
+    let sent = requests(&rx);
+    assert_eq!(
+        sent[0].2,
+        json!({"session_id":"s","window_id":"b","label":"x"})
+    );
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
 fn sidebar_tab_rows_open_the_same_menu_for_their_own_session() {
     let (ws, rx) = sidebar_tabs_workspace();
     let mut rt = runtime(ws);

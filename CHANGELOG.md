@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Rename tab… starts from the tab's name (#222):** The rename form opens with the current name selected, so typing replaces it and clicking into the field still places a caret. Thanks to @adrienlemasle for the request and the implementation.
+
 ## 0.15.1 - 2026-12-01
 
 Terminal text stays aligned beside animations (#214), and Settings adds a choice to skip confirmation for direct closes (#216).

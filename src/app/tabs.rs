@@ -469,7 +469,12 @@ impl Workspace {
                     "Rename tab",
                     &[("Tab name", "", &name)],
                 );
-                self.panel.as_mut().unwrap().tab = Some(target);
+                // The name the tab has now is what a person renames, so it starts selected:
+                // typing replaces it, and clicking into the field still places a caret.
+                let panel = self.panel.as_mut().unwrap();
+                let end = panel.inputs[0].text.len();
+                panel.inputs[0].set_selection(0, end);
+                panel.tab = Some(target);
             }
             TabAction::Mute => {
                 let muted = !self.tab_muted(target.host, &target.window);
