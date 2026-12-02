@@ -46,22 +46,23 @@ pub enum LaunchUrlError {
 /// The opener may wait for the browser, so reap it in the background.
 #[cfg(not(test))]
 pub fn launch_url(url: &url::Url) -> Result<(), LaunchUrlError> {
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::Mutex;
 
-    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static ACTIVE: Mutex<usize> = Mutex::new(0);
     struct Slot;
     impl Drop for Slot {
         fn drop(&mut self) {
-            ACTIVE.fetch_sub(1, Relaxed);
+            *ACTIVE.lock().expect("URL opener slots") -= 1;
         }
     }
 
     if !URL_SUPPORTED {
         return Err(LaunchUrlError::Io(std::io::ErrorKind::Unsupported.into()));
     }
-    ACTIVE
-        .fetch_update(Relaxed, Relaxed, reserve_url_slot)
-        .map_err(|_| LaunchUrlError::Busy)?;
+    {
+        let mut active = ACTIVE.lock().expect("URL opener slots");
+        *active = reserve_url_slot(*active).ok_or(LaunchUrlError::Busy)?;
+    }
     let slot = Slot;
     let (send, receive) = std::sync::mpsc::channel::<(std::process::Child, Slot)>();
     std::thread::Builder::new()
