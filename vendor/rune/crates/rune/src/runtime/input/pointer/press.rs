@@ -22,6 +22,7 @@ impl RuntimeCore {
             data: 0.0,
             clicks,
             cancelled: false,
+            escaped: false,
             rtl: n.flow == crate::el::Flow::Rtl,
             window: [x, y],
             screen: self.screen_at(x, y),
@@ -97,6 +98,7 @@ impl RuntimeCore {
         }
         self.sync_pointer_lock();
         let (x, y) = self.locked_point(x, y);
+        if !touch { self.interrupt_scroll_coast(None); }
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(crate::PointerButton::Primary);
         // A press ends a middle-click autoscroll, and does nothing else.
@@ -119,6 +121,7 @@ impl RuntimeCore {
             self.pointer.end_press_repeat();
             self.pointer.clear_press_clicks();
         }
+        let _ = self.cancel_app_drag_with(false);
         self.drop_drag_out_request();
         // A host that didn't act on the last press's request mustn't get it with this one.
         self.host.titlebar.action = None;
@@ -135,22 +138,22 @@ impl RuntimeCore {
         if !touch && target.and_then(|t| self.textbox_input(t)).is_none() {
             self.edit.clear_input_click();
         }
-        if let Some(i) = self.active_modal()
-            && target.is_none_or(|t| !self.allowed(t))
-        {
+        if let Some(i) = self.modal_blocking_point(x, y) {
             self.host.titlebar.other_press();
-            if !self.point_in_modal(i, x, y)
-                && self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.outside && m.dismiss.is_some())
-            {
+            if self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.outside && m.dismiss.is_some()) {
                 self.frame.queue.push(Action::Dismiss(self.tree.nodes[i].path.clone()));
             }
+            return false;
+        }
+        if target.is_none() && self.point_in_any_modal(x, y) {
+            self.host.titlebar.other_press();
             return false;
         }
         self.playground_pointer_down(app, x);
         if !touch {
             self.press_selection(target, x, y);
             // Inside a draggable row, dragging drags the row; clicks still select words and lines.
-            if target.is_some_and(|t| self.tree.nodes[t].handlers.on_drag.is_some() || self.tree.nodes[t].handlers.drag_out.is_some()) {
+            if target.is_some_and(|t| self.tree.nodes[t].handlers.on_drag.is_some() || self.tree.nodes[t].handlers.drag_out.is_some() || self.tree.nodes[t].handlers.app_drag.is_some()) {
                 self.select_step(selectable::phase::Event::Release);
             }
         }
@@ -202,7 +205,9 @@ impl RuntimeCore {
         let d = self.down_drag(ti, x, y, clicks);
         let path = n.path.clone();
         let drag_out = self.drags_out(n).then(|| n.handlers.drag_threshold.unwrap_or(crate::drag_out::DRAG_THRESHOLD));
-        let drag_handler = drag_out.is_none().then(|| n.handlers.on_drag.clone()).flatten();
+        let app_drag_threshold = (drag_out.is_none() && n.handlers.app_drag.is_some())
+            .then(|| n.handlers.drag_threshold.unwrap_or(crate::drag_out::DRAG_THRESHOLD));
+        let drag_handler = (drag_out.is_none() && app_drag_threshold.is_none()).then(|| n.handlers.on_drag.clone()).flatten();
         if drag_handler.is_some() {
             self.frame.queue.push(Action::Drag(path.clone(), d, crate::PointerButton::Primary));
         }
@@ -211,9 +216,12 @@ impl RuntimeCore {
             let point = self.pointer_event(ti, x, y);
             self.frame.queue.push(Action::Press(path.clone(), crate::PointerButton::Primary, false, Some(point)));
         }
-        let mut held = capture::Held::new(path, d, crate::PointerButton::Primary, (x, y), now, second, drag_out).on_link(link).pressed_on_down(on_down).drag_handler(drag_handler);
+        let mut held = capture::Held::new(path.clone(), d, crate::PointerButton::Primary, (x, y), now, second, drag_out).on_link(link).pressed_on_down(on_down).drag_handler(drag_handler);
         held.touch = touch;
         self.pointer.hold_press(held);
+        if let Some(threshold) = app_drag_threshold {
+            self.arm_app_drag(path, (x, y), threshold);
+        }
         true
     }
 
@@ -230,6 +238,10 @@ impl RuntimeCore {
         #[cfg(target_os = "linux")]
         self.primary_released();
         self.host.titlebar.release_primary();
+        if self.finish_app_drag_on_up(x, y) {
+            self.pointer.pos = Some((x, y));
+            return;
+        }
         if self.pointer.press.held().is_some_and(|h| h.button != crate::PointerButton::Primary) {
             self.pointer.pos = Some((x, y));
             return;

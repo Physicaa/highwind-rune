@@ -387,7 +387,7 @@ Three dependencies are vendored with small, documented patches and wired in
 through `[patch]` in [`Cargo.toml`](../Cargo.toml):
 
 - [`vendor/rune/`](../vendor/rune/README.md): just the `rune` crate from
-  `anomalyco/rune` at `8a40d595204b5cdf53dff8306b263856ecee5237` (MIT).
+  `anomalyco/rune` at `a3a375c81847042d1310409d5a563c3176d23728` (MIT).
   Upstream chooses Mailbox for frame-callback-paced Wayland surfaces. Rex keeps
   its top-level presentation override, `Tx::system_dark`, GSettings bus handling,
   3 pt native titlebar drag threshold and a read-only `Runtime::ime_purpose` for

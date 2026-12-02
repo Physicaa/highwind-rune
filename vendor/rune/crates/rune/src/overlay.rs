@@ -96,6 +96,7 @@ mod layer_configure;
 mod lifetime;
 pub(crate) mod options;
 pub(crate) mod sizing;
+pub(crate) mod wayland_layer;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/placement.rs"]
 mod placement;
@@ -103,7 +104,7 @@ mod placement;
 #[path = "overlay/pointer_inject.rs"]
 mod pointer_inject;
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
-pub(crate) use placement::monitor_at;
+pub(crate) use placement::{monitor_at, pointer_in_work_area};
 #[cfg(not(target_arch = "wasm32"))]
 use placement::{monitor, position};
 #[cfg(not(target_arch = "wasm32"))]
@@ -146,6 +147,8 @@ pub enum ScreenEdge {
     #[default]
     Top,
     Bottom,
+    Left,
+    Right,
 }
 
 pub struct OverlaySpec<T: 'static> {
@@ -196,6 +199,7 @@ pub(crate) trait PendingOverlay: AnyHost {
     fn connect(&mut self, wake: Waker, frame_wake: Waker, slot_wake: Waker, gpu: Rc<RefCell<Weak<Gpu>>>);
     fn inherit_font_smoothing(&mut self, mode: crate::FontSmoothing);
     fn inherit_wheel_glide(&mut self, on: bool);
+    fn inherit_wheel_curve(&mut self, curve: crate::WheelCurve);
     fn inherit_wheel_line(&mut self, points: Option<f32>);
     fn set_prewarm_effects(&mut self, effects: crate::PrewarmEffects);
     fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>);
@@ -203,6 +207,8 @@ pub(crate) trait PendingOverlay: AnyHost {
     fn font_smoothing(&self) -> crate::FontSmoothing;
     #[cfg(test)]
     fn wheel_glide(&self) -> bool;
+    #[cfg(test)]
+    fn wheel_curve(&self) -> crate::WheelCurve;
     #[cfg(test)]
     fn wheel_line(&self) -> Option<f32>;
     #[cfg(test)]
@@ -213,12 +219,12 @@ pub(crate) trait PendingOverlay: AnyHost {
 enum Backing {
     Window(Arc<Window>),
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    Layer(crate::platform::layer_shell::LayerSurface),
+    Layer(Box<crate::platform::layer_shell::LayerSurface>),
     /// Wayland without layer-shell: an X11 window on XWayland, for overlays that take no input
     /// or whose host opted in to pointer input there. Without that either, a Wayland toplevel
     /// (`Window`, `toplevel.rs`).
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    Xwayland(crate::platform::x11::xwayland::XwaylandSurface),
+    #[cfg(x11)]
+    Xwayland(Box<crate::platform::x11::xwayland::XwaylandSurface>),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -227,7 +233,9 @@ impl Backing {
         match self {
             Backing::Window(w) => Some(w),
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            Backing::Layer(_) | Backing::Xwayland(_) => None,
+            Backing::Layer(_) => None,
+            #[cfg(x11)]
+            Backing::Xwayland(_) => None,
         }
     }
 }
@@ -276,6 +284,8 @@ struct Live {
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     handover: Option<crate::platform::win32::dcomp_handover::Handover>,
     damage: crate::window::damage::Damage,
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    present_damage: Option<crate::window::damage::PresentDamage>,
     presented_once: bool,
     backing: Backing,
     scale: f32,
@@ -308,6 +318,8 @@ pub(in crate::overlay) struct OverlayCore {
     backdrop_tracker: crate::platform::win32::backdrop::BackdropTracker,
     shared: Arc<SharedCore>,
     clipboard: crate::clipboard::Client,
+    frame_capture: crate::frame::capture::CaptureClient,
+    pub(in crate::overlay) subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
     popup: crate::popup_menu::Presenter,
     /// The non-activating panel holding winit's view (macOS), kept with the window. Declared
     /// before the window so the view goes back to it first.
@@ -315,7 +327,7 @@ pub(in crate::overlay) struct OverlayCore {
     panel: Option<crate::platform::macos::Panel>,
     #[cfg(target_os = "windows")]
     native: Option<crate::platform::win32::OverlayWindow>,
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(x11)]
     x11: Option<crate::platform::x11::overlay::InputWindow>,
     /// Keeps this display's shared Wayland layer-shell globals alive across overlay hide/show
     /// cycles so hiding the last visible overlay does not re-create a `wl_registry` or re-bind
@@ -406,6 +418,8 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) wayland_resize: sizing::WaylandResize,
     /// Declarative content-sizing mode and optional `(min_size, max_size)` bounds.
     pub(in crate::overlay) sizing: sizing::SizingConfig,
+    /// Wayland layer-shell layer choice, exclusive zone, and full-edge spanning.
+    pub(in crate::overlay) wayland_layer: wayland_layer::WaylandLayerConfig,
     /// Whether this shown overlay currently holds the keyboard (for recreating a Wayland layer
     /// surface without dropping keyboard interactivity).
     pub(in crate::overlay) key_hold: keys::KeyHold,
@@ -413,6 +427,13 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) after_hidden: after_hidden::AfterHiddenState,
     /// In-flight non-blocking `OverlayHandle::activation_token` requests.
     pub(in crate::overlay) activation_tokens: requests::ActivationTokens,
+    /// Wayland layer-shell outside-press catcher namespace from `ConfiguredOverlay::outside`.
+    pub(in crate::overlay) outside_namespace: Option<String>,
+    /// Wayland surface role from `ConfiguredOverlay::wayland`.
+    pub(in crate::overlay) wayland_surface: crate::WaylandSurface,
+    /// Latest requested outside-press catcher area from `OverlayHandle::set_outside`.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(in crate::overlay) outside_area: Option<crate::OutsideArea>,
     /// Closed through `OverlayHandle::close`: `AnyHost::finished` reports true so the loop drops it.
     pub(in crate::overlay) closed: bool,
     /// Test hooks for Wayland frame callbacks, activation tokens, and headless window-backed drag assertions.
@@ -457,7 +478,9 @@ impl OverlayCore {
         rt.set_system_scroll_bars_state(crate::platform::scroll_bars::current());
         rt.wall_start = Some(crate::time::now());
         rt.host.native_overlay = true;
-        rt.set_os_drag(crate::drag_out::supported(false));
+        rt.set_subtree_capture_hosted(true);
+        rt.host.nonactivating_overlay = !options.keys.takes_keys();
+        rt.set_os_drag(crate::drag_out::supported_overlay());
         rt.set_pointer_lock_supported(false);
         rt.host.surface_stats = Some(meter.shared());
         OverlayCore {
@@ -478,6 +501,8 @@ impl OverlayCore {
             backdrop_tracker: Default::default(),
             shared,
             clipboard: Default::default(),
+            frame_capture: Default::default(),
+            subtree_readbacks: Default::default(),
             popup: Default::default(),
             surface: Default::default(),
             release: Release::new(release_after),
@@ -486,7 +511,7 @@ impl OverlayCore {
             panel: None,
             #[cfg(target_os = "windows")]
             native: None,
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            #[cfg(x11)]
             x11: None,
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             wayland_globals: None,
@@ -540,9 +565,13 @@ impl OverlayCore {
             pending_layer: layer_configure::PendingLayer::default(),
             wayland_resize: sizing::WaylandResize::Ready,
             sizing: sizing::SizingConfig::default(),
+            wayland_layer: wayland_layer::WaylandLayerConfig::default(),
             key_hold: keys::KeyHold::default(),
             after_hidden: after_hidden::AfterHiddenState::default(),
             activation_tokens: requests::ActivationTokens::default(),
+            outside_namespace: None,
+            wayland_surface: crate::WaylandSurface::Layer,
+            outside_area: None,
             closed: false,
             #[cfg(test)]
             layer_frame_pending: false,
@@ -561,6 +590,47 @@ impl OverlayCore {
             Availability::Available => 1,
             Availability::Unavailable => 2,
         }
+    }
+
+    /// Synchronizes `self.outside_area` to the live or pending Wayland layer surface while shown.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn sync_layer_outside(&mut self) {
+        if self.outside_namespace.is_none() {
+            return;
+        }
+        let area = self.presence.shown().then(|| self.outside_area.clone()).flatten();
+        let layer = match self.surface.live_mut() {
+            Some(Live { backing: Backing::Layer(layer), .. }) => Some(&mut **layer),
+            _ => self.pending_layer.layer_mut(),
+        };
+        if let Some(layer) = layer {
+            layer.set_outside(area);
+            let supported = layer.supports_outside();
+            crate::sync::lock_unpoisoned(&self.shared.native).1.outside = if supported {
+                OverlaySupport::Supported
+            } else {
+                OverlaySupport::Unsupported
+            };
+        }
+    }
+
+    /// Delivers a caught outside press to `ConfiguredOverlay::outside`'s callback.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(super) fn deliver_outside_press(&mut self, app: &mut dyn OverlayApp, button: crate::PointerButton) {
+        if !app.notify_outside_press(button) {
+            return;
+        }
+        let close = matches!(app.rt_mut().shell_request.take(), Some(crate::el::Shell::Close));
+        self.clipboard.flush_core(app.rt_mut());
+        self.open_popup(app);
+        app.rt_mut().schedule_pending_wakes();
+        self.take_window_requests(app.rt_mut());
+        if close {
+            self.hide(app);
+            return;
+        }
+        self.dirty = true;
+        self.release_frame_hold();
     }
 
     /// Silent availability store (used on `Drop` so dropping never invokes user callbacks).
@@ -649,6 +719,7 @@ impl OverlayCore {
             let is_wayland_live = match &live.backing {
                 Backing::Layer(layer) => layer.is_live(),
                 Backing::Window(window) => toplevel::is_toplevel(window),
+                #[cfg(x11)]
                 Backing::Xwayland(_) => false,
             };
             if !is_wayland_live {
@@ -674,6 +745,7 @@ impl OverlayCore {
                     Backing::Window(window) => {
                         crate::platform::wayland::backdrop::SurfaceBlur::for_window(window)
                     }
+                    #[cfg(x11)]
                     Backing::Xwayland(_) => None,
                 };
             }
@@ -799,6 +871,14 @@ impl OverlayCore {
         None
     }
 
+    /// Whether this overlay currently has a live configured Wayland `zwlr_layer_surface_v1`.
+    pub(super) fn has_live_wayland_layer_surface(&self) -> bool {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        return matches!(self.surface.live().map(|l| &l.backing), Some(Backing::Layer(_)));
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        false
+    }
+
     /// Whether the overlay currently holds a live surface (GPU or Windows CPU layered).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(super) fn is_live(&self) -> bool {
@@ -835,7 +915,7 @@ impl OverlayCore {
         if let Some(p) = position(event_loop, self.at, &self.options) {
             window.set_outer_position(p);
         }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if let Some(x11) = &self.x11 { x11.update_geometry(); }
     }
 
@@ -866,7 +946,7 @@ impl OverlayCore {
             let _ = app;
             window.set_visible(true);
         }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if let Some(x11) = &self.x11 { x11.show(self.options.level); }
     }
 
@@ -902,7 +982,7 @@ impl OverlayCore {
                 layer.place(self.at);
                 layer.commit();
             }
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            #[cfg(x11)]
             Backing::Xwayland(_) => {
                 self.place_xwayland(app, Some(event_loop));
                 return;
@@ -927,25 +1007,34 @@ impl OverlayCore {
 
     fn resolve_size(&mut self, event_loop: &ActiveEventLoop) {
         let mode = self.effective_sizing_mode();
+        let stretched = self.compositor_sized_axes();
         let at = Placement { size: self.canvas_size, ..self.at };
         #[cfg(target_os = "macos")]
-        if mode.is_fixed() && let Some(rect) = self.panel.as_ref().map_or_else(|| crate::platform::macos::overlay_rect(at, &self.options), |panel| panel.rect(at, &self.options)) {
+        if mode.is_fixed() && !stretched.any() && let Some(rect) = self.panel.as_ref().map_or_else(|| crate::platform::macos::overlay_rect(at, &self.options), |panel| panel.rect(at, &self.options)) {
             self.at.size = (rect.size.width as f32, rect.size.height as f32);
             return;
         }
         if let Some(monitor) = monitor(event_loop, &self.options.display) {
-            let area = if matches!(self.options.placement, Some(OverlayPlacement::FullScreen)) {
+            let area = if matches!(self.options.placement, Some(OverlayPlacement::FullScreen)) || stretched.any() {
                 placement::monitor_logical_area(event_loop, &monitor)
             } else {
                 let logical = monitor.size().to_logical::<f32>(monitor.scale_factor());
                 (logical.width, logical.height)
             };
             let rect = sizing::local_rect_for(at, self.options.placement, area, mode);
-            self.at.size = (rect[2], rect[3]);
+            let mut next = (rect[2], rect[3]);
+            if stretched.any() && !matches!(self.options.placement, Some(OverlayPlacement::FullScreen)) {
+                let inset = wayland_layer::inset_for_placement(self.at, self.options.placement);
+                let live_size = self.has_live_wayland_layer_surface().then_some(self.at.size);
+                let base = wayland_layer::stretched_base_size(stretched, next, live_size, Some(area), inset);
+                if stretched.width { next.0 = base.0; }
+                if stretched.height { next.1 = base.1; }
+            }
+            self.at.size = next;
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+    #[cfg(any(target_os = "windows", x11))]
     fn follow_pointer(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop, point: (i32, i32)) {
         if !self.position_owner.is_managed() || !self.options.follow_pointer { return; }
         self.move_to_pointer_display(app, event_loop, point);
@@ -957,12 +1046,12 @@ impl OverlayCore {
         crate::platform::win32::pointer_position()
     }
 
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(x11)]
     fn sample_pointer(event_loop: &ActiveEventLoop) -> Option<(i32, i32)> {
         (!crate::window::is_wayland(event_loop)).then(crate::platform::x11::overlay::pointer_position).flatten()
     }
 
-    #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+    #[cfg(not(any(target_os = "windows", x11)))]
     fn sample_pointer(_: &ActiveEventLoop) -> Option<(i32, i32)> {
         None
     }

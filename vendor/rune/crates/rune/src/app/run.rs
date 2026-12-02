@@ -53,7 +53,11 @@ impl<S: 'static> App<S> {
         if let Err(err) = self.try_run() {
             eprintln!("rune: android host failed to start: {err}");
         }
-        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+        #[cfg(target_os = "ios")]
+        if let Err(err) = self.try_run() {
+            eprintln!("rune: iOS host failed to start: {err}");
+        }
+        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]
         crate::tooling::finish_start(self.try_run_start());
     }
 
@@ -72,12 +76,17 @@ impl<S: 'static> App<S> {
         crate::platform::android::run(self)
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+    #[cfg(target_os = "ios")]
+    pub fn try_run(self) -> Result<(), String> {
+        crate::platform::ios::run(self)
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]
     pub fn try_run(self) -> Result<(), String> {
         self.try_run_start().map_err(crate::tooling::StartError::message)
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]
     fn try_run_start(mut self) -> Result<(), crate::tooling::StartError> {
         // Windows' word dictionaries start loading now, on their own thread (`rune_text::segmenter`).
         #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
@@ -112,11 +121,16 @@ impl<S: 'static> App<S> {
         self.canvas_id.is_some() && (self.fit_content_height || !self.full_viewport)
     }
 
-    pub(crate) fn into_parts(self, scene: Option<&str>) -> (AppSpec<S>, S, Arc<Shared<S>>, RuntimeConfig<S>) {
-        let state = crate::tooling::perf_warn::launch::init(|| match self.init {
-            Some(init) => crate::tooling::with_scene(&self.spec, init(), scene),
-            None => crate::tooling::initial_state(&self.spec, scene),
+    pub(crate) fn into_parts(mut self, scene: Option<&str>) -> (AppSpec<S>, S, Arc<Shared<S>>, RuntimeConfig<S>) {
+        let (state, scene_setup) = crate::with_scene_setup(|| {
+            crate::tooling::perf_warn::launch::init(|| match self.init {
+                Some(init) => crate::tooling::with_scene(&self.spec, init(), scene),
+                None => crate::tooling::initial_state(&self.spec, scene),
+            })
         });
+        if !scene_setup.is_empty() {
+            self.runtime.scene_setup = Some(scene_setup);
+        }
         (self.spec, state, self.shared, self.runtime)
     }
 }

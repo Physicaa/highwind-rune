@@ -205,8 +205,10 @@ fn close_request_defer_and_poll_hidden_title_work_while_latched_without_redraw()
     );
     rt.poll = Some(poll);
     let mut app = TypedWindowApp {
-        rt,
+        rt: rt.into(),
         shared,
+        shared_waker: Arc::new(|| {}),
+        shared_defaults: None,
         comp: None,
         on_frame_drawn: None,
         on_close_request: Some(|s: &mut State, tx: &mut Tx| {
@@ -223,11 +225,15 @@ fn close_request_defer_and_poll_hidden_title_work_while_latched_without_redraw()
         on_quit: None,
         on_reopen: None,
         on_power: None,
+        on_open_args: None,
+        on_spotlight_open: None,
         on_geometry: None,
         on_placement: None,
         turn_scope: None,
         keep_layout: None,
         kept_layout: None,
+        #[cfg(all(debug_assertions, not(target_os = "android")))]
+        dev_state: None,
     };
 
     // Simulate latch wake: window_error is set before poll_hidden runs, and Tx::set_title lands.

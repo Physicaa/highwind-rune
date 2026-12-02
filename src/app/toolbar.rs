@@ -390,7 +390,10 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
         }
     }
     if fill {
-        names = names.grow(1.).min_w(floors.max(0.));
+        // A width of its own, so the scrolling strip does not size the row from its tabs'
+        // names: it takes the strip's width, and never less than the tabs' floors.
+        let floors = floors.max(0.);
+        names = names.grow(1.).w(floors).min_w(floors);
     }
     let overflow = s.tab_strip.overflows();
     let (fade, pos) = (s.tab_fade.clone(), s.tab_pos.clone());

@@ -214,6 +214,9 @@ pub struct InputSpec {
     pub(crate) model_flags: InputModelFlags,
     pub(crate) revealed_override: Option<bool>,
     pub(crate) line_home_end_override: Option<bool>,
+    pub(crate) concealed_override: Option<Vec<std::ops::Range<usize>>>,
+    pub(crate) replacements_override: Option<Vec<(std::ops::Range<usize>, String)>>,
+    pub(crate) byte_order_override: Option<bool>,
     pub(crate) decorations: Vec<Span>,
     /// [`El::strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) decoration_strikes: Vec<(u32, u32, Option<Color>)>,
@@ -221,7 +224,10 @@ pub struct InputSpec {
     pub(crate) decoration_overlines: Vec<(u32, u32, Option<Color>)>,
     /// [`El::line_fills`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) line_fills: Vec<LineFill>,
+    /// [`El::line_widget`] slots anchored at model bytes of `edit.text`, shifted across IME preedit.
+    pub(crate) line_widgets: Vec<crate::text::LineWidgetRun>,
     pub(crate) rich_style: crate::edit::RichStyle,
+    pub(crate) code_block_style: crate::edit::CodeBlockStyle,
     pub(crate) pill_icon: Option<PillIconFn>,
     pub(crate) pill_image: Option<PillImageFn>,
     pub(crate) pill_inline_image: Option<PillInlineImageFn>,
@@ -287,6 +293,9 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         t.wrap = true;
         t.wrap_anywhere = edit.is_secure();
         t.redacted = edit.is_secure();
+        if edit.is_byte_order() {
+            t.dir = TextDir::ByteOrder;
+        }
     }
     e.cold_mut().input = Some(Box::new(InputSpec {
         animate_layout: false,
@@ -305,11 +314,16 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         model_flags,
         revealed_override: None,
         line_home_end_override: None,
+        concealed_override: None,
+        replacements_override: None,
+        byte_order_override: None,
         decorations: Vec::new(),
         decoration_strikes: Vec::new(),
         decoration_overlines: Vec::new(),
         line_fills: Vec::new(),
+        line_widgets: Vec::new(),
         rich_style: crate::edit::RichStyle::default(),
+        code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
         pill_icon: None,
         pill_image: None,
         pill_inline_image: None,
@@ -400,13 +414,19 @@ impl El {
         self.cold_mut().a11y.secure = true;
         if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             input.edit.set_secure(true);
+            input.concealed_override = None;
+            input.replacements_override = None;
             let single = input.single_line;
+            let dropped: Vec<usize> = input.line_widgets.drain(..).map(|w| w.child as usize).collect();
             if let Some(text) = &mut self.text {
                 text.replace_content(input.edit.display().0);
                 text.redacted = true;
                 if !single {
                     text.wrap_anywhere = true;
                 }
+            }
+            if !dropped.is_empty() {
+                self.drop_widget_children(dropped);
             }
             self.sync_input_pills();
             self.sync_input_rich();

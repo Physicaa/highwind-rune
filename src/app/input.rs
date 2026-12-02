@@ -407,7 +407,21 @@ pub(super) fn cancel_rearrange_escape(s: &mut Workspace, ev: &KeyEvent, tx: &mut
     true
 }
 
+/// Caps Lock, Num Lock and the keys that switch the keyboard's layout. Rune reports them as
+/// keys of their own; they change what the keyboard types, and are no shortcut's or
+/// terminal's key. Named after the physical key, a swapped Escape and Caps Lock would type
+/// Escape whenever Caps Lock is switched.
+pub(super) fn keyboard_state_key(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::CapsLock | Key::NumLock | Key::ModeChange | Key::GroupNext
+    )
+}
+
 pub fn on_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if keyboard_state_key(&ev.key) {
+        return false;
+    }
     if cancel_rearrange_escape(s, ev, tx) {
         return true;
     }
@@ -529,6 +543,9 @@ fn forward(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, prefix: Vec<String>) -
 /// A release reaches the PTY only when its press did: keys a shortcut, popup or field took
 /// keep their releases local, even when the popup closed in between.
 pub fn on_key_up(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if keyboard_state_key(&ev.key) {
+        return false;
+    }
     let code = tx.physical_key();
     let base = tx.key_base();
     let identity = Input {

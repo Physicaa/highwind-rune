@@ -9,11 +9,24 @@ mod native;
 mod wake;
 
 /// Whether a live Wayland layer-shell surface must be destroyed and recreated for `requests`.
-/// `zwlr_layer_surface_v1` fixes its `wl_output` at creation, so only changing the target
-/// display requires a new surface; placement changes (size, anchors, margins) update in place.
-#[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
-pub(in crate::overlay) fn should_recreate_layer(current_display: &DisplayTarget, requests: &Requests, is_layer: bool) -> bool {
-    is_layer && requests.display.as_ref().is_some_and(|display| display != current_display)
+/// `zwlr_layer_surface_v1` fixes its `wl_output` at creation, and protocol v1 lacks `set_layer`,
+/// so changing the target display—or changing `WaylandLayer` on a v1 compositor—requires a new
+/// surface; placement, anchors, margins, exclusive zone, and v2+ layer changes update in place.
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+pub(in crate::overlay) fn should_recreate_layer(
+    current_display: &DisplayTarget,
+    current_layer: crate::WaylandLayer,
+    supports_set_layer: bool,
+    requests: &Requests,
+    is_layer: bool,
+) -> bool {
+    if !is_layer {
+        return false;
+    }
+    let display_changed = requests.display.as_ref().is_some_and(|display| display != current_display);
+    let layer_needs_recreate = !supports_set_layer
+        && requests.wayland_layer.is_some_and(|layer| layer != current_layer);
+    display_changed || layer_needs_recreate
 }
 
 /// Who owns a window-backed overlay's screen position.
@@ -103,15 +116,18 @@ impl OverlayCore {
         let mode = rt.host.content_sizing;
         if mode.is_fixed() { return size; }
         if size.is_none() && fit_size.is_none() { return None; }
+        let stretched = self.compositor_sized_axes();
+        let cur_w = if stretched.width { self.at.size.0 } else { self.canvas_size.0 };
+        let cur_h = if stretched.height { self.at.size.1 } else { self.canvas_size.1 };
         let w = if mode.fits_width() {
-            fit_size.map_or(self.canvas_size.0, |s| s.0)
+            fit_size.map_or(cur_w, |s| s.0)
         } else {
-            size.map_or(self.canvas_size.0, |s| s.0)
+            size.map_or(cur_w, |s| s.0)
         };
         let h = if mode.fits_height() {
-            fit_size.map_or(self.canvas_size.1, |s| s.1)
+            fit_size.map_or(cur_h, |s| s.1)
         } else {
-            size.map_or(self.canvas_size.1, |s| s.1)
+            size.map_or(cur_h, |s| s.1)
         };
         Some((w, h))
     }
@@ -121,19 +137,25 @@ impl OverlayCore {
     /// A hidden overlay records it for its next show; a shown one queues it.
     pub(in crate::overlay) fn take_window_requests(&mut self, rt: &mut RuntimeCore) {
         let Some(raw) = drop_window_requests(rt) else { return };
-        if !self.sizing_active() { return; }
+        let effective = self.effective_sizing_config();
+        if effective.mode.is_fixed() { return; }
+        let stretched = self.compositor_sized_axes();
+        let base = (
+            if stretched.width { self.at.size.0 } else { self.canvas_size.0 },
+            if stretched.height { self.at.size.1 } else { self.canvas_size.1 },
+        );
         let scale = self.live_scale().unwrap_or_else(|| rt.window_scale());
         let resolved = super::sizing::resolve_content_size(
-            self.sizing,
+            effective,
             self.options.placement,
-            self.canvas_size,
+            base,
             raw,
             self.last_work_area,
             scale,
             self.max_phys_dim(),
         );
         if matches!(self.presence, Presence::Hidden { .. }) {
-            self.canvas_size = resolved;
+            self.record_client_size(resolved);
             return;
         }
         self.shared.request(|q| q.fit_size = Some(resolved));
@@ -158,7 +180,7 @@ impl OverlayCore {
             self.release_frame_hold();
             if self.frameless() { self.advance(app); }
         }
-        if app.rt().live_pending() {
+        if app.rt().live_pending() || app.rt().text.async_fallbacks_ready() {
             self.dirty = true;
             self.release_frame_hold();
         }
@@ -171,36 +193,92 @@ impl OverlayCore {
         if let Some(exclude) = requests.exclude_from_capture { self.set_capture_exclusion(exclude); }
         if let Some(allow) = requests.xwayland_input { self.options.xwayland_input = allow; }
         if let Some(inhibit) = requests.inhibit_idle { self.options.inhibit_idle = inhibit; }
+        if let Some(area) = requests.outside.clone() { self.outside_area = area; }
         if let Some(follow) = requests.follow_pointer {
             self.options.follow_pointer = follow;
             #[cfg(target_os = "macos")]
             if let Some(panel) = &self.panel { panel.set_follow_pointer(follow); }
             #[cfg(target_os = "windows")]
             if let Some(native) = &mut self.native { native.set_follow_pointer(follow); }
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            #[cfg(x11)]
             if let Some(x11) = &self.x11 { x11.set_follow_pointer(follow); }
         }
         let reset_position = self.position_owner.apply_requests(&requests);
+        let prev_stretched = self.compositor_sized_axes();
         let options_changed = requests.placement.is_some() || requests.display.is_some();
         let was_shown = self.presence.shown();
         let was_holding_keys = self.key_hold.is_held();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let (is_layer, supports_set_layer) = match self.surface.live().map(|l| &l.backing) {
+            Some(Backing::Layer(layer)) => (true, layer.supports_set_layer()),
+            _ => match self.pending_layer.layer() {
+                Some(layer) => (true, layer.supports_set_layer()),
+                None => (false, true),
+            },
+        };
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let recreate_layer = should_recreate_layer(
             &self.options.display,
+            self.wayland_layer.layer,
+            supports_set_layer,
             &requests,
-            matches!(self.surface.live().map(|l| &l.backing), Some(Backing::Layer(_))) || self.has_pending_layer(),
+            is_layer,
         );
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let layer_was_visible = was_shown;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if recreate_layer { self.hide(app); }
+        let mut layer_changed = false;
+        let mut span_changed = false;
+        if let Some(layer) = requests.wayland_layer && layer != self.wayland_layer.layer {
+            self.wayland_layer.layer = layer;
+            layer_changed = true;
+        }
+        if let Some(zone) = requests.exclusive_zone && zone != self.wayland_layer.exclusive_zone {
+            self.wayland_layer.exclusive_zone = zone;
+            layer_changed = true;
+        }
+        if let Some(span) = requests.span_edge && span != self.wayland_layer.span_edge {
+            self.wayland_layer.span_edge = span;
+            layer_changed = true;
+            span_changed = true;
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if layer_changed && !recreate_layer {
+            if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() {
+                layer.set_layer_config(self.wayland_layer);
+            } else if let Some(layer) = self.pending_layer.layer_mut() {
+                layer.set_layer_config(self.wayland_layer);
+            }
+        }
         if let Some(placement) = requests.placement {
             self.options.placement = placement;
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() {
-                layer.set_placement(placement);
-            } else if let Some(layer) = self.pending_layer.layer_mut() {
-                layer.set_placement(placement);
+            if crate::window::is_wayland(event_loop) {
+                use winit::platform::wayland::MonitorHandleExtWayland;
+                use winit::raw_window_handle::HasDisplayHandle;
+                let monitor = monitor(event_loop, &self.options.display);
+                let area = monitor.as_ref().map(|m| super::placement::monitor_logical_area(event_loop, m));
+                let display_key = event_loop
+                    .display_handle()
+                    .ok()
+                    .and_then(|d| crate::platform::wayland::pointer::display_key(d.as_raw()));
+                let fallback_output = monitor.as_ref().map(|m| m.native_id());
+                if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() {
+                    let anchor = crate::platform::wayland::pointer::pointer_position_for_output(
+                        display_key,
+                        layer.output_id().or(fallback_output),
+                    );
+                    layer.set_pointer_context(area, anchor);
+                    layer.set_placement(placement);
+                } else if let Some(layer) = self.pending_layer.layer_mut() {
+                    let anchor = crate::platform::wayland::pointer::pointer_position_for_output(
+                        display_key,
+                        layer.output_id().or(fallback_output),
+                    );
+                    layer.set_pointer_context(area, anchor);
+                    layer.set_placement(placement);
+                }
             }
         }
         if let Some(display) = requests.display { self.options.display = display; }
@@ -213,15 +291,42 @@ impl OverlayCore {
         }
         let old_size = self.at.size;
         let size = self.requested_size(app.rt(), requests.size, requests.fit_size);
-        if let Some(size) = size { self.canvas_size = size; }
+        if let Some(size) = size {
+            if requests.size.is_some() {
+                self.canvas_size = size;
+            } else {
+                self.record_client_size(size);
+            }
+        }
         at.size = size.unwrap_or(at.size);
-        if at != self.at || options_changed || reset_position {
+        if at != self.at || options_changed || layer_changed || reset_position {
             self.at = at;
-            if self.sizing_active() && (requests.size.is_some() || options_changed) {
-                self.fit_for_show_in(app, Some(event_loop));
+            let next_stretched = self.compositor_sized_axes();
+            let newly_stretched = (next_stretched.width && !prev_stretched.width)
+                || (next_stretched.height && !prev_stretched.height);
+            let sizing_mode_changed = self.sync_runtime_sizing(app.rt_mut());
+            if self.sizing_active() && (requests.size.is_some() || options_changed || span_changed || requests.edge.is_some() || sizing_mode_changed) {
+                self.fit_for_show_with_live(app, Some(event_loop), self.has_live_wayland_layer_surface() && !newly_stretched);
+                self.dirty = true;
+            } else if sizing_mode_changed {
                 self.dirty = true;
             }
-            self.resolve_size(event_loop);
+            if newly_stretched {
+                // Re-resolve newly stretched axes from the output area instead of the stale unstretched size.
+                if next_stretched.width && !prev_stretched.width { self.at.size.0 = self.canvas_size.0; }
+                if next_stretched.height && !prev_stretched.height { self.at.size.1 = self.canvas_size.1; }
+            }
+            if newly_stretched && self.has_live_wayland_layer_surface() {
+                if let Some(monitor) = monitor(event_loop, &self.options.display) {
+                    let area = super::placement::monitor_logical_area(event_loop, &monitor);
+                    let inset = super::wayland_layer::inset_for_placement(self.at, self.options.placement);
+                    let base = super::wayland_layer::stretched_base_size(next_stretched, self.canvas_size, None, Some(area), inset);
+                    if next_stretched.width { self.at.size.0 = base.0; }
+                    if next_stretched.height { self.at.size.1 = base.1; }
+                }
+            } else {
+                self.resolve_size(event_loop);
+            }
             if self.at.size != old_size {
                 self.resized(app, event_loop);
             } else {
@@ -236,7 +341,7 @@ impl OverlayCore {
                         layer.place(self.at);
                         layer.commit();
                     }
-                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                    #[cfg(x11)]
                     Some(Backing::Xwayland(_)) => self.place_xwayland(app, Some(event_loop)),
                     None => {
                         if self.has_pending_layer() {
@@ -296,16 +401,20 @@ impl OverlayCore {
             if let Some(panel) = &self.panel { crate::sync::lock_unpoisoned(&self.shared.native).1.global_pointer = panel.global_pointer(); }
             #[cfg(target_os = "windows")]
             if let Some(native) = &self.native { crate::sync::lock_unpoisoned(&self.shared.native).1.global_pointer = native.global_pointer(); }
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            #[cfg(x11)]
             if let Some(x11) = &self.x11 { crate::sync::lock_unpoisoned(&self.shared.native).1.global_pointer = x11.global_pointer(); }
         }
         #[cfg(target_os = "macos")]
         if requests.keys == Some(KeyRequest::Take) && self.presence.shown() && self.options.keys.takes_keys()
             && let Some(panel) = &self.panel { panel.request_keys(); }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if requests.outside.is_some() && had_live_layer && !recreate_layer && self.presence.shown() {
+            self.sync_layer_outside();
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(inhibit) = requests.inhibit_idle && had_live_layer && !recreate_layer {
             let layer = match self.surface.live_mut() {
-                Some(Live { backing: Backing::Layer(layer), .. }) => Some(layer),
+                Some(Live { backing: Backing::Layer(layer), .. }) => Some(layer.as_mut()),
                 _ => self.pending_layer.layer_mut(),
             };
             if let Some(layer) = layer {
@@ -320,7 +429,7 @@ impl OverlayCore {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(req) = keys::should_apply_layer_key_request(had_live_layer, requests.keys, self.presence.shown(), self.options.keys) {
             let layer = match self.surface.live_mut() {
-                Some(Live { backing: Backing::Layer(layer), .. }) => Some(layer),
+                Some(Live { backing: Backing::Layer(layer), .. }) => Some(layer.as_mut()),
                 _ => self.pending_layer.layer_mut(),
             };
             let focus = layer.and_then(|layer| match req {
@@ -331,7 +440,7 @@ impl OverlayCore {
                 self.surface_input(app, crate::platform::layer_shell::Input::Focus(focused));
             }
         }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if requests.keys == Some(KeyRequest::Take) && self.presence.shown() && self.options.keys.takes_keys()
             && let Some(x11) = &self.x11 { x11.request_keys(); }
         #[cfg(target_os = "windows")]

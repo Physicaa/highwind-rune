@@ -21,7 +21,7 @@ pub(super) type OverlayRenderArgs<'a> = crate::frame::compositor::CompositorArgs
 /// at the display's rate instead of the link stopping after each frame. Unpaced, the timer
 /// waits a frame in `wake_deadline` and never keeps the loop turning.
 pub(super) fn idle_after(rt: &RuntimeCore, animating: bool, next_tick: Option<Instant>) -> bool {
-    !(animating || rt.stale() || rt.live_pending() || crate::window::timer_wants_frame_core(rt, next_tick))
+    !(animating || rt.stale() || rt.live_pending() || rt.text.async_fallbacks_ready() || rt.has_pending_subtree_captures() || crate::window::timer_wants_frame_core(rt, next_tick))
 }
 
 /// Host conditions that allow an overlay frame woken only by its own loops to run
@@ -362,6 +362,7 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
         f.ui.upload_images(f.device, f.queue, &mut rt.images);
         f.ui.build_surfaces(f.device, &rt.surfaces, rt.live_notifier());
         f.ui.prepare_surfaces(f.device, f.queue, &rt.surfaces, f.size);
+        f.ui.set_element_shaders(rt.element_shaders());
         f.ui.set_frame_wake(rt.live_wake());
     }
     if app.has_compositor() {
@@ -369,6 +370,7 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
     } else {
         let rt = app.rt_mut();
         f.ui.set_fade_stops(rt.fade_stops());
+        f.ui.set_element_shaders(rt.element_shaders());
         f.ui.prepare_ui(f.device, f.queue, &mut rt.text.atlas, &rt.instances, f.size);
         f.ui.draw(f.encoder, f.target, [0.0; 4]);
         false
@@ -431,6 +433,8 @@ pub(super) fn present_submitted(
     window_backdrop: crate::WindowBackdrop,
     frame: wgpu::SurfaceTexture,
     prewarm: bool,
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    present_input: Option<crate::window::damage::PresentInput>,
     on_materials: &mut Option<crate::system_material::OnMaterials>,
 ) -> bool {
     crate::system_material::announce(on_materials, rt);
@@ -466,6 +470,14 @@ pub(super) fn present_submitted(
                 );
             }
             if let Backing::Layer(layer) = &mut live.backing {
+                #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+                if let (Some(planner), Some(input)) = (live.present_damage.as_mut(), present_input) {
+                    if let Some(rects) = planner.plan_and_commit(&rt.instances, input) {
+                        crate::window::damage::vulkan_present::set_present_rects(&live.surface, &rects);
+                    }
+                } else if let Some(planner) = live.present_damage.as_mut() {
+                    planner.reset();
+                }
                 layer.request_frame();
             }
         }
@@ -478,6 +490,10 @@ pub(super) fn present_submitted(
         };
         #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
         gpu.queue.present(frame);
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        if gpu.is_lost() && let Some(planner) = live.present_damage.as_mut() {
+            planner.reset();
+        }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         { materials_ok }
         #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
@@ -504,6 +520,15 @@ impl Live {
     pub(super) fn settle(&mut self) {
         #[cfg(target_os = "macos")]
         if let Some(worker) = &mut self.present { worker.wait(); }
+    }
+
+    /// Resets both loop redraw damage and Wayland incremental-present tracking.
+    pub(super) fn reset_damage(&mut self) {
+        self.damage.reset();
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        if let Some(present_damage) = &mut self.present_damage {
+            present_damage.reset();
+        }
     }
 }
 

@@ -121,6 +121,48 @@ impl El {
         self
     }
 
+    /// Sets the animation sampling frequency in Hz for a monochrome animated SVG [`icon`] on this
+    /// element (default `30.0` Hz; [`Cycle::DISPLAY_RATE`](crate::Cycle::DISPLAY_RATE) / `0.0`
+    /// follows the display refresh rate while motion is active, still respecting
+    /// [`App::ambient_fps`](crate::App::ambient_fps) when unsteered and skipping atlas writes when
+    /// quantized pixels are unchanged).
+    ///
+    /// Positive finite values clamp to at least `1.0` Hz and keep timer-paced wakes with forward
+    /// pixel-change probing; zero, non-positive, and non-finite values select display-rate
+    /// sampling. On a text element with pills or inline icons, this also sets the fallback rate
+    /// for any pill or inline icon that does not set its own.
+    pub fn icon_anim_fps(mut self, fps: f32) -> Self {
+        let rate = crate::AnimRate::from_fps(fps);
+        if rate != crate::AnimRate::ICON_DEFAULT || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().icon_anim_rate = rate;
+        }
+        self
+    }
+
+    /// Configures application-controlled playback for a monochrome animated SVG [`icon`] on this
+    /// element: play, pause, speed (including reverse `< 0.0`), loop mode (`Once`, `Loop`,
+    /// `PingPong`), restart tokens, and explicit progress or timestamp seeks.
+    ///
+    /// Composes cleanly with [`El::icon_anim_fps`] and [`El::live_icon_progress`] (which takes
+    /// precedence while bound). Under reduced motion, automatic playback pauses at rest (or snaps
+    /// to its target endpoint when [`AnimPlayback::snap_on_reduced_motion`](crate::AnimPlayback::snap_on_reduced_motion) is set), while
+    /// explicit progress and seconds seeks are always honored. On a text element with pills or
+    /// inline icons, this also sets the fallback playback for any pill or inline icon that does
+    /// not set its own.
+    pub fn icon_playback(mut self, playback: crate::AnimPlayback) -> Self {
+        if playback != crate::AnimPlayback::AUTO || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().icon_playback = playback;
+        }
+        self
+    }
+
+    /// Holds a monochrome animated SVG [`icon`] at normalized `progress` in `0.0..=1.0` of its
+    /// clip duration (shorthand for `self.icon_playback(AnimPlayback::progress(progress))`).
+    /// For 120 Hz zero-rebuild scrubbing from a handler, see [`El::live_icon_progress`].
+    pub fn icon_progress(self, progress: f32) -> Self {
+        self.icon_playback(crate::AnimPlayback::progress(progress))
+    }
+
     /// A border whose colour runs from `top` at the top edge to `bottom` at the bottom edge,
     /// e.g. a top-lit hairline rim. Drawn like [`El::border`], inside the box over the fill.
     /// Replaces any `border`, and `border` replaces it.
@@ -290,6 +332,37 @@ impl El {
     /// Override the blur target's curve. Ordinary changes use the element's motion spring.
     pub fn blur_motion(mut self, anim: impl Into<Anim>) -> Self {
         self.vis.cold_mut().blur_motion = Some(Box::new(anim.into()));
+        self
+    }
+
+    /// Brightness filter multiplier for this element and its subtree, matching CSS
+    /// `filter: brightness(factor)` in sRGB space: `1.0` leaves colours unchanged, `0.0` turns
+    /// painted RGB black while preserving alpha, and values above `1.0` brighten and clamp each
+    /// channel to `1.0`. Negative values clamp to `0.0`; non-finite values reset to `1.0`.
+    /// Nested brightness multipliers compose multiplicatively. Changes animate on the element's
+    /// colour spring (override with [`Self::brightness_motion`]).
+    ///
+    /// Applies to painted colours across fills, borders, gradients, shadows, text, monochrome
+    /// icons, vector shapes, outlines and tinted images with zero offscreen layer overhead;
+    /// untinted raster images and native video surfaces pass through unchanged.
+    ///
+    /// ```
+    /// use rune::{el, oklch};
+    /// let bright = el().fill(oklch(0.6, 0.15, 240.0)).brightness(1.25);
+    /// # let _ = bright;
+    /// ```
+    pub fn brightness(mut self, factor: f32) -> Self {
+        let b = if factor.is_finite() { factor.max(0.0) } else { 1.0 };
+        if b != 1.0 || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().brightness = b;
+        }
+        self
+    }
+
+    /// Override the curve [`Self::brightness`] changes on. Ordinary changes use the element's
+    /// colour motion spring.
+    pub fn brightness_motion(mut self, anim: impl Into<Anim>) -> Self {
+        self.vis.cold_mut().brightness_motion = Some(Box::new(anim.into()));
         self
     }
 

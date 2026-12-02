@@ -1045,3 +1045,43 @@ fn send_key_uses_explicit_command_and_new_close_actions_ask() {
     rt.frame(0.);
     assert!(rt.state.panel.as_ref().unwrap().title.contains("Close"));
 }
+
+#[test]
+fn lock_and_layout_switch_keys_stay_with_the_keyboard() {
+    let (mut ws, _rx) = tabbed_workspace("single");
+    let (sender, sent) = flume::unbounded();
+    live_terminal(&mut ws, "block:a", &sender);
+    let mut rt = runtime(ws);
+    let plain = |key| KeyEvent {
+        key,
+        mods: Mods::default(),
+    };
+    // Rune reports these as keys from a3a375c8 on. A terminal never saw them before, and
+    // must not start now: named after the physical key, a swapped Escape and Caps Lock
+    // (`caps:swapescape`) would type Escape every time Caps Lock is switched.
+    for (code, logical) in [
+        (Code::CapsLock, Key::CapsLock),
+        (Code::Escape, Key::CapsLock),
+        (Code::NumLock, Key::NumLock),
+        (Code::ShiftLeft, Key::GroupNext),
+        (Code::AltRight, Key::ModeChange),
+    ] {
+        for (pressed, repeat) in [(true, false), (true, true), (false, false)] {
+            key(&mut rt, code, plain(logical.clone()), pressed, repeat);
+        }
+        assert_eq!(sent.try_iter().count(), 0, "{code:?} as {logical:?}");
+        assert!(rt.state.forwarded.is_empty(), "{code:?} as {logical:?}");
+    }
+    // Scroll Lock was a key before and still is, and so is the Escape key itself.
+    for (code, logical, name) in [
+        (Code::ScrollLock, Key::ScrollLock, "scroll_lock"),
+        (Code::Escape, Key::Escape, "escape"),
+    ] {
+        for pressed in [true, false] {
+            key(&mut rt, code, plain(logical.clone()), pressed, false);
+        }
+        let keys = sent_keys(&sent);
+        assert_eq!(keys.len(), 2, "{name}");
+        assert!(keys.iter().all(|key| key["key"] == name), "{keys:?}");
+    }
+}

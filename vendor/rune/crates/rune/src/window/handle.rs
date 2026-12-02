@@ -9,11 +9,14 @@ pub(super) type Request = Box<dyn FnOnce(usize) -> WakeEvent + Send>;
 pub(super) struct NativeWindow {
     pub(super) window: Mutex<Weak<Window>>,
     pub(super) number: AtomicU32,
+    pub(super) transient_outcome: std::sync::atomic::AtomicU8,
     pub(super) ready: AtomicBool,
     /// True when routed through `Route::Callback` (no `winit::window::Window` backs this handle).
     pub(super) non_winit: AtomicBool,
     /// Logical scale bits published by non-winit hosts while shown (0 = unset/closed).
     pub(super) scale_bits: std::sync::atomic::AtomicU64,
+    /// Requested keep-awake state (`0` = unset, `1` = false, `2` = true).
+    pub(super) keep_awake: std::sync::atomic::AtomicU8,
     #[cfg(target_os = "windows")]
     pub(super) no_activate: AtomicBool,
     #[cfg(target_os = "windows")]
@@ -215,6 +218,22 @@ impl WindowHandle {
     pub(super) fn window(&self) -> Result<Arc<Window>, String> {
         crate::sync::lock_unpoisoned(&self.native.window).upgrade().ok_or_else(|| "window is closed".into())
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    pub(crate) fn native_window(&self) -> Option<Arc<Window>> {
+        self.window().ok()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_transient_outcome(&self, outcome: Option<crate::TransientOutcome>) {
+        self.native.transient_outcome.store(crate::TransientOutcome::to_raw(outcome), Ordering::Release);
+    }
+    /// Outcome of attaching this window to its configured [`TransientParent`](crate::TransientParent)
+    /// before it mapped for the current native lifetime. Returns `None` when no transient parent was
+    /// configured, before the native window exists, or after it closes.
+    pub fn transient_outcome(&self) -> Option<crate::TransientOutcome> {
+        let _window = self.window().ok()?;
+        crate::TransientOutcome::from_raw(self.native.transient_outcome.load(Ordering::Acquire))
+    }
     /// macOS CGWindowID for ScreenCaptureKit exclusion; None before registration or after destruction.
     pub fn window_number(&self) -> Option<u32> {
         let _window = self.window().ok()?;
@@ -266,6 +285,29 @@ impl WindowHandle {
         #[cfg(not(target_os = "macos"))]
         let panel = false;
         crate::window::placement::sample_native_placement(&window, panel, None)
+    }
+    /// Captures macOS AppKit's opaque restorable state for this window (`NSKeyedArchiver` +
+    /// `NSWindow.encodeRestorableState(with:)`), including its Space assignment, so passing the
+    /// bytes back to [`MacWindowOptions::restorable_state`](crate::MacWindowOptions::restorable_state)
+    /// on the next launch reopens the window on that Space. Returns `None` before creation, after
+    /// closing, off the UI thread, and on non-macOS, headless, or web runs.
+    ///
+    /// Moving a window to another Space via Mission Control without changing its frame or
+    /// maximized/full-screen flags does not re-fire [`App::on_placement`](crate::App::on_placement),
+    /// which deduplicates against [`WindowPlacement`](crate::WindowPlacement). Sample this method
+    /// in [`App::on_quit`](crate::App::on_quit) or [`App::on_close`](crate::App::on_close) (or
+    /// [`App::on_close_request`](crate::App::on_close_request) while the window is still on
+    /// screen) so Space-only moves are preserved. Call it on the UI thread.
+    pub fn restorable_state(&self) -> Option<Vec<u8>> {
+        #[cfg(target_os = "macos")]
+        {
+            let window = self.window().ok()?;
+            crate::platform::macos::restorable_state::capture(&window)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
     }
     /// Shows `state` on the window's taskbar button: a progress bar and a count badge (see
     /// [`crate::Taskbar`]). macOS shows the count on the Dock icon, summed over the app's windows
@@ -332,6 +374,37 @@ impl WindowHandle {
         #[cfg(target_arch = "wasm32")]
         let _ = exclude;
     }
+    /// Requests (`true`) or releases (`false`) display idle inhibition while this window is
+    /// shown, retained across native window recreation and overriding any creation-time
+    /// [`App::keep_awake`](crate::App::keep_awake) option.
+    ///
+    /// Safe to call from any thread; requests made before the window starts apply once it
+    /// shows. Read the latest requested state immediately with [`Self::keeps_awake`].
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("wall", AppSpec::new("Wall", (1280.0, 720.0), || (), |_, _| el()))
+    ///     .on_created(|handle| handle.set_keep_awake(true));
+    /// let _ = spec;
+    /// ```
+    pub fn set_keep_awake(&self, keep_awake: bool) {
+        self.set_keep_awake_state(keep_awake);
+        self.send(move |slot| WakeEvent::KeepAwake(slot, keep_awake));
+    }
+    /// Whether display idle inhibition is currently requested for this window
+    /// ([`App::keep_awake`](crate::App::keep_awake), [`Self::set_keep_awake`], or
+    /// [`crate::Tx::set_keep_awake`]).
+    pub fn keeps_awake(&self) -> bool {
+        self.native.keep_awake.load(Ordering::Acquire) == 2
+    }
+    pub(crate) fn seed_keep_awake(&self, keep_awake: bool) {
+        let encoded = if keep_awake { 2 } else { 1 };
+        self.native.keep_awake.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire).ok();
+    }
+    pub(crate) fn set_keep_awake_state(&self, keep_awake: bool) {
+        self.native.keep_awake.store(if keep_awake { 2 } else { 1 }, Ordering::Release);
+    }
     /// Overrides this window's native light or dark chrome at runtime, retained across native
     /// recreation.
     ///
@@ -396,7 +469,7 @@ impl WindowHandle {
     }
     pub fn place(&self, display: crate::DisplayTarget, placement: crate::OverlayPlacement) {
         let place = crate::windows::PlaceRequest::new(display, placement);
-        self.send(move |slot| WakeEvent::Place(slot, place));
+        self.send(move |slot| WakeEvent::Place(slot, Box::new(place)));
     }
     /// Sets which edge or corner of this window stays fixed when Rune resizes it
     /// ([`App::resize_anchor`](crate::App::resize_anchor),

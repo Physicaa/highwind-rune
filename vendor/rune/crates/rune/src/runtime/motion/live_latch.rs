@@ -241,9 +241,10 @@ impl timer_wake::FrameState {
             let tc = node.text.as_ref().and_then(|t| t.cold.get());
             let text = tc.and_then(|c| c.live.as_ref()).map(|t| &t.source);
             let pixels = node.vis.cold.get().and_then(|v| v.pixels.as_ref()).map(|p| &p.source);
+            let has_shader_live = node.vis.cold.get().and_then(|v| v.shader.as_ref()).is_some_and(|s| s.has_live());
             let has_live = node.cold.get().is_some_and(|c| !c.live.is_empty());
             let has_pill_pixels = tc.is_some_and(|c| c.pills.iter().any(crate::text::PillChip::has_image));
-            if !has_live && text.is_none() && pixels.is_none() && !has_pill_pixels {
+            if !has_live && !has_shader_live && text.is_none() && pixels.is_none() && !has_pill_pixels {
                 return;
             }
             // An element removed outright leaves the scene now but `nodes` only at the next
@@ -255,7 +256,14 @@ impl timer_wake::FrameState {
                 .into_iter()
                 .flat_map(|c| c.pills.iter())
                 .filter_map(|p| p.image.as_ref().or_else(|| p.bare.as_deref().and_then(|b| b.image.as_ref())).map(|px| &px.source));
-            for source in node.live.iter().map(|b| &b.source).chain(text).chain(pixels).chain(pill_pixels) {
+            let shader_live = node
+                .vis
+                .cold
+                .get()
+                .and_then(|v| v.shader.as_ref())
+                .into_iter()
+                .flat_map(|s| s.live_sources());
+            for source in node.live.iter().map(|b| &b.source).chain(text).chain(pixels).chain(pill_pixels).chain(shader_live) {
                 self.live_subscriptions
                     .entry(SourceKey(source.id()))
                     .and_modify(|sub| sub.active.store(true, Ordering::Release))
@@ -435,6 +443,11 @@ impl timer_wake::FrameState {
                         |b| { let [s, e] = <[f32; 2]>::decode(b); rune_motion::Vec2::new(s, e) }, op,
                         |_, _| false,
                     ),
+                    Property::IconProgress => apply(
+                        scene, node.id, P_ICON_PROGRESS, enter, leave,
+                        |b| f32::decode(b).clamp(0.0, 1.0), op,
+                        |cur, to| cur.is_some_and(|c| to < c),
+                    ),
                     Property::Fill | Property::TextColor | Property::Border | Property::Shadow | Property::GradientTop | Property::GradientBottom => {
                         let bits = match op {
                             LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } | LatchOp::Pulse { rest: b, .. } => b,
@@ -518,15 +531,29 @@ impl RuntimeCore {
     pub(crate) fn set_live_visible(&mut self, app: &mut dyn AppDriver, visible: bool) {
         let changed = visible != self.frame.live.visible();
         self.frame.live.set_visible(visible);
-        if !visible { self.motion.clear_loop_wake(); }
+        if !visible {
+            self.motion.clear_loop_wake();
+            self.edit.caret_blink.deactivate();
+        }
         // The window's own setup shows and hides it before the first frame; the app hears the
         // changes after that (`App::on_visibility`), and its poll runs once to read
         // `Tx::window_visible`, which a window that stops drawing wouldn't otherwise run.
         if changed && self.commit.commits > 0 && app.has_poll() { self.schedule_wakes([std::time::Duration::ZERO]); }
         if changed && self.commit.commits > 0 && app.has_on_visibility() {
             let (mut one, stall) = self.begin_update(app);
-            app.on_visibility(visible, &mut one);
-            self.finish_update(app, stall, one, true, false);
+            if self.panic_recovery_enabled() {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.on_visibility(visible, &mut one))) {
+                    Ok(()) => { self.finish_update(app, stall, one, true, false); }
+                    Err(payload) => {
+                        drop(one);
+                        stall.end_named("on_visibility");
+                        self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                    }
+                }
+            } else {
+                app.on_visibility(visible, &mut one);
+                self.finish_update(app, stall, one, true, false);
+            }
         }
     }
     /// What asks for this runtime's next frame as a live value does, from any thread.

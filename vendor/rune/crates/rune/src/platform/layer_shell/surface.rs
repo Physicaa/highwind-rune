@@ -11,7 +11,42 @@ impl LayerSurface {
     /// on map; `KeyPolicy::Exclusive` commits `Exclusive` only when `hold_keys` is true so a
     /// recreated surface never maps without the keyboard. Returns `Err` when the display isn't
     /// Wayland, the compositor lacks layer-shell, or the display connection fails.
+    #[cfg(test)]
     pub fn new(display: RawDisplayHandle, namespace: &str, at: Placement, interactive: bool, options: &OverlayOptions, output_id: Option<u32>, hold_keys: bool) -> Result<LayerSurface, NewError> {
+        Self::new_anchored(display, namespace, at, interactive, options, Default::default(), output_id, hold_keys, None, None)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_layer_config(
+        display: RawDisplayHandle,
+        namespace: &str,
+        at: Placement,
+        interactive: bool,
+        options: &OverlayOptions,
+        layer_config: crate::overlay::wayland_layer::WaylandLayerConfig,
+        output_id: Option<u32>,
+        hold_keys: bool,
+    ) -> Result<LayerSurface, NewError> {
+        Self::new_anchored(display, namespace, at, interactive, options, layer_config, output_id, hold_keys, None, None)
+    }
+
+    /// Like [`LayerSurface::new`], carrying the Wayland layer-shell configuration, target output's
+    /// logical area, and tracked display-local pointer coordinates so `OverlayPlacement::AtPointer`
+    /// and bar/dock options commit before the compositor's initial `configure`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_anchored(
+        display: RawDisplayHandle,
+        namespace: &str,
+        at: Placement,
+        interactive: bool,
+        options: &OverlayOptions,
+        layer_config: crate::overlay::wayland_layer::WaylandLayerConfig,
+        output_id: Option<u32>,
+        hold_keys: bool,
+        output_area: Option<(f32, f32)>,
+        pointer_anchor: Option<(f32, f32)>,
+    ) -> Result<LayerSurface, NewError> {
         let RawDisplayHandle::Wayland(display) = display else { return Err(NewError::Unavailable) };
         let want_keys = options.keys.takes_keys();
         if want_keys { compose::warm(); }
@@ -25,17 +60,23 @@ impl LayerSurface {
                 None
             }
         };
-        let want_pointer = options.input.resolved(interactive) != OverlayInput::None;
-        let seat = if want_pointer || want_keys { globals.bind_seat(&qh) } else { None };
+        let want_overlay_pointer = options.input.resolved(interactive) != OverlayInput::None;
+        let seat = if want_overlay_pointer || want_keys { globals.bind_seat(&qh) } else { None };
         let surface = globals.compositor().create_surface(&qh, ());
         let region = globals.compositor().create_region(&qh, ());
         surface.set_input_region(Some(&region));
         region.destroy();
-        // Preserve existing overlay-layer semantics. There is no layer above Overlay;
-        // relative ordering of peers is compositor policy, unlike AppKit's numeric levels.
-        let layer = shell.get_layer_surface(&surface, output.as_ref(), Layer::Overlay, namespace.to_owned(), &qh, ());
+        let layer = shell.get_layer_surface(
+            &surface,
+            output.as_ref(),
+            wayland_layer(layer_config.layer),
+            namespace.to_owned(),
+            &qh,
+            (),
+        );
         layer.set_keyboard_interactivity(wayland_interactivity(keyboard::interactivity(options.keys, layer.version(), hold_keys)));
-        let shapes = globals.cursor_shape_manager();
+        let shapes = want_overlay_pointer.then(|| globals.cursor_shape_manager()).flatten();
+        let pointer_gestures = want_overlay_pointer.then(|| globals.pointer_gestures()).flatten();
         let text_input = want_keys
             .then(|| globals.text_input_manager())
             .flatten()
@@ -55,16 +96,38 @@ impl LayerSurface {
                 }
             }
         }
+        let (scale, current_scale, fractional_scale, viewport) =
+            if let Some((frac_mgr, viewporter)) = globals.fractional_scale_globals() {
+                (
+                    scale_machine::State::fractional(),
+                    scale_machine::SurfaceScale::Fractional(scale_machine::FRACTIONAL_DENOMINATOR),
+                    Some(frac_mgr.get_fractional_scale(&surface, &qh, ())),
+                    Some(viewporter.get_viewport(&surface, &qh, ())),
+                )
+            } else {
+                (
+                    scale_machine::State::integer(),
+                    scale_machine::SurfaceScale::Integer(1),
+                    None,
+                    None,
+                )
+            };
         let state = State {
             output: output_machine::SurfaceOutput::new(output_id),
             released_outputs: Some(globals.released_outputs()),
             surface: Some(surface.clone()),
-            want_pointer,
+            want_overlay_pointer,
+            want_catcher_pointer: false,
             want_keys,
             shapes,
+            pointer_gestures,
             text_input,
             idle_inhibit,
             idle_inhibitor,
+            scale,
+            fractional_scale,
+            viewport,
+            display_key: display.display.as_ptr() as usize,
             ..State::default()
         };
         let seen_drain_gen = globals.inner_drain_gen();
@@ -73,10 +136,14 @@ impl LayerSurface {
             regions: std::cell::RefCell::new(Some(Vec::new())),
             seat,
             options: options.clone(),
+            layer_config,
+            output_area,
+            pointer_anchor,
             queue,
             state,
-            layer,
+            role: role::SurfaceRole::Layer(layer),
             surface,
+            current_scale,
             display: display.display,
             seen_drain_gen,
             close_reason: None,
@@ -98,7 +165,8 @@ impl LayerSurface {
     /// [`LayerSurface::new`]: a recreated surface already holding exclusive keys is armed at once.
     pub(crate) fn watch_exclusive_keys(&mut self, wake: Waker, hold_keys: bool) {
         self.wake = Some(wake);
-        if keyboard::interactivity(self.options.keys, self.layer.version(), hold_keys)
+        let Some(layer) = self.role.layer() else { return };
+        if keyboard::interactivity(self.options.keys, layer.version(), hold_keys)
             == keyboard::Interactivity::Exclusive
         {
             self.arm_key_watchdog(|| {});
@@ -122,8 +190,11 @@ impl LayerSurface {
             let stall = self.key_watchdog_stall;
             #[cfg(not(test))]
             let stall = key_watchdog::STALL_TIMEOUT;
+            let Some(layer) = self.role.layer().cloned() else {
+                send();
+                return;
+            };
             let conn = self.globals.conn().clone();
-            let layer = self.layer.clone();
             let surface = self.surface.clone();
             self.key_watchdog = key_watchdog::KeyWatchdog::spawn(stall, wake.clone(), move || {
                 layer.set_keyboard_interactivity(KeyboardInteractivity::None);
@@ -150,40 +221,61 @@ impl LayerSurface {
         self.options.placement = placement;
     }
 
-    pub fn place(&mut self, at: Placement) {
-        self.layer.set_exclusive_zone(exclusive_zone(self.options.placement));
-        match self.options.placement {
-            Some(OverlayPlacement::FullScreen) => {
-                self.layer.set_size(0, 0);
-                self.layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
-                self.layer.set_margin(0, 0, 0, 0);
-                return;
-            }
-            Some(OverlayPlacement::Rect { x, y, .. }) => {
-                self.layer.set_size(at.size.0.ceil().max(1.0) as u32, at.size.1.ceil().max(1.0) as u32);
-                self.layer.set_anchor(Anchor::Top | Anchor::Left);
-                self.layer.set_margin(y.round() as i32, 0, 0, x.round() as i32);
-                return;
-            }
-            _ => {}
+    /// True when the bound `zwlr_layer_surface_v1` supports live `set_layer` (protocol v2+).
+    pub fn supports_set_layer(&self) -> bool {
+        self.role.layer().is_some_and(|layer| placement_machine::supports_live_layer_change(layer.version()))
+    }
+
+    /// Updates layer choice, exclusive zone, and edge-spanning policy; sends `set_layer` on v2+
+    /// when the layer changed (caller commits with `place` + `commit`).
+    pub fn set_layer_config(&mut self, config: crate::overlay::wayland_layer::WaylandLayerConfig) {
+        if config.layer != self.layer_config.layer
+            && let Some(layer) = self.role.layer()
+            && placement_machine::supports_live_layer_change(layer.version())
+        {
+            let wl_layer = wayland_layer(config.layer);
+            layer.set_layer(wl_layer);
+            self.set_catcher_layer(wl_layer);
         }
-        let at = match self.options.placement {
-            Some(OverlayPlacement::Edge { edge, margin, align, inset }) => Placement { size: at.size, edge, margin, align, inset },
-            _ => at,
-        };
-        let (margin, inset) = (at.margin.round() as i32, at.inset.round() as i32);
-        let (vertical, top, bottom) = match at.edge {
-            ScreenEdge::Top => (Anchor::Top, margin, 0),
-            ScreenEdge::Bottom => (Anchor::Bottom, 0, margin),
-        };
-        let (horizontal, left, right) = match at.align {
-            Align::Start => (Anchor::Left, inset, 0),
-            Align::Center => (Anchor::empty(), 0, 0),
-            Align::End => (Anchor::Right, 0, inset),
-        };
-        self.layer.set_size(at.size.0.ceil() as u32, at.size.1.ceil() as u32);
-        self.layer.set_anchor(vertical | horizontal);
-        self.layer.set_margin(top, right, bottom, left);
+        self.layer_config = config;
+    }
+
+    /// Updates the output logical area and display-local pointer anchor used by
+    /// `OverlayPlacement::AtPointer` and origin tracking on live placement updates.
+    pub fn set_pointer_context(&mut self, output_area: Option<(f32, f32)>, pointer_anchor: Option<(f32, f32)>) {
+        self.output_area = output_area;
+        self.pointer_anchor = pointer_anchor;
+    }
+
+    /// Registry-global `wl_output` name this surface is currently on, if known.
+    pub fn output_id(&self) -> Option<u32> {
+        self.state.output.current()
+    }
+
+    #[cfg(test)]
+    pub(super) fn layer(&self) -> &ZwlrLayerSurfaceV1 {
+        self.role.layer().expect("layer-shell surface role")
+    }
+
+    /// True when this surface holds an `ext_session_lock_surface_v1` role.
+    pub fn is_session_lock(&self) -> bool {
+        self.role.is_session_lock()
+    }
+
+    pub fn place(&mut self, at: Placement) {
+        let Some(layer) = self.role.layer() else { return };
+        let geom = placement_machine::compute_with(
+            at,
+            self.options.placement,
+            self.layer_config,
+            self.output_area,
+            self.pointer_anchor,
+        );
+        self.state.surface_origin = geom.origin;
+        layer.set_exclusive_zone(geom.exclusive_zone);
+        layer.set_size(geom.size.0, geom.size.1);
+        layer.set_anchor(wayland_anchor(geom.anchor));
+        layer.set_margin(geom.margins.0, geom.margins.1, geom.margins.2, geom.margins.3);
     }
 
     /// True once the compositor has sent the initial `configure` and the surface is still open.
@@ -217,11 +309,16 @@ impl LayerSurface {
 
     pub fn set_input(&mut self, input: OverlayInput) {
         self.options.input = input;
-        self.state.want_pointer = input != OverlayInput::None;
-        if self.state.want_pointer && self.state.shapes.is_none() {
-            self.state.shapes = self.globals.cursor_shape_manager();
+        self.state.want_overlay_pointer = input != OverlayInput::None;
+        if self.state.want_overlay_pointer {
+            if self.state.shapes.is_none() {
+                self.state.shapes = self.globals.cursor_shape_manager();
+            }
+            if self.state.pointer_gestures.is_none() {
+                self.state.pointer_gestures = self.globals.pointer_gestures();
+            }
         }
-        if self.seat.is_none() && self.state.want_pointer {
+        if self.seat.is_none() && self.state.need_pointer() {
             self.seat = self.globals.bind_seat(&self.queue.handle());
         }
         if let Some(seat) = &self.seat { self.state.update_seat(seat, &self.queue.handle()); }
@@ -232,9 +329,10 @@ impl LayerSurface {
     /// `wl_keyboard.leave` came), so the overlay is focused again at once, for the caller to
     /// deliver; otherwise focus follows the compositor's `enter`.
     pub fn request_keys(&mut self) -> bool {
-        let mode = keyboard::interactivity(self.options.keys, self.layer.version(), true);
+        let Some(layer) = self.role.layer().cloned() else { return false };
+        let mode = keyboard::interactivity(self.options.keys, layer.version(), true);
         if mode == keyboard::Interactivity::None { return false; }
-        let (layer, surface) = (self.layer.clone(), self.surface.clone());
+        let surface = self.surface.clone();
         let send = move || {
             layer.set_keyboard_interactivity(wayland_interactivity(mode));
             surface.commit();
@@ -260,8 +358,9 @@ impl LayerSurface {
     /// and a later `request_keys` refocuses if none came. True when it held the keys, for the
     /// caller to deliver the blur at once.
     pub fn release_keys(&mut self) -> bool {
-        if !keyboard::can_request_keys(self.options.keys, self.layer.version()) { return false; }
-        let (layer, surface) = (self.layer.clone(), self.surface.clone());
+        let Some(layer) = self.role.layer().cloned() else { return false };
+        if !keyboard::can_request_keys(self.options.keys, layer.version()) { return false; }
+        let surface = self.surface.clone();
         let send = move || {
             layer.set_keyboard_interactivity(KeyboardInteractivity::None);
             surface.commit();
@@ -290,7 +389,12 @@ impl LayerSurface {
     }
 
     pub fn supports_keys(&self) -> bool {
-        keyboard::supports_keys(self.options.keys, self.layer.version(), self.seat.is_some())
+        match &self.role {
+            role::SurfaceRole::Layer(layer) => {
+                keyboard::supports_keys(self.options.keys, layer.version(), self.seat.is_some())
+            }
+            role::SurfaceRole::SessionLock(_) => self.seat.is_some(),
+        }
     }
 
     /// Whether the compositor currently advertises `zwp_idle_inhibit_manager_v1`. Reads the shared
@@ -359,14 +463,14 @@ impl LayerSurface {
     /// cursor-shape-v1 only `Cursor::Hidden` applies; others keep the cursor the pointer
     /// arrived with, such as a terminal's I-beam.
     pub fn set_cursor(&mut self, want: crate::el::Cursor) {
-        let (Over::Inside { serial, cursor }, Some(pointer)) = (self.state.over, &self.state.pointer) else { return };
+        let (Over::Overlay { serial, cursor }, Some(pointer)) = (self.state.over, &self.state.pointer) else { return };
         if cursor == Some(want) { return; }
         match (want, &self.state.shape) {
             (crate::el::Cursor::Hidden, _) => pointer.set_cursor(serial, None, 0, 0),
             (want, Some(device)) => device.set_shape(serial, shape(want)),
             (_, None) => return,
         }
-        self.state.over = Over::Inside { serial, cursor: Some(want) };
+        self.state.over = Over::Overlay { serial, cursor: Some(want) };
         self.flush_checked();
     }
 
@@ -384,10 +488,25 @@ impl LayerSurface {
         }
     }
 
+    /// True when acquiring and presenting a buffer is still permitted on this surface.
+    ///
+    /// Returns `false` immediately once a session lock ends (`unlock_and_destroy` or `finished`),
+    /// so presenting stops right away without blocking in the graphics driver on unmapped surfaces.
+    pub fn can_present(&self) -> bool {
+        !self.state.readiness.closed()
+            && !self.state.readiness.closing()
+            && self.role.lock_is_alive()
+    }
+
+    /// Records that a rendered buffer was presented on this surface.
+    pub fn note_presented(&mut self) {
+        self.role.note_presented();
+    }
+
     /// True when no `wl_surface.frame` callback is outstanding and the surface is not closing, so
     /// acquiring and presenting will not block in Mesa's FIFO wait or draw to a closing surface.
     pub fn frame_ready(&self) -> bool {
-        !self.state.readiness.closing() && self.state.frame.ready()
+        self.can_present() && self.state.frame.ready()
     }
 
     /// Refresh rate in millihertz of the `wl_output` this surface is currently on, if known.
@@ -397,13 +516,53 @@ impl LayerSurface {
 
     /// Commit role state (placement) without a new buffer; wgpu's present commits buffers.
     pub fn commit(&mut self) {
+        if !self.role.can_commit_bufferless(self.is_configured()) {
+            return;
+        }
         self.surface.commit();
         self.flush_checked();
     }
 
-    pub fn set_buffer_scale(&mut self, scale: i32) {
-        if self.surface.version() >= 3 {
-            self.surface.set_buffer_scale(scale);
+    /// True when both `wp_fractional_scale_v1` and `wp_viewport` are attached to this surface.
+    pub fn uses_fractional_scale(&self) -> bool {
+        self.state.scale.is_fractional()
+    }
+
+    /// Last backing scale applied to this surface (exact fractional 120ths or whole integer).
+    pub fn current_scale(&self) -> scale_machine::SurfaceScale {
+        self.current_scale
+    }
+
+    /// Synchronizes Wayland buffer scaling and viewport destination for `logical` at `scale`
+    /// without committing (the caller's subsequent buffer presentation commits them atomically).
+    ///
+    /// When `wp_fractional_scale_v1` + `wp_viewport` are attached, keeps
+    /// `wl_surface.set_buffer_scale(1)` and updates `wp_viewport.set_destination(logical_w, logical_h)`.
+    /// Otherwise falls back to integer `wl_surface.set_buffer_scale`.
+    pub fn apply_scale_and_size(
+        &mut self,
+        logical: (f32, f32),
+        scale: scale_machine::SurfaceScale,
+    ) {
+        let resolved = scale.coerce_mode(self.state.scale.is_fractional());
+        self.current_scale = resolved;
+        for effect in scale_machine::step(
+            &mut self.state.scale,
+            scale_machine::Event::Apply { logical, scale: resolved },
+        ) {
+            match effect {
+                scale_machine::Effect::SetBufferScale(factor) => {
+                    if self.surface.version() >= 3 {
+                        self.surface.set_buffer_scale(factor);
+                    }
+                }
+                scale_machine::Effect::SetDestination(w, h) => {
+                    if let Some(viewport) = &self.state.viewport {
+                        viewport.set_destination(w, h);
+                    }
+                }
+                scale_machine::Effect::ReportScale(_) => {}
+            }
         }
     }
 
@@ -457,6 +616,7 @@ impl LayerSurface {
         self.state.step_repeat(repeat::Event::Stop);
         self.state.reset_compose();
         self.state.step_pointer(pointer::Event::Reset);
+        self.state.step_pinch(pinch::Event::Reset);
         if !self.state.readiness.closed() && !self.state.readiness.closing() && self.state.drain_text_input() {
             self.flush_checked();
         }
@@ -468,6 +628,11 @@ impl LayerSurface {
         let was_closed = self.state.readiness.closed();
         if was_closed {
             self.key_watchdog = None;
+            return;
+        }
+        if !self.role.lock_is_alive() {
+            let qh = self.queue.handle();
+            self.state.step_readiness(readiness::Event::OutputRemoved, self.globals.conn(), &qh);
             return;
         }
         if let Some(watchdog) = &self.key_watchdog {
@@ -487,6 +652,7 @@ impl LayerSurface {
             self.state.close_sync = CloseSyncState::Idle;
             self.state.step_readiness(readiness::Event::CloseSyncDone, self.globals.conn(), &qh);
         }
+        self.reconcile_catcher();
         if !self.state.readiness.closed()
             && self.key_watchdog.as_ref().is_some_and(key_watchdog::KeyWatchdog::take_released)
         {
@@ -509,7 +675,7 @@ impl LayerSurface {
         }
     }
 
-    fn flush_checked(&mut self) {
+    pub(super) fn flush_checked(&mut self) {
         if self.state.readiness.closed() { return; }
         let flush_err = self.queue.flush().err();
         let (kind, reason) = classify_turn_error(None, flush_err, self.globals.conn().backend().last_error());
@@ -531,6 +697,7 @@ impl LayerSurface {
         } else {
             self.state.close_sync = CloseSyncState::Idle;
         }
+        self.end_catcher();
         self.state.end_idle_inhibit();
         self.state.step_repeat(repeat::Event::Stop);
         self.state.reset_text_input_gone();
@@ -560,9 +727,11 @@ impl Drop for LayerSurface {
         // Stop and join the exclusive-key watchdog first so it cannot send on proxies we are
         // about to destroy and releases its cloned proxy handles beforehand.
         self.key_watchdog = None;
-        self.state.want_pointer = false;
+        self.state.want_overlay_pointer = false;
+        self.state.want_catcher_pointer = false;
         self.state.want_keys = false;
         self.state.surface = None;
+        self.state.catcher.surface = None;
         // Mark ended before draining so a queued `closed` does not send a new sync during teardown.
         let _ = readiness::step(&mut self.state.readiness, readiness::Event::ConnectionFailed);
         self.state.input_serial.step(activation_machine::InputEvent::Reset);
@@ -574,8 +743,15 @@ impl Drop for LayerSurface {
         let backend = self.globals.conn().backend();
         if let Some((_, cb)) = self.state.frame_callback.take() { backend.destroy_object(&cb.id()).ok(); }
         if let CloseSyncState::Pending(cb) = std::mem::take(&mut self.state.close_sync) { backend.destroy_object(&cb.id()).ok(); }
+        self.end_catcher();
         self.state.end_idle_inhibit();
+        if let Some(fs) = self.state.fractional_scale.take() { fs.destroy(); }
+        if let Some(vp) = self.state.viewport.take() { vp.destroy(); }
         if let Some(ti) = self.state.text_input.take() { ti.destroy(); }
+        if let Some(pg) = self.state.pinch_gesture.take() { pg.destroy(); }
+        // `pointer_gestures` (`zwp_pointer_gestures_v1`) is owned by `SharedGlobals`: drop the
+        // handle without destroying the shared global.
+        self.state.pointer_gestures = None;
         if let Some(shape) = self.state.shape.take() { shape.destroy(); }
         // `shapes` (`wp_cursor_shape_manager_v1`) is owned by `SharedGlobals`: drop the handle
         // without destroying the shared global.
@@ -592,7 +768,7 @@ impl Drop for LayerSurface {
         if let Some(seat) = self.seat.take() {
             if seat.version() >= 5 { seat.release(); } else { backend.destroy_object(&seat.id()).ok(); }
         }
-        self.layer.destroy();
+        self.role.destroy(&self.globals, self.state.lock_configured);
         self.surface.destroy();
         // Drain again after destroying every per-surface proxy so `EventQueueInner` holds no
         // queued events (each retains `QueueHandle` in a cycle) and no proxy can enqueue more.

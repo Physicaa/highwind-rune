@@ -244,6 +244,8 @@ pub(crate) struct A11yMore {
     pub owns: Option<String>,
     /// Starting ordinal of an ordered `"list"` element (HTML `<ol start="…">`).
     pub list_start: Option<u64>,
+    /// Test selector identifier (`El::test_id`).
+    pub test_id: Option<String>,
 }
 
 /// Accessibility state beyond role and label (`El::level`, `El::expanded`, `El::secure`, and
@@ -682,7 +684,8 @@ impl El {
     /// This element's place in its set, 1-based, and the set's size (ARIA `aria-posinset` and
     /// `aria-setsize`): a row of a list that builds only some of its rows says where it is.
     /// Item rows of `virtual_rows` and `virtualize` lists get it without this; non-item rows
-    /// such as headings do not.
+    /// such as headings do not. On `virtual_rows` lists with non-item rows or unknown totals,
+    /// prefer [`El::virtual_row_set_pos`] on the container so `memo` rows stay cached on prepend.
     pub fn position_in_set(mut self, position: usize, size: usize) -> Self {
         self.cold_mut().a11y.more().set = Some((position, size));
         self
@@ -702,6 +705,27 @@ impl El {
     /// ```
     pub fn list_start(mut self, start: u64) -> Self {
         self.cold_mut().a11y.more().list_start = Some(start);
+        self
+    }
+    /// Test selector identifier for automated tests: emitted on web accessibility mirror nodes,
+    /// `--html` exports, and active focused text-input proxies under
+    /// [`App::test_id_attribute`](crate::App::test_id_attribute) (default `"data-testid"`), and
+    /// reported on [`ElementInfo::test_id`](crate::ElementInfo::test_id) and `--tree` JSON
+    /// (`"testId"`).
+    ///
+    /// Duplicates are allowed (for repeated list rows or menu items). Unmirrored containers
+    /// carrying a test id emit a plain `<div>` with no ARIA role in the web mirror, and text
+    /// elements with a test id do not merge into neighbouring text runs. Passing an empty string
+    /// clears any previous test id without allocating.
+    pub fn test_id(mut self, id: impl Into<String>) -> Self {
+        let id = id.into();
+        if id.is_empty() {
+            if let Some(more) = self.cold.a11y.more.as_ref() && more.test_id.is_some() {
+                self.cold_mut().a11y.more().test_id = None;
+            }
+            return self;
+        }
+        self.cold_mut().a11y.more().test_id = Some(id);
         self
     }
 }

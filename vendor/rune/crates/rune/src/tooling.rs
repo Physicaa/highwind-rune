@@ -30,7 +30,9 @@ pub struct AppSpec<S: 'static> {
     /// mono use, and `("Inter", "IBM Plex Mono")` on web when `fonts` is empty).
     pub fonts: &'static [&'static [u8]],
     pub families: (&'static str, &'static str),
-    /// Called once with a waker other threads use when new data arrives.
+    /// Called once at startup with a waker other threads use when new data arrives.
+    /// With `rune/hot` enabled, also re-runs through the patch table after each live edit
+    /// before the view recommits so theme and font edits take effect without a restart.
     pub setup: Option<fn(&mut S, Waker)>,
     /// Called at the start of every frame with seconds since start (virtual when headless;
     /// skipped when a resting timer's poll already stood for it) so background data and timers
@@ -237,8 +239,22 @@ pub(crate) fn runtime_for_configured<S: 'static>(
         rt.configure(config);
     }
     if let Some(f) = spec.setup {
+        #[cfg(feature = "hot")]
+        {
+            rt.hooks.setup = Some((f, waker.clone()));
+        }
         crate::marks::mark("app.setup");
-        crate::text::lend(&mut rt.text, || f(&mut rt.state, waker));
+        let ((), setup) = crate::with_scene_setup(|| {
+            crate::text::lend(&mut rt.text, || {
+                #[cfg(feature = "hot")]
+                if crate::hot::enabled() {
+                    crate::hot::patched_or_original!("setup", f, &mut rt.state, waker);
+                    return;
+                }
+                f(&mut rt.state, waker);
+            })
+        });
+        rt.core_mut().frame.merge_scene_setup(setup);
         crate::marks::mark("app.setup.done");
     }
     rt
@@ -430,6 +446,13 @@ fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Displa
     let Some(index) = static_index else {
         return run_headless_windows(windows, args, scale);
     };
+    if windows.len() > 1
+        && windows.iter().any(crate::AnyWindowSpec::is_shared)
+        && args.html.is_none()
+        && !args.list_scenes
+    {
+        return run_headless_windows_selected(windows, index, args, scale);
+    }
     let mut window = windows.remove(index);
     let args = window.resolve_args(args);
     if !args.headless() {
@@ -483,6 +506,8 @@ pub(crate) enum Kind {
     /// pumping zero-dt frames with the clock stopped.
     AwaitKey { key: String, wait_s: f64 },
     Focus(bool),
+    /// Focus the element keyed `key` (as `Tx::focus(key, ring)`), showing its focus ring when `ring`.
+    FocusKey { key: String, ring: bool },
     /// The app reopened (macOS: its Dock icon clicked).
     Reopen,
     /// A system power or session-lock transition (`App::on_power`).
@@ -563,6 +588,7 @@ pub(crate) fn script_input(
 ) -> bool {
     match kind {
         Kind::Focus(focused) => { core.window_focus(app, *focused); }
+        Kind::FocusKey { key, ring } => core.script_focus_key(key.clone(), *ring),
         Kind::Move => core.pointer_move(app, x, y),
         Kind::PointerMotion(dx, dy) => core.pointer_motion(*dx, *dy),
         Kind::Down => core.pointer_down(app, x, y),
@@ -705,6 +731,7 @@ impl Ev {
             Kind::SelectWindow(key) => ScriptEvent::Window(key.clone()),
             Kind::AwaitKey { key, wait_s } => ScriptEvent::AwaitKey { key: key.clone(), wait_s: *wait_s },
             Kind::Focus(focused) => ScriptEvent::Focus(*focused),
+            Kind::FocusKey { key, ring } => ScriptEvent::FocusKey { key: key.clone(), ring: *ring },
             Kind::Reopen => ScriptEvent::Reopen,
             Kind::Power(event) => ScriptEvent::Power(*event),
             Kind::CloseRequest => ScriptEvent::CloseRequest,
@@ -823,3 +850,6 @@ mod tree_at_drag_tests;
 #[cfg(test)]
 #[path = "tooling/strip_tests.rs"]
 mod strip_tests;
+#[cfg(test)]
+#[path = "tooling/scene_setup_tests.rs"]
+mod scene_setup_tests;

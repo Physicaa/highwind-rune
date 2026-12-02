@@ -36,17 +36,25 @@ impl RuntimeCore {
             } else {
                 (spec.cold.text_indent * s).clamp(-1e7, 1e7).round() * tk
             };
-            let pl_indent = spec.cold.blocks.first().map_or(0.0, |b| (b.indent_pt(spec.style.size) * s).round() * tk) + ti;
+            let code_layout = spec.cold.code_block_style.layout();
+            let pl_code = spec.cold.blocks.first() == Some(&crate::edit::Block::Code);
+            let pl_indent = if pl_code {
+                let digits = if code_layout.line_numbers { crate::text::code_run_digits(&spec.cold.blocks, 0) } else { 0 };
+                code_layout.line_geometry(spec.style.size, s, digits).text_x * tk + ti
+            } else {
+                spec.cold.blocks.first().map_or(0.0, |b| (b.indent_pt(spec.style.size) * s).round() * tk) + ti
+            };
             // A one-line field's placeholder stays on its line, cut by the field's clip, as its
             // text does; a multi-line field's wraps at its width.
             let wrap = (!inp.single_line).then(|| (x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4) + FIT_SLACK);
             // A by-paragraph field's placeholder is a `dir="auto"` text of its own, as
             // Desktop's composer draws it: in its own direction, its field's padding with it.
             let own = spec.by_paragraph(true);
-            let options = crate::text::RichLayoutOptions::new().flow(match spec.dir {
-                crate::el::TextDir::Fixed(f) if !own => Some(f),
-                _ => None,
-            });
+            let options = match spec.dir {
+                crate::el::TextDir::ByteOrder => crate::text::RichLayoutOptions::new().byte_order(true),
+                crate::el::TextDir::Fixed(f) if !own => crate::text::RichLayoutOptions::new().flow(Some(f)),
+                _ => crate::text::RichLayoutOptions::new(),
+            };
             let pl_style = inp.placeholder_style.unwrap_or(spec.style);
             let pl = self.text.layout_rich_with(&inp.placeholder, &[], pl_style, s, wrap, options);
             let pl_flow = crate::el::Flow::of_layout(&pl);
@@ -64,7 +72,8 @@ impl RuntimeCore {
                 clip
             };
             let pl_h = crate::text::spec_height(&pl, pl_style, s, spec.exact_lines) * tk;
-            let pl_origin = [pl_x, text_y(spec, y0 - off[1], y1 - off[1], pl_h)];
+            let pl_vgap = if pl_code { (code_layout.margin_y_px(s) + code_layout.layout_pad_y_px(s)) * tk } else { 0.0 };
+            let pl_origin = [pl_x, text_y(spec, y0 - off[1], y1 - off[1], pl_h) + pl_vgap];
             let pl_r_origin = if scale_motion == ScaleMotion::Still { pl_origin } else { [0.0, 0.0] };
             self.paint.glyph_scratch.clear();
             self.text.set_glyph_inks(inp.placeholder_color, &[]);
@@ -94,7 +103,7 @@ impl RuntimeCore {
             let (a, b) = e.range();
             let (highlight, ink) = inp
                 .selection_style
-                .map_or((inp.selection, None), |st| st.pick(self.host.window_focused != Some(false)));
+                .map_or((inp.selection, None), |st| st.pick(self.caret_window_focused()));
             let hl_premul = premul(highlight, o, srgb);
             if a != b && e.preedit().is_none() {
                 let (da, db) = e.display_selection_range(a, b);
@@ -151,7 +160,7 @@ impl RuntimeCore {
             // clause being converted, each clause a point short at both ends so clauses
             // read apart, as Chromium draws them (`CompositionMarkerPainter`).
             if e.preedit().is_some() {
-                let pa = e.range().0;
+                let pa = e.display_preedit_start();
                 for clause in e.preedit_clauses() {
                     let (a, b, thick) = (pa + clause.range().start, pa + clause.range().end, if clause.is_target() { 2.0 } else { 1.0 });
                     for (bb, _) in flow.range_boxes(a, b, false) {
@@ -174,7 +183,11 @@ impl RuntimeCore {
             // Windows, Linux and the web check word by word, so the paragraphs shown are
             // checked alone: a 20,000-line draft hashes and walks only what's on screen.
             // macOS finds each text's language from the whole of it.
-            let (from, to) = (shown_a.min(e.text.len()), shown_b.min(e.text.len()));
+            let (from, to) = if e.has_display_transforms() {
+                (e.model_index_start(shown_a).min(e.text.len()), e.model_index(shown_b).min(e.text.len()))
+            } else {
+                (shown_a.min(e.text.len()), shown_b.min(e.text.len()))
+            };
             let found = if cfg!(any(
                 target_os = "windows",
                 all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell")
@@ -206,7 +219,7 @@ impl RuntimeCore {
             let color = premul(SPELLING, o, srgb);
             for &(a, b) in found.iter().filter(|&&(a, b)| caret.is_none_or(|c| c < a || c > b)) {
                 let (da, db) = e.display_selection_range(a, b);
-                if db < shown_a || da > shown_b {
+                if da >= db || db < shown_a || da > shown_b {
                     continue;
                 }
                 for (bb, baseline) in flow.range_boxes(da, db, false) {
@@ -247,7 +260,7 @@ impl RuntimeCore {
             let (highlight, ink) = spec
                 .cold
                 .selection_style
-                .map_or((spec.cold.selection, None), |st| st.pick(self.host.window_focused != Some(false)));
+                .map_or((spec.cold.selection, None), |st| st.pick(self.caret_window_focused()));
             selectable::push_selection(
                 &mut self.instances,
                 flow,

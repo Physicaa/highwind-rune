@@ -14,6 +14,8 @@ mod app;
 mod capture;
 #[path = "headless/frame.rs"]
 mod frame;
+#[path = "headless/shared.rs"]
+mod shared;
 #[path = "headless/windows.rs"]
 mod windows;
 #[cfg(test)]
@@ -166,6 +168,33 @@ pub(crate) fn run_headless_windows(windows: Vec<crate::AnyWindowSpec>, args: Arg
     .map_err(StartError::Headless)
 }
 
+/// Runs a headless session hosting all initial windows together when one or more windows share
+/// app state `S`, selecting `selected_index` as the capture target.
+pub(crate) fn run_headless_windows_selected(
+    windows: Vec<crate::AnyWindowSpec>,
+    selected_index: usize,
+    args: Args,
+    scale: f32,
+) -> Result<(), StartError> {
+    let _opened = OpenedGuard::new();
+    let initial_size = args.size.unwrap_or((800.0, 600.0));
+    let scene_index = if windows.get(selected_index).is_some_and(crate::AnyWindowSpec::is_shared) {
+        0
+    } else {
+        selected_index
+    };
+    run_headless_pool(args, scale, initial_size, move |args, scale, dark, wake| {
+        windows
+            .into_iter()
+            .enumerate()
+            .map(|(i, w)| {
+                w.into_headless(args, i == selected_index, i == scene_index, scale, dark, wake.clone())
+            })
+            .collect()
+    })
+    .map_err(StartError::Headless)
+}
+
 /// Lists static window keys plus any windows opened by `--scene` on window 0.
 pub(crate) fn list_windows_with_scene(windows: Vec<crate::AnyWindowSpec>, args: &Args, scale: f32) -> Result<(), StartError> {
     let _opened = OpenedGuard::new();
@@ -256,10 +285,21 @@ fn run_headless_pool(
     let srgb_blend = cap_win.is_none_or(|w| w.app.rt().srgb_blend());
     let transparent = cap_win.is_some_and(|w| w.transparent);
     let target_format = if srgb_blend { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
-    let (gpu, mut renderer) = Gpu::for_headless_setup(features, |gpu| {
-        Renderer::try_new_classified(&gpu.device, target_format).map_err(crate::render::SurfaceSetupError::from_shader)
-    })
-    .map_err(|e| e.message)?;
+    let (gpu, mut renderer) = match pool.take_initial_gpu() {
+        Some(gpu) => {
+            if gpu.is_lost() {
+                return Err("the provided GPU device was lost before headless rendering started".into());
+            }
+            let renderer = Renderer::try_new_classified(&gpu.device, target_format).map_err(|e| e.message)?;
+            (gpu, renderer)
+        }
+        None => {
+            let (gpu, renderer) = Gpu::for_headless_setup(features, |gpu| {
+                Renderer::try_new_classified(&gpu.device, target_format).map_err(crate::render::SurfaceSetupError::from_shader)
+            }).map_err(|e| e.message)?;
+            (Arc::new(gpu), renderer)
+        }
+    };
     renderer.attach_gpu(&gpu);
     renderer.set_srgb_blend(srgb_blend);
     if let Some(cap) = pool.capture {
@@ -573,6 +613,28 @@ fn run_headless_pool(
             if let Some(p) = pool.drain_all(&args, &desktop, real_t, Some(k)) {
                 state.early_place = Some(p);
             }
+            // Catch up any visible non-capture window dirtied by the capture window mutating shared `S`.
+            for _ in 0..4 {
+                let mut stepped = false;
+                let mut bg = 0;
+                while bg < pool.windows.len() {
+                    if pool.capture != Some(bg)
+                        && !pool.windows[bg].finished()
+                        && pool.windows[bg].visible()
+                        && pool.windows[bg].app.rt().needs_commit()
+                    {
+                        pool.windows[bg].step_background(0.0, real_t, scale, &desktop);
+                        stepped = true;
+                    }
+                    bg += 1;
+                }
+                if !stepped {
+                    break;
+                }
+                if let Some(p) = pool.drain_all(&args, &desktop, real_t, Some(k)) {
+                    state.early_place = Some(p);
+                }
+            }
         } else if (k == snap_frame && (args.snap.is_some() || args.tree.is_some()))
             || tree_frames.iter().any(|&(f, _)| f == k)
         {
@@ -814,3 +876,6 @@ mod realtime_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "headless/open_window_tests.rs"]
 mod open_window_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "headless/shared_window_tests.rs"]
+mod shared_window_tests;

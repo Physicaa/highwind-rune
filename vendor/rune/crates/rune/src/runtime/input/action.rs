@@ -5,7 +5,7 @@ use crate::time::Instant;
 
 pub(in crate::runtime) enum Action {
     WindowFocus(bool),
-    Physical(crate::PhysicalInput, Option<physical_dispatch::Fallback>),
+    Physical(crate::PhysicalInput, Option<physical_dispatch::Fallback>, Option<crate::Modifier>),
     FocusControl(String),
     /// The pointer entered a `focus_highlight` row (`Some`) or left every such row.
     HoverFocus(Option<String>),
@@ -52,6 +52,8 @@ pub(in crate::runtime) enum Action {
     EdgeDrag(String, Drag),
     /// A file drag from another app moved, left, or dropped (`drop_dispatch`).
     Files(drop_dispatch::FileEvent),
+    /// An in-app typed payload drag started, hovered, dropped, or ended (`app_drag`).
+    AppDrag(app_drag::AppDragAction),
     /// `stage`: a playground step pressed it, for the stage (`Play::press`).
     Key { ev: KeyEvent, repeat: bool, stage: bool },
     KeyUp(KeyEvent),
@@ -73,6 +75,12 @@ pub(in crate::runtime) enum Action {
     Paste(crate::ClipboardContent, Option<Option<String>>),
     /// A `Tx::read_clipboard` callback's id and what the clipboard held.
     ClipboardRead(u64, crate::ClipboardContent),
+    /// A `Tx::read_primary_selection` callback's id and what PRIMARY held.
+    PrimarySelectionRead(u64, Option<String>),
+    /// A `Tx::clipboard_formats` callback's id and the advertised MIME types.
+    ClipboardFormats(u64, Vec<String>),
+    /// A `Tx::read_clipboard_format` callback's id and the raw format bytes.
+    ClipboardFormatRead(u64, Option<Vec<u8>>),
     /// A `Tx::copy_image_then` callback's id and what came of the copy.
     CopyImageDone(u64, Result<(), crate::CopyImageError>),
     /// A `Tx::open_file`, `Tx::open_files`, `Tx::save_file` or `Tx::open_folder` callback's id
@@ -80,6 +88,10 @@ pub(in crate::runtime) enum Action {
     FileDialog(u64, crate::file_dialog::DialogOutcome),
     /// A `Tx::open_url_then` callback and what came of the open.
     UrlOpened(crate::open_url::OpenedFn, Result<(), crate::open_url::OpenUrlError>),
+    /// A `Tx::capture_frame` or `Tx::capture_frame_rect` callback's id and captured pixels.
+    FrameCaptured(u64, Result<crate::FramePixels, crate::CaptureError>),
+    /// A `Tx::capture_subtree` callback's id and the captured pixels or error.
+    SubtreeCapture(u64, Result<crate::Pixels, String>),
     Focus(String, f32, f32),
     /// A text field's menu: the field, the window point it opens at, and the window point where a
     /// press asked for it (none from the keyboard).
@@ -126,8 +138,8 @@ impl ActionQueue {
         let at = crate::input::time::current();
         let input = !matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
             | Action::Visible(..) | Action::VisibleRows(..) | Action::AtBottom(..) | Action::FarFromBottom(..)
-            | Action::WindowFocus(_) | Action::Physical(crate::PhysicalInput::FocusLost, _) | Action::FinishIme { reset_ime: true }
-            | Action::ClipboardRead(..) | Action::CopyImageDone(..) | Action::UrlOpened(..) | Action::SelectionChange(..)) || at.is_some();
+            | Action::WindowFocus(_) | Action::Physical(crate::PhysicalInput::FocusLost, _, _) | Action::FinishIme { reset_ime: true }
+            | Action::ClipboardRead(..) | Action::PrimarySelectionRead(..) | Action::CopyImageDone(..) | Action::UrlOpened(..) | Action::FrameCaptured(..) | Action::SelectionChange(..)) || at.is_some();
         self.0.push(Queued { action, at, input });
     }
     /// A stationary pointer was re-hit after layout; no pointer event asked for that hover.
@@ -218,6 +230,7 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::Gesture(_, gesture_dispatch::Gesture::Button { .. }) => "on_button",
         Action::A11y(_, crate::a11y::actions::A11yAct::Delegate { .. }) => "on_a11y_action",
         Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)) => "a11y_action",
+        Action::AppDrag(app_drag::AppDragAction::HoverMove { .. } | app_drag::AppDragAction::HoverLeave) => "on_payload_hover",
         _ => return None,
     })
 }
@@ -247,12 +260,16 @@ fn handler_name(action: &Action) -> &'static str {
         Action::VisibleRows(..) => "on_visible_rows",
         Action::ScreenLayout(..) => "on_screen_layout",
         Action::Files(_) => "on_drop_files",
+        Action::AppDrag(_) => "on_payload_drop",
         Action::Ime(_) | Action::FinishIme { .. } => "a text input's edit",
         Action::Paste(..) => "on_paste",
         Action::ClipboardRead(..) => "a `read_clipboard` callback",
+        Action::PrimarySelectionRead(..) => "a `read_primary_selection` callback",
         Action::CopyImageDone(..) => "a `copy_image_then` callback",
         Action::FileDialog(..) => "a file dialog callback",
         Action::UrlOpened(..) => "an `open_url_then` callback",
+        Action::FrameCaptured(..) => "a `capture_frame` callback",
+        Action::SubtreeCapture(..) => "a `capture_subtree` callback",
         _ => "a handler",
     })
 }
@@ -356,20 +373,53 @@ impl RuntimeCore {
         });
         #[cfg(not(debug_assertions))]
         let live_label = live_only_handler(&action);
+        let is_physical = matches!(action, Action::Physical(..));
+        let ran = if self.panic_recovery_enabled() {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.dispatch_action_inner(app, action, &mut one)
+            })) {
+                Ok(ran) => ran,
+                Err(payload) => {
+                    drop(one);
+                    self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                    return true;
+                }
+            }
+        } else {
+            self.dispatch_action_inner(app, action, &mut one)
+        };
+        let live_only = std::mem::take(&mut one.live_only);
+        if is_physical {
+            merge(tx, one);
+            return if ran && live_only { self.skip_view("a key handler") } else { ran };
+        }
+        if live_only && live_label.is_some() {
+            // A handler that asks for no commit cannot change another handler's animation.
+            one.commit = Commit::Animate;
+            one.motion = None;
+            one.follow_edge = false;
+            one.color_motion = None;
+        }
+        merge(tx, one);
+        if ran && live_only && let Some(label) = live_label {
+            return self.skip_view(label);
+        }
+        ran
+    }
+
+    fn dispatch_action_inner(&mut self, app: &mut dyn AppDriver, action: Action, one: &mut Tx) -> bool {
         let repeat = matches!(action, Action::DragRepeat(..));
-        let ran = match action {
+        match action {
             Action::WindowFocus(focused) => {
                 if !focused { self.kbd.clear_held(); }
                 let Some(f) = self.tree.nodes.get(self.app_root()).and_then(|n| n.handlers.on_window_focus.clone()) else { return false };
-                f(app.states(), focused, &mut one);
+                f(app.states(), focused, one);
                 true
             }
-            Action::Physical(event, fallback) => {
+            Action::Physical(event, fallback, logical_modifier) => {
                 // The window lost key focus (an internal focus move also notifies handlers).
                 if matches!(event, crate::PhysicalInput::FocusLost) { self.kbd.clear_held(); }
-                let ran = self.dispatch_physical(app, event, fallback, tx);
-                let live_only = std::mem::take(&mut tx.live_only);
-                return if ran && live_only { self.skip_view("a key handler") } else { ran };
+                self.dispatch_physical(app, event, fallback, logical_modifier, one)
             }
             Action::FocusControl(path) => {
                 self.set_focus(app, Some(path), false);
@@ -391,23 +441,23 @@ impl RuntimeCore {
             Action::Dismiss(path) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.modal.as_ref().and_then(|m| m.dismiss.clone())) else { return false };
                 self.set_focus(app, None, self.kbd.focus.keyboard());
-                f(app.states(), &mut one);
+                f(app.states(), one);
                 true
             }
             Action::ScrimWheelDismiss(path) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_press.clone()) else { return false };
-                f(app.states(), &mut one);
+                f(app.states(), one);
                 true
             }
             Action::PointerMove(path, point) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_pointer_move.clone()) else { return false };
-                f(app.states(), point, &mut one);
+                f(app.states(), point, one);
                 true
             }
             Action::PointerLockMotion(path, delta) => {
                 let Some(i) = self.live_index(&path).filter(|&i| self.allowed(i) && !self.node_disabled(i)) else { return false };
                 let Some(f) = self.tree.nodes[i].handlers.pointer_lock.clone() else { return false };
-                f(app.states(), delta, &mut one);
+                f(app.states(), delta, one);
                 true
             }
             Action::AtBottom(path, at) => {
@@ -424,7 +474,7 @@ impl RuntimeCore {
             }
             Action::Layout(path, rect) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_layout.clone()) else { return false };
-                f(app.states(), rect, &mut one);
+                f(app.states(), rect, one);
                 true
             }
             Action::ScreenLayout(path, rect) => {
@@ -434,17 +484,17 @@ impl RuntimeCore {
             }
             Action::DrawnLayout(path, rect, _) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drawn_layout.clone()) else { return false };
-                f(app.states(), rect, &mut one);
+                f(app.states(), rect, one);
                 true
             }
             Action::Visible(path, on) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_visible.clone()) else { return false };
-                f(app.states(), on, &mut one);
+                f(app.states(), on, one);
                 true
             }
             Action::Hover(path) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_hover.clone()) else { return false };
-                f(app.states(), &mut one);
+                f(app.states(), one);
                 true
             }
             Action::HoverChange(path, inside) => {
@@ -452,12 +502,12 @@ impl RuntimeCore {
                 // A leave still reaches an element on its way out.
                 let exiting = || (!inside).then(|| self.tree.find_path(&path, |_| true)).flatten().and_then(|i| self.tree.nodes[i].handlers.on_hover_change.clone());
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_hover_change.clone()).or(gone).or_else(exiting) else { return false };
-                f(app.states(), inside, &mut one);
+                f(app.states(), inside, one);
                 true
             }
             Action::SelectionChange(path, change) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_selection_change.clone()) else { return false };
-                f(app.states(), &change, &mut one);
+                f(app.states(), &change, one);
                 if let Some(cold) = one.cold.as_deref_mut() { cold.select_from_change = cold.select.is_some(); }
                 true
             }
@@ -467,14 +517,14 @@ impl RuntimeCore {
                 one.button = button;
                 one.touch_tap = touch;
                 one.press_point = point;
-                f(app.states(), &mut one);
+                f(app.states(), one);
                 true
             }
             Action::DoublePress(path, point) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_double_press.clone()) else { return false };
                 log_event!(self, "double press {path}");
                 one.press_point = point;
-                f(app.states(), &mut one);
+                f(app.states(), one);
                 true
             }
             Action::MiddlePress(path, point) => {
@@ -482,7 +532,7 @@ impl RuntimeCore {
                 log_event!(self, "middle press {path}");
                 one.button = crate::PointerButton::Middle;
                 one.press_point = point;
-                f(app.states(), &mut one);
+                f(app.states(), one);
                 true
             }
             Action::AnyPress(path, button, point) => {
@@ -490,30 +540,30 @@ impl RuntimeCore {
                 let Some(f) = self.tree.nodes[i].handlers.on_any_press.clone() else { return false };
                 log_event!(self, "any press {path}");
                 one.button = button;
-                f(app.states(), button, point, &mut one);
+                f(app.states(), button, point, one);
                 true
             }
             Action::Link(path, k, button) => {
                 one.button = button;
-                self.press_link(app, &path, k, &mut one)
+                self.press_link(app, &path, k, one)
             }
-            Action::LinkSecondary(path, k, point) => self.secondary_press_link_or_menu(app, &path, k, point, &mut one),
+            Action::LinkSecondary(path, k, point) => self.secondary_press_link_or_menu(app, &path, k, point, one),
             Action::LinkHover(path, url, rect, pressing) => {
                 one.pressing = pressing;
-                self.dispatch_link_hover(app, &path, url.as_deref(), rect, &mut one)
+                self.dispatch_link_hover(app, &path, url.as_deref(), rect, one)
             }
             Action::SecondaryPress(path, point) => {
                 let Some(n) = self.node(&path).filter(|n| !self.is_exiting(n.id)) else { return false };
                 if let Some(f) = n.handlers.on_secondary_press.clone() {
                     log_event!(self, "secondary press {path}");
-                    f(app.states(), point, &mut one);
+                    f(app.states(), point, one);
                     true
                 } else {
                     self.open_image_menu_at(app, &path, point.window_x, point.window_y)
                 }
             }
             Action::SecondaryRepost { modal, outer, down, up } => {
-                self.run_secondary_repost(app, &modal, outer.as_deref(), down, up, &mut one)
+                self.run_secondary_repost(app, &modal, outer.as_deref(), down, up, one)
             }
             Action::Drag(path, mut d, button) | Action::DragRepeat(path, mut d, button) => {
                 let gone = (d.phase == Phase::Up && d.cancelled).then(|| self.pointer.take_drag_gone(&path)).flatten();
@@ -524,7 +574,7 @@ impl RuntimeCore {
                 one.button = button;
                 one.drag_repeat = repeat;
                 d.data = if d.phase == Phase::Down { 0.0 } else { self.pointer.drag_data() };
-                f(app.states(), &mut d, &mut one);
+                f(app.states(), &mut d, one);
                 self.pointer.set_drag_data(d.data);
                 if let Some(after) = one.drag_repeat_after.take() {
                     self.arm_press_repeat(&path, after);
@@ -550,7 +600,7 @@ impl RuntimeCore {
                     one.commit = one.commit.instant();
                 }
                 d.data = if d.phase == Phase::Down { 0.0 } else { self.pointer.touch.edge_data };
-                f(app.states(), &mut d, &mut one);
+                f(app.states(), &mut d, one);
                 self.pointer.touch.edge_data = d.data;
                 if d.phase != Phase::Move {
                     log_event!(self, "edge drag {:?} {path}", d.phase);
@@ -559,32 +609,33 @@ impl RuntimeCore {
             }
             Action::DragStart(path) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_start.clone()) else { return false };
-                f(app.states(), &mut one);
+                f(app.states(), one);
                 true
             }
             Action::DragEnd(path, outcome) => {
                 log_event!(self, "drag-end {outcome:?} {path}");
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_end.clone()) else { return false };
-                f(app.states(), outcome, &mut one);
+                f(app.states(), outcome, one);
                 true
             }
-            Action::Files(event) => self.run_files(app, event, &mut one),
+            Action::Files(event) => self.run_files(app, event, one),
+            Action::AppDrag(event) => self.run_app_drag(app, event, one),
             Action::Key { ev, repeat, stage } => {
                 if self.kbd.held_gate(None, Some(&ev.key), repeat) {
                     self.kbd.note_key_consumed(false);
                     return false;
                 }
                 if ! matches!(ev.key, crate::Key::Modifier { .. }) { self.note_key_down(app, repeat); }
-                let ran = if stage { self.route_stage_key(app, &ev, &mut one) } else { self.route_key(app, &ev, repeat, &mut one) };
+                let ran = if stage { self.route_stage_key(app, &ev, one) } else { self.route_key(app, &ev, repeat, one) };
                 self.kbd.note_key_consumed(ran);
                 ran
             }
-            Action::KeyUp(ev) => self.route_key_up(app, &ev, &mut one),
-            Action::Wheel { gesture, chain, ev, phased } => self.run_wheel(app, gesture, chain, ev, phased, &mut one),
-            Action::WheelRepost(repost) => self.run_wheel_repost(app, repost, &mut one),
-            Action::Gesture(chain, gesture) => self.run_gesture(app, chain, gesture, &mut one),
-            Action::Ime(ev) => self.run_ime(app, ev, &mut one),
-            Action::FinishIme { reset_ime } => self.finish_ime(app, &mut one, reset_ime),
+            Action::KeyUp(ev) => self.route_key_up(app, &ev, one),
+            Action::Wheel { gesture, chain, ev, phased } => self.run_wheel(app, gesture, chain, ev, phased, one),
+            Action::WheelRepost(repost) => self.run_wheel_repost(app, repost, one),
+            Action::Gesture(chain, gesture) => self.run_gesture(app, chain, gesture, one),
+            Action::Ime(ev) => self.run_ime(app, ev, one),
+            Action::FinishIme { reset_ime } => self.finish_ime(app, one, reset_ime),
             Action::Paste(mut content, target) => {
                 if target.is_some_and(|target| target != self.paste_target()) { return false; }
                 let hook = self.focused_input().and_then(|i| i.paste.clone());
@@ -606,10 +657,10 @@ impl RuntimeCore {
                     if !content.has_plain() { return EditOutcome::default(); }
                     edit.paste(content.text())
                 };
-                if !self.focused_input_read_only() && self.with_focused_state(app, into_field, &mut one) {
+                if !self.focused_input_read_only() && self.with_focused_state(app, into_field, one) {
                     log_event!(self, "paste field");
                     true
-                } else if let Some(f) = self.app_paste_handler() && (f.call)(app.states(), &content, &mut one) {
+                } else if let Some(f) = self.app_paste_handler() && (f.call)(app.states(), &content, one) {
                     log_event!(self, "paste window");
                     true
                 } else { false }
@@ -622,45 +673,49 @@ impl RuntimeCore {
                     content.mark_own_pills();
                 }
                 let Some(f) = self.edit.take_clipboard_read(id) else { return false };
-                f(app.states(), &content, &mut one);
+                f(app.states(), &content, one);
                 true
             }
-            Action::FileDialog(id, result) => self.run_file_dialog(app, id, result, &mut one),
+            Action::PrimarySelectionRead(id, text) => {
+                let Some(f) = self.edit.take_primary_read(id) else { return false };
+                f(app.states(), text, one);
+                true
+            }
+            Action::ClipboardFormats(id, formats) => {
+                let Some(f) = self.edit.take_clipboard_formats_read(id) else { return false };
+                f(app.states(), formats, one);
+                true
+            }
+            Action::ClipboardFormatRead(id, data) => {
+                let Some(f) = self.edit.take_clipboard_format_read(id) else { return false };
+                f(app.states(), data, one);
+                true
+            }
+            Action::FileDialog(id, result) => self.run_file_dialog(app, id, result, one),
+            Action::SubtreeCapture(id, result) => self.run_subtree_capture(app, id, result, one),
             Action::CopyImageDone(id, result) => {
                 if let Some(f) = self.edit.take_copy_image_callback(id) {
-                    f(app.states(), result, &mut one);
+                    f(app.states(), result, one);
                     true
                 } else {
                     false
                 }
             }
             Action::UrlOpened(f, result) => {
-                f(app.states(), result, &mut one);
+                f(app.states(), result, one);
                 true
             }
-            Action::Focus(path, x, y) => self.focus_input(app, path, x, y, &mut one),
-            Action::FieldMenu(path, at, local) => self.field_menu(app, path, at, local, &mut one),
+            Action::FrameCaptured(id, result) => self.run_frame_capture(app, id, result, one),
+            Action::Focus(path, x, y) => self.focus_input(app, path, x, y, one),
+            Action::FieldMenu(path, at, local) => self.field_menu(app, path, at, local, one),
             Action::HandleDrag(x, y) => self.drag_field_handle_view(app, x, y),
             Action::Blur => {
                 if self.kbd.focus.path().is_none() { return false; }
                 self.set_focus(app, None, self.kbd.focus.keyboard());
                 true
             }
-            Action::A11y(path, act) => self.run_a11y(app, path, act, &mut one),
-        };
-        let live_only = std::mem::take(&mut one.live_only);
-        if live_only && live_label.is_some() {
-            // A handler that asks for no commit cannot change another handler's animation.
-            one.commit = Commit::Animate;
-            one.motion = None;
-            one.follow_edge = false;
-            one.color_motion = None;
+            Action::A11y(path, act) => self.run_a11y(app, path, act, one),
         }
-        merge(tx, one);
-        if ran && live_only && let Some(label) = live_label {
-            return self.skip_view(label);
-        }
-        ran
     }
 
     pub(crate) fn queue_a11y(&mut self, path: String, act: crate::a11y::actions::A11yAct) {
@@ -671,6 +726,57 @@ impl RuntimeCore {
         self.frame.queue.retain(|a| !matches!(a, Action::A11y(p, crate::a11y::actions::A11yAct::Step(_)) if p == path));
         self.frame.queue.len() != before
     }
+    /// Whether any `Tx::capture_frame` or `Tx::capture_frame_rect` request waits for the next frame.
+    #[inline]
+    pub(crate) fn has_pending_frame_captures(&self) -> bool {
+        self.host.frame_captures.has_pending()
+    }
+
+    /// Takes the capture requests waiting for the frame just rendered.
+    pub(crate) fn take_frame_captures(&mut self) -> Vec<crate::frame::capture::PendingCapture> {
+        self.host.frame_captures.take_pending()
+    }
+
+    /// Queues capture `id`'s result for the next frame's action drain.
+    pub(crate) fn answer_frame_capture(&mut self, id: u64, result: Result<crate::FramePixels, crate::CaptureError>) {
+        self.frame.queue.push(Action::FrameCaptured(id, result));
+    }
+
+    pub(in crate::runtime) fn run_frame_capture(
+        &mut self,
+        app: &mut dyn AppDriver,
+        id: u64,
+        result: Result<crate::FramePixels, crate::CaptureError>,
+        one: &mut Tx,
+    ) -> bool {
+        let Some(f) = self.host.frame_captures.take_callback(id) else { return false };
+        f(app.states(), result, one);
+        true
+    }
+
+    /// Answers every pending or in-flight frame capture with `error` while the app state is alive.
+    /// Bounded against callbacks that keep requesting new captures during teardown.
+    pub(crate) fn cancel_frame_captures(&mut self, app: &mut dyn AppDriver, error: crate::CaptureError) {
+        for _ in 0..64 {
+            for id in self.host.frame_captures.take_all_unanswered_ids() {
+                self.frame.queue.push(Action::FrameCaptured(id, Err(error.clone())));
+            }
+            let Some(pos) = self.frame.queue.iter().position(|a| matches!(a, Action::FrameCaptured(..))) else { return };
+            let Action::FrameCaptured(id, result) = self.frame.queue.remove(pos) else { unreachable!() };
+            let mut one = self.transaction(app);
+            self.run_frame_capture(app, id, result, &mut one);
+            self.latch_requests(app, &mut one);
+            merge(&mut self.frame.pending, one);
+            self.commit.dirty = true;
+        }
+        eprintln!(
+            "rune: frame capture callbacks kept requesting captures during teardown; dropping {}",
+            self.host.frame_captures.len_callbacks()
+        );
+        self.host.frame_captures.clear();
+        self.frame.queue.retain(|a| !matches!(a, Action::FrameCaptured(..)));
+    }
+
     pub(crate) fn queue_a11y_press(&mut self, path: String) {
         self.frame.queue.push(Action::Press(path, crate::PointerButton::Primary, false, None));
     }

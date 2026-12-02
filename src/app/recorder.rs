@@ -577,6 +577,10 @@ pub fn key(s: &mut Workspace, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.recording().is_none() {
         return false;
     }
+    // Caps Lock and its like are no shortcut's key, as a modifier alone is not.
+    if super::input::keyboard_state_key(&event.key) {
+        return true;
+    }
     // Keep repeats/releases local even if Save or Escape closes the recorder this press.
     let identity = Input {
         event,

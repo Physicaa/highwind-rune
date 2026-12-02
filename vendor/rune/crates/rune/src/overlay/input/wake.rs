@@ -5,10 +5,30 @@ use super::*;
 use crate::window::DriverBridge;
 
 impl OverlayCore {
+    /// Builds and hands over a requested primary selection in the current turn, shown or hidden,
+    /// without waiting for a drawn frame.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(in crate::overlay) fn primary_due(&mut self, app: &mut dyn OverlayApp) {
+        if !app.rt().edit.primary.wanted { return; }
+        app.driver(|rt, app| rt.serve_primary(app));
+        self.clipboard.flush_core(app.rt_mut());
+    }
+
     /// Delivers clipboard replies or secret-copy changes from the worker. A shown overlay steps
     /// them on its next drawn frame; a hidden or occluded one advances now.
     pub(in crate::overlay) fn clipboard_due(&mut self, app: &mut dyn OverlayApp) {
-        if !self.clipboard.receive_core(app.rt_mut()) { return; }
+        #[cfg(target_os = "linux")]
+        self.primary_due(app);
+        let sub = if !self.subtree_readbacks.is_empty() {
+            let device = self.gpu.as_deref().map(|g| &g.device);
+            let lost = self.gpu.as_deref().is_none_or(|g| g.is_lost());
+            self.subtree_readbacks.poll(device, lost, app.rt_mut())
+        } else {
+            false
+        };
+        let cb = self.clipboard.receive_core(app.rt_mut());
+        let cap = self.frame_capture.receive_core(app.rt_mut());
+        if !cb && !cap && !sub { return; }
         self.dirty = true;
         if self.frameless() { self.advance(app); }
     }

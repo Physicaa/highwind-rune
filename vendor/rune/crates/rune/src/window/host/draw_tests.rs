@@ -83,8 +83,10 @@ impl MockWindowFrame {
         Presented::record(&mut presented, &rt, &config, false);
         let shared = Arc::new(Shared::default());
         let app = TypedWindowApp {
-            rt,
+            rt: rt.into(),
             shared,
+            shared_waker: Arc::new(|| {}),
+            shared_defaults: None,
             comp: None,
             on_frame_drawn: None,
             on_close_request: None,
@@ -94,10 +96,14 @@ impl MockWindowFrame {
             on_quit: None,
             on_reopen: None,
             on_power: None,
-            on_geometry: None, on_placement: None,
+            on_open_args: None,
+        on_spotlight_open: None,
+        on_geometry: None, on_placement: None,
             turn_scope: None,
             keep_layout: None,
             kept_layout: None,
+            #[cfg(all(debug_assertions, not(target_os = "android")))]
+            dev_state: None,
         };
         let reports = FrameReports::new(
             Some(Box::new(move |f| outcomes.borrow_mut().push(f.outcome()))),
@@ -300,8 +306,10 @@ fn cursor_moved_skips_redraw_within_same_hovered_row_and_keeps_quiet_timer_and_l
     );
     rt.frame(0.0);
     let mut app = TypedWindowApp {
-        rt,
+        rt: rt.into(),
         shared: Arc::new(Shared::default()),
+        shared_waker: Arc::new(|| {}),
+        shared_defaults: None,
         comp: None,
         on_frame_drawn: None,
         on_close_request: None,
@@ -311,10 +319,14 @@ fn cursor_moved_skips_redraw_within_same_hovered_row_and_keeps_quiet_timer_and_l
         on_quit: None,
         on_reopen: None,
             on_power: None,
+        on_open_args: None,
+        on_spotlight_open: None,
         on_geometry: None, on_placement: None,
         turn_scope: None,
         keep_layout: None,
         kept_layout: None,
+        #[cfg(all(debug_assertions, not(target_os = "android")))]
+        dev_state: None,
     };
     let mut timer = TimerFrame::default();
     let mut loops = LoopFrame::default();
@@ -664,8 +676,10 @@ fn window_app_forwards_release_compositor_gpu() {
 
     let releases = Arc::new(AtomicUsize::new(0));
     let mut app: Box<dyn WindowApp> = Box::new(TypedWindowApp {
-        rt: crate::runtime::Runtime::new((), view, (100.0, 100.0), crate::Env::default()),
+        rt: crate::runtime::Runtime::new((), view, (100.0, 100.0), crate::Env::default()).into(),
         shared: Arc::new(crate::app::Shared::default()),
+        shared_waker: Arc::new(|| {}),
+        shared_defaults: None,
         comp: Some(Box::new(CountingComp(releases.clone()))),
         on_frame_drawn: None,
         on_close_request: None,
@@ -675,10 +689,14 @@ fn window_app_forwards_release_compositor_gpu() {
         on_quit: None,
         on_reopen: None,
             on_power: None,
+        on_open_args: None,
+        on_spotlight_open: None,
         on_geometry: None, on_placement: None,
         turn_scope: None,
         keep_layout: None,
         kept_layout: None,
+        #[cfg(all(debug_assertions, not(target_os = "android")))]
+        dev_state: None,
     });
     app.release_compositor_gpu();
     assert_eq!(releases.load(Ordering::Relaxed), 1);
@@ -764,8 +782,10 @@ fn cursor_moved_core_wakes_and_produces_drag_when_deferred_titlebar_press_crosse
     rt.core_mut().set_defer_titlebar_drag(true);
     rt.frame(0.0);
     let mut app = TypedWindowApp {
-        rt,
+        rt: rt.into(),
         shared: Arc::new(Shared::default()),
+        shared_waker: Arc::new(|| {}),
+        shared_defaults: None,
         comp: None,
         on_frame_drawn: None,
         on_close_request: None,
@@ -775,10 +795,14 @@ fn cursor_moved_core_wakes_and_produces_drag_when_deferred_titlebar_press_crosse
         on_quit: None,
         on_reopen: None,
             on_power: None,
+        on_open_args: None,
+        on_spotlight_open: None,
         on_geometry: None, on_placement: None,
         turn_scope: None,
         keep_layout: None,
         kept_layout: None,
+        #[cfg(all(debug_assertions, not(target_os = "android")))]
+        dev_state: None,
     };
     let mut timer = TimerFrame::default();
     let mut loops = LoopFrame::default();

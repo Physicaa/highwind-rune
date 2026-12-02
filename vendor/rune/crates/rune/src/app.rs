@@ -33,6 +33,7 @@ use crate::el::Tx;
 use crate::tooling::{AppSpec, Args};
 
 mod config;
+pub(crate) mod dev_state;
 mod handle;
 mod hooks;
 mod observability;
@@ -42,18 +43,26 @@ mod requests;
 mod run;
 mod settle;
 mod web;
+mod web_island;
 
 pub use handle::AppHandle;
 pub use hooks::CloseResponse;
 pub use quit_request::QuitResponse;
 pub use web::{GpuFallback, GpuFallbackStage};
+pub use web_island::{IslandHandle, WebIsland};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web_island::IslandControl;
 
 pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, RuntimeConfig};
+#[cfg(any(debug_assertions, test))]
+pub(crate) use dev_state::DevState;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use hooks::TurnScope;
 pub(crate) use quit_request::QuitRequestHook;
 pub(crate) use requests::{window_request_order, Activation, Shared, SharedCore, WindowRequest, WindowRequests};
-pub(crate) use web::OnGpuFallback;
+pub(crate) use web::{DEFAULT_TEST_ID_ATTRIBUTE, OnGpuFallback};
+#[cfg(test)]
+pub(crate) use web::normalize_test_id_attribute;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::with_font;
 
@@ -81,6 +90,10 @@ pub struct App<S: 'static> {
     pub(crate) keyboard_dispatch: crate::KeyboardDispatch,
     pub(crate) pointer_dispatch: crate::PointerDispatch,
     pub(crate) resize_sync: crate::ResizeSync,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) resize_edges: crate::ResizeEdges,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) transient: crate::window::spec::TransientSpec,
     pub(crate) gpu_loss_policy: crate::GpuLossPolicy,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
@@ -101,12 +114,22 @@ pub struct App<S: 'static> {
     pub(crate) on_power: Option<crate::power::OnPower<S>>,
     pub(crate) on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
     pub(crate) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
+    pub(crate) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
+    pub(crate) on_spotlight_open: Option<crate::spotlight::OnSpotlightOpen<S>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) single_instance_dbus: bool,
     pub(crate) shared: Arc<Shared<S>>,
+    /// Late-bound shared state slot created when [`App::shared_window`] registers secondary
+    /// windows over `S` at startup.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) shared_state: Option<std::rc::Rc<crate::runtime::SharedState<S>>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) has_overlays: bool,
     pub(crate) windows: Vec<crate::AnyWindowSpec>,
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) web_islands: Vec<(WebIsland<S>, IslandHandle)>,
     pub(crate) on_window: Option<OnWindow>,
     pub(crate) on_window_released: Option<OnWindow>,
     pub(crate) on_ready: Option<OnWindow>,
@@ -137,6 +160,7 @@ pub struct App<S: 'static> {
     pub(crate) macos_window: crate::MacWindowOptions,
     pub(crate) windows_window: crate::WindowsWindowOptions,
     pub(crate) exclude_from_capture: Option<bool>,
+    pub(crate) keep_awake: bool,
     pub(crate) color_scheme: crate::ColorScheme,
     pub(crate) window_backdrop: crate::WindowBackdrop,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -145,6 +169,7 @@ pub struct App<S: 'static> {
     pub(crate) wide_color: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: bool,
+    pub(crate) gpu: Option<crate::render::Gpu>,
     pub(crate) compositor: Option<Box<dyn crate::compose::Compositor<S>>>,
     pub(crate) window_options: crate::WindowOptions,
     pub(crate) canvas_id: Option<String>,
@@ -154,6 +179,7 @@ pub struct App<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) aspect_ratio: Option<(f32, f32)>,
     pub(crate) web_document: bool,
+    pub(crate) web_automation: bool,
     /// `App::font_url`'s fonts, which a web app fetches before its first frame.
     #[cfg(target_arch = "wasm32")]
     pub(crate) font_urls: Vec<String>,
@@ -175,6 +201,9 @@ pub struct App<S: 'static> {
     pub(crate) attach_playground: Option<crate::playground::Attach<S>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) settle_ready: Option<settle::SettleReady<S>>,
+    #[cfg(debug_assertions)]
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub(crate) dev_state: Option<DevState<S>>,
 }
 
 impl<S: 'static> App<S> {
@@ -193,6 +222,8 @@ impl<S: 'static> App<S> {
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
             pointer_dispatch: crate::PointerDispatch::Batched,
             resize_sync: crate::ResizeSync::Auto,
+            resize_edges: crate::ResizeEdges::Auto,
+            transient: crate::window::spec::TransientSpec::default(),
             gpu_loss_policy: crate::GpuLossPolicy::Recover,
             #[cfg(not(target_arch = "wasm32"))]
             gpu_loss_latch: None,
@@ -211,12 +242,17 @@ impl<S: 'static> App<S> {
             on_power: None,
             on_open_url: None,
             on_open_files: None,
+            on_open_args: None,
+            on_spotlight_open: None,
+            single_instance_dbus: true,
             shared,
+            shared_state: None,
             #[cfg(not(target_arch = "wasm32"))]
             overlays: Vec::new(),
             #[cfg(target_arch = "wasm32")]
             has_overlays: false,
             windows: Vec::new(),
+            web_islands: Vec::new(),
             on_window: None,
             on_window_released: None,
             on_ready: None,
@@ -238,11 +274,13 @@ impl<S: 'static> App<S> {
             macos_window: crate::MacWindowOptions::default(),
             windows_window: crate::WindowsWindowOptions::default(),
             exclude_from_capture: None,
+            keep_awake: false,
             color_scheme: crate::ColorScheme::System,
             window_backdrop: crate::WindowBackdrop::None,
             frame_latency: None,
             wide_color: false,
             vsync: true,
+            gpu: None,
             compositor: None,
             window_options: crate::WindowOptions::default(),
             canvas_id: None,
@@ -251,6 +289,7 @@ impl<S: 'static> App<S> {
             resize_anchor: crate::ResizeAnchor::TopLeft,
             aspect_ratio: None,
             web_document: false,
+            web_automation: false,
             #[cfg(target_arch = "wasm32")]
             font_urls: Vec::new(),
             #[cfg(target_arch = "wasm32")]
@@ -263,6 +302,8 @@ impl<S: 'static> App<S> {
             playground: None,
             attach_playground: None,
             settle_ready: None,
+            #[cfg(debug_assertions)]
+            dev_state: None,
         }
     }
 
@@ -278,9 +319,13 @@ impl<S: 'static> App<S> {
             if configured.runtime.emoji_family.is_none() {
                 configured.runtime.emoji_family = self.runtime.emoji_family.clone();
             }
+            if configured.runtime.script_fallbacks.is_empty() {
+                configured.runtime.script_fallbacks = self.runtime.script_fallbacks.clone();
+            }
             let defaults = crate::overlay::AppOverlayDefaults {
                 font_smoothing: self.runtime.font_smoothing,
                 wheel_glide: self.runtime.wheel_glide,
+                wheel_curve: self.runtime.wheel_curve,
                 wheel_line: self.runtime.wheel_line,
             };
             let (mut overlay, handle) = crate::overlay::OverlayHost::new(configured, state, &self.spec, defaults);
@@ -316,6 +361,30 @@ impl<S: 'static> App<S> {
         let (app, window) = (spec.app.handle(), crate::WindowHandle::new(&spec.key));
         self.windows.push(crate::AnyWindowSpec::secondary(spec, window.clone()));
         (app, window)
+    }
+
+    /// Adds a secondary native window that renders and mutates this app's own state `S` with a
+    /// separate view function, retained tree, focus, clocks, and accessibility tree.
+    ///
+    /// Mutating `S` in either window (via a handler, `poll`, or [`AppHandle::update`])
+    /// automatically marks every window sharing `S` dirty and wakes it for the next frame.
+    /// Closing the secondary window drops only that window without dropping `S` or closing the
+    /// primary window (so it can be opened again later with [`Tx::open_shared_window`] or
+    /// [`AppHandle::open_shared_window`]); opt into hide-on-close with
+    /// [`SharedWindowSpec::keep_running`](crate::SharedWindowSpec::keep_running). It never keeps
+    /// the app running alone.
+    pub fn shared_window(&mut self, spec: crate::SharedWindowSpec<S>) -> crate::WindowHandle {
+        let shared_state = self
+            .shared_state
+            .get_or_insert_with(crate::runtime::SharedState::empty)
+            .clone();
+        let window = crate::WindowHandle::new(&spec.key);
+        self.windows.push(crate::AnyWindowSpec::shared_secondary(
+            spec,
+            shared_state,
+            window.clone(),
+        ));
+        window
     }
 
     /// A handle for other threads; requests made before `run` apply once it starts.

@@ -57,8 +57,11 @@ impl Host {
                 let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
-            crate::platform::wayland::serial::wire::drain_window(&l.window);
+        if self.wayland {
+            crate::platform::wayland::pointer::note_window_motion(&l.window, position.x, position.y);
+            if crate::platform::wayland::serial::wire::has_listeners() {
+                crate::platform::wayland::serial::wire::drain_window(&l.window);
+            }
         }
         let input_scale = app.rt().input_scale();
         let (redraw, drag_out) = cursor_moved_core(
@@ -102,8 +105,13 @@ impl Host {
         let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
-            crate::platform::wayland::serial::wire::drain_window(&l.window);
+        if self.wayland {
+            if matches!(touch.phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved) {
+                crate::platform::wayland::pointer::note_window_motion(&l.window, touch.location.x, touch.location.y);
+            }
+            if crate::platform::wayland::serial::wire::has_listeners() {
+                crate::platform::wayland::serial::wire::drain_window(&l.window);
+            }
         }
         #[cfg(target_os = "macos")]
         if touch.phase == winit::event::TouchPhase::Started {
@@ -242,6 +250,50 @@ impl Host {
         if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
             self.reset_frame_hold();
             if let Some(l) = &self.win { l.request_redraw(); }
+        }
+    }
+
+    pub(in crate::window) fn host_app_drag_outside_screen(
+        &self,
+        pos: winit::dpi::PhysicalPosition<f64>,
+    ) -> Option<(i32, i32)> {
+        let rt = self.app.rt();
+        let s = rt.input_scale();
+        rt.app_drag_outside_screen_point(pos.x as f32 / s, pos.y as f32 / s)
+    }
+
+    pub(in crate::window) fn host_app_drag_last_outside_screen(&self) -> Option<(i32, i32)> {
+        let rt = self.app.rt();
+        let (x, y) = rt.pointer()?;
+        rt.app_drag_outside_screen_point(x, y)
+    }
+
+    pub(in crate::window) fn host_deliver_cross_window_app_drag(
+        &mut self,
+        sx: i32,
+        sy: i32,
+        release: bool,
+    ) -> bool {
+        if !self.life.shown() || self.win.is_none() { return false; }
+        if let Some((ox, oy)) = self.app.rt().window_point_from_screen(sx, sy) {
+            if release {
+                self.app.pointer_up(ox, oy);
+            } else {
+                self.app.pointer_move(ox, oy);
+            }
+            if let Some(w) = self.shown_win() { w.request_redraw(); }
+            return true;
+        }
+        if self.app.rt().has_app_drag_hover() {
+            self.app.rt_mut().pointer_leave();
+            if let Some(w) = self.shown_win() { w.request_redraw(); }
+        }
+        false
+    }
+
+    pub(in crate::window) fn host_wake_if_app_drag_pending(&mut self) {
+        if self.app.rt().has_app_drag_pending() && let Some(w) = self.shown_win() {
+            w.request_redraw();
         }
     }
 }

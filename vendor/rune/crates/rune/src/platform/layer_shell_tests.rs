@@ -1,4 +1,4 @@
-use super::{feed_compose, named_keysym, read_keymap_fd};
+use super::{feed_compose, modifier_keysym, named_keysym, read_keymap_fd};
 use crate::platform::layer_shell_machine::keyboard::MAX_KEYMAP_BYTES;
 use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push_u32, send_msg, u32_at};
 use crate::{Key, MediaKey};
@@ -6,7 +6,8 @@ use crate::{Key, MediaKey};
 #[test]
 fn special_keysyms_are_named_keys() {
     for (symbol, key) in [
-        (0xff14, Key::ScrollLock), (0xff13, Key::Pause), (0xff6b, Key::Pause), (0xff67, Key::ContextMenu),
+        (0xffe5, Key::CapsLock), (0xff7f, Key::NumLock), (0xff14, Key::ScrollLock), (0xff7e, Key::ModeChange), (0xfe08, Key::GroupNext),
+        (0xff13, Key::Pause), (0xff6b, Key::Pause), (0xff67, Key::ContextMenu),
         (0xff61, Key::PrintScreen), (0xff15, Key::PrintScreen), (0xff63, Key::Insert),
         (0xffbe, Key::Function(1)), (0xffd5, Key::Function(24)), (0xff55, Key::PageUp),
         (xkbcommon::xkb::keysyms::KEY_XF86Back, Key::BrowserBack),
@@ -26,6 +27,18 @@ fn special_keysyms_are_named_keys() {
         assert_eq!(named_keysym(symbol), Some(Key::Media(media)), "media keysym {symbol:#x}");
     }
     assert_eq!(named_keysym(0x61), None);
+    for symbol in [0xfe03, 0xfe04, 0xfe05] {
+        assert_eq!(modifier_keysym(symbol, Some(symbol)), Some(crate::Modifier::AltGraph), "keysym {symbol:#x}");
+        assert_eq!(named_keysym(symbol), None, "AltGraph routes via ModifierKeys, not Key");
+    }
+    assert_eq!(modifier_keysym(0xffed, Some(0xffed)), Some(crate::Modifier::HyperLeft));
+    assert_eq!(modifier_keysym(0xffee, Some(0xffee)), Some(crate::Modifier::HyperRight));
+    assert_eq!(modifier_keysym(0xffe7, Some(0xffe7)), Some(crate::Modifier::MetaLeft));
+    assert_eq!(modifier_keysym(0xffe8, Some(0xffe8)), Some(crate::Modifier::MetaRight));
+    // Shifted Alt_L/Alt_R producing Meta_L/Meta_R must stay AltLeft/AltRight, not override to Meta.
+    assert_eq!(modifier_keysym(0xffe7, Some(0xffe9)), None);
+    assert_eq!(modifier_keysym(0xffe8, Some(0xffea)), None);
+    assert_eq!(modifier_keysym(0xffe9, Some(0xffe9)), None);
 }
 
 #[test]
@@ -394,13 +407,13 @@ fn has_pending_events_tracks_foreign_queue_until_dispatched_and_false_when_close
         assert!(layer.has_pending_events(), "queued event must make has_pending_events return true");
 
         let changes = layer.dispatch();
-        assert_eq!(changes.scale, Some(2));
+        assert_eq!(changes.scale, Some(crate::platform::layer_shell_machine::scale::SurfaceScale::Integer(2)));
         assert!(!layer.has_pending_events(), "dispatch must clear pending events");
 
         // Compositor closes the layer surface (zwlr_layer_surface_v1.closed opcode 1).
         // It waits for a wl_display.sync roundtrip before reporting Closed so an unplug's
         // wl_registry.global_remove can overtake it.
-        let layer_proto_id = layer.layer.id().protocol_id();
+        let layer_proto_id = layer.layer().id().protocol_id();
         send_msg(&mut server_tx, layer_proto_id, 1, &[])?;
         host_read_once(&host);
         assert!(layer.has_pending_events());
@@ -577,7 +590,7 @@ fn drop_destroys_all_proxies_and_drains_queued_events_so_event_queue_does_not_le
         let cb2_proto_id = cb2_id.protocol_id();
         let surface_id = layer.surface.id();
         let surface_proto_id = surface_id.protocol_id();
-        let layer_id = layer.layer.id();
+        let layer_id = layer.layer().id();
         let shell = layer.globals.layer_shell().expect("shell");
         let shell_id = shell.id();
         let compositor_id = layer.globals.compositor().id();
@@ -587,7 +600,7 @@ fn drop_destroys_all_proxies_and_drains_queued_events_so_event_queue_does_not_le
             ("compositor", Arc::downgrade(layer.globals.compositor().object_data().unwrap())),
             ("shell", Arc::downgrade(shell.object_data().unwrap())),
             ("surface", Arc::downgrade(layer.surface.object_data().unwrap())),
-            ("layer", Arc::downgrade(layer.layer.object_data().unwrap())),
+            ("layer", Arc::downgrade(layer.layer().object_data().unwrap())),
             ("frame_callback", Arc::downgrade(cb2.object_data().unwrap())),
         ];
         drop(shell);

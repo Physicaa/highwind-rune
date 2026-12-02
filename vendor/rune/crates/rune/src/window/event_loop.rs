@@ -14,9 +14,12 @@ use super::{WakeEvent, Windows};
 use super::Factory;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
     let accessory = app.accessory;
-    run_configured(Box::new(move |_| vec![WindowSpec::from_app("main", app).into()]), args, accessory)
+    let single_instance_dbus = app.single_instance_dbus;
+    let prewarm = app.gpu.is_none();
+    run_configured(Box::new(move |_| vec![WindowSpec::from_app("main", app).into()]), args, accessory, single_instance_dbus, prewarm)
 }
 
 pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptions) -> Result<(), String> {
@@ -26,7 +29,7 @@ pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptio
         return crate::platform::android::run_windows(factory);
     }
     #[cfg(not(target_os = "android"))]
-    run_configured(factory, args, options.accessory)
+    run_configured(factory, args, options.accessory, true, true)
 }
 
 /// Without a display (no `WAYLAND_DISPLAY` or `DISPLAY`, a refused X11 connection) the event
@@ -113,14 +116,14 @@ pub(crate) fn exit_action(
 }
 
 #[cfg(target_arch = "wasm32")]
-fn run_configured(_: Factory, _: Args, _: bool) -> Result<(), String> {
+fn run_configured(_: Factory, _: Args, _: bool, _: bool, _: bool) -> Result<(), String> {
     Err("native window factories are unsupported on web; use App::run for one canvas".into())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
-fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), String> {
-    let _ = accessory;
+fn run_configured(factory: Factory, args: Args, accessory: bool, single_instance_dbus: bool, prewarm: bool) -> Result<(), String> {
+    let _ = (accessory, single_instance_dbus);
     // A relaunch goes on once the app it restarts has exited.
     crate::render::reopen_prewarm();
     crate::relaunch::wait_for_previous();
@@ -139,8 +142,10 @@ fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), S
     // before the loop runs), and what AppKit would otherwise wait for on this thread.
     #[cfg(target_os = "macos")]
     let beside = crate::platform::macos::launch::begin(!inactive).inspect_err(|_| crate::render::discard_prewarm())?;
-    // While AppKit starts up.
-    crate::render::prewarm_gpu();
+    // While AppKit starts up (skip when the app already supplied its own GPU).
+    if prewarm {
+        crate::render::prewarm_gpu();
+    }
     #[allow(unused_mut)]
     let mut builder = EventLoop::<WakeEvent>::with_user_event();
     #[cfg(target_os = "macos")]
@@ -217,9 +222,13 @@ fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), S
         on_display_close: Vec::new(),
         display_watch: super::displays::DisplayWatch::default(),
         power_watch: crate::power::PowerWatch::default(),
+        session_lock: super::session_lock::SessionLockController::default(),
         free_overlay_slots: Vec::new(),
+        #[cfg(all(debug_assertions, not(target_os = "android")))]
+        dev_state: None,
     };
     crate::open_url::incoming::prepare();
+    crate::open_url::instance::start_dbus(single_instance_dbus);
     crate::marks::mark("loop.run");
     let result = event_loop.run_app(&mut windows);
     crate::marks::mark("loop.exited");
@@ -230,6 +239,8 @@ fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), S
     {
         crate::platform::wayland::primary_selection::wire::shutdown();
         crate::platform::wayland::drop::shutdown();
+        #[cfg(x11)]
+        crate::platform::x11::drag_source::shutdown();
         crate::platform::wayland::backdrop::shutdown();
         crate::platform::wayland::presentation::shutdown();
         crate::platform::wayland::serial::wire::shutdown();

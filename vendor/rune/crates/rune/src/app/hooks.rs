@@ -81,6 +81,30 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Called once when a file drag from another app enters the window (`true`) and once when
+    /// that drag leaves the window or drops (`false`).
+    ///
+    /// Runs before element hover/move callbacks on enter (with [`Tx::drag_id`],
+    /// [`Tx::drag_paths`], [`Tx::drag_mods`], and [`Tx::drag_operations`] populated) and after
+    /// element hover-end and drop/reject callbacks on leave or drop (with those drag fields
+    /// cleared). Never fires duplicate `true` or `false` notifications for the same drag.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, FileDragId, el};
+    ///
+    /// #[derive(Default)]
+    /// struct State { active_drag: Option<FileDragId> }
+    ///
+    /// let spec = AppSpec::new("Files", (640.0, 480.0), State::default, |_, _| el());
+    /// let _app = App::new(spec).on_file_drag(|s, active, tx| {
+    ///     s.active_drag = if active { tx.drag_id() } else { None };
+    /// });
+    /// ```
+    pub fn on_file_drag(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.runtime.on_file_drag = Some(std::rc::Rc::new(f));
+        self
+    }
+
     /// Runs when a window rests: it has drawn nothing for 10 s (1 s while the system says memory
     /// is low), or it was hidden, minimised or covered whole. By then its renderer and Rune's
     /// own caches have given back what they keep for frames to come (`window::rest`); this is
@@ -320,6 +344,58 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Runs on the UI thread with the full raw command-line arguments and caller working directory
+    /// ([`crate::LaunchArgs`]) of every secondary process handed off by
+    /// [`crate::single_instance`] (Linux, Windows, and unbundled macOS executables).
+    ///
+    /// Preserves non-UTF-8 Unix filenames, arbitrary CLI flags, and relative paths alongside the
+    /// invoking process's `cwd`. Deliveries that arrive before the first window starts run before
+    /// its first frame; deliveries while running wake the event loop and run in a normal update
+    /// transaction. With several windows whose apps have the hook, the first still running
+    /// receives payloads.
+    ///
+    /// [`App::on_open_url`] and [`App::on_open_files`] continue to receive matching links and
+    /// `file://` URIs independently when also registered. When this hook handles a secondary
+    /// launch, Rune does not automatically fire [`App::on_reopen`]; bringing a window forward is
+    /// up to the hook (for example via [`AppHandle::open`]). Never called on web or mobile.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, LaunchArgs, el};
+    ///
+    /// let spec = AppSpec::new("Files", (720.0, 480.0), Vec::<LaunchArgs>::new, |_, _| el());
+    /// let _app = App::new(spec).on_open_args(|seen, launch, _| {
+    ///     seen.push(launch);
+    /// });
+    /// ```
+    pub fn on_open_args(mut self, f: impl Fn(&mut S, crate::LaunchArgs, &mut Tx) + 'static) -> Self {
+        self.on_open_args = Some(Box::new(f));
+        self
+    }
+
+    /// macOS: runs on the UI thread with the unique identifier of each CoreSpotlight item the
+    /// person opens from Spotlight (indexed with [`crate::spotlight_index`]).
+    ///
+    /// Handled through AppKit's `application:continueUserActivity:restorationHandler:` for
+    /// `CSSearchableItemActionType` (`"com.apple.corespotlightitem"`), extracting
+    /// `CSSearchableItemActivityIdentifier`. Launch-time opens arriving before the first window
+    /// starts are buffered and delivered before its first frame; opens while running wake the
+    /// event loop and run in a normal update transaction. With several windows whose apps have the
+    /// hook, the first still running receives opens. Bringing a window forward is up to the app
+    /// (for example via [`AppHandle::open`]). Never called on non-macOS platforms.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// let spec = AppSpec::new("Notes", (640.0, 420.0), Vec::<String>::new, |_, _| el());
+    /// let _app = App::new(spec).on_spotlight_open(|opened, id, _| {
+    ///     opened.push(id);
+    /// });
+    /// ```
+    pub fn on_spotlight_open(mut self, f: impl Fn(&mut S, String, &mut Tx) + 'static) -> Self {
+        self.on_spotlight_open = Some(Box::new(f));
+        self
+    }
+
     /// Runs on the UI thread each time the native window is created (again after a Wayland
     /// close or a GPU release): set its icon or native styles through
     /// `WindowHandle::with_raw_handle`.
@@ -409,6 +485,82 @@ impl<S: 'static> App<S> {
         f: impl FnMut(&crate::DisplayEvent, &[crate::Display]) + 'static,
     ) -> Self {
         self.on_displays = Some(Box::new(f));
+        self
+    }
+
+    /// Opts this window into catching panics inside its `view`, virtual row builders, `poll`,
+    /// event handlers, and update callbacks in both debug and release builds (off by default).
+    ///
+    /// When `enabled` is `true`, a panic in this window discards the failed view build or
+    /// handler transaction without poisoning Rune's internal state, leaves the process's
+    /// installed panic hook untouched, keeps other windows running, and shows Rune's built-in
+    /// fallback UI (with Reload and Copy details buttons). Use [`Self::recover_panics_with`] to
+    /// supply a custom fallback element and [`Self::on_panic`] to inspect or reset state when a
+    /// panic is caught. Requires compiling with `panic = "unwind"` (Rust's default); under
+    /// `panic = "abort"` this setting is a safe no-op.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Editor", (800.0, 600.0), || (), |_, _| el()))
+    ///     .recover_panics(true)
+    ///     .run();
+    /// ```
+    pub fn recover_panics(mut self, enabled: bool) -> Self {
+        self.runtime.recover_panics = enabled;
+        self
+    }
+
+    /// Opts this window into per-window panic recovery with a custom fallback view.
+    ///
+    /// Calls `fallback` whenever this window is in panic recovery; render a button that calls
+    /// [`Tx::recover_panic`] (and optionally resets app state) to resume normal rendering. If
+    /// `fallback` itself panics, Rune falls back to its built-in recovery UI. Requires
+    /// `panic = "unwind"`; under `panic = "abort"` this setting is a safe no-op.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, col, el, text};
+    ///
+    /// App::new(AppSpec::new("Editor", (800.0, 600.0), || (), |_, _| el()))
+    ///     .recover_panics_with(|_, report, _| {
+    ///         col()
+    ///             .child(text(report.details()))
+    ///             .child(el().on_press_tx_any(|tx| tx.recover_panic()).child(text("Reload")))
+    ///     })
+    ///     .run();
+    /// ```
+    pub fn recover_panics_with(
+        mut self,
+        fallback: impl Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El + 'static,
+    ) -> Self {
+        self.runtime.recover_panics = true;
+        self.runtime.panic_fallback = Some(std::rc::Rc::new(fallback));
+        self
+    }
+
+    /// Registers a per-window callback invoked whenever opt-in panic recovery catches a panic
+    /// in this window, enabling panic recovery if not already enabled.
+    ///
+    /// Runs with mutable access to the window's state and a fresh [`Tx`] so the app can record
+    /// diagnostics, reset broken state, or announce recovery. If `f` itself panics, its
+    /// transaction is dropped and the fallback UI stays visible. Requires `panic = "unwind"`;
+    /// under `panic = "abort"` this setting is a safe no-op.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// #[derive(Default)]
+    /// struct State { last_error: Option<String> }
+    ///
+    /// App::new(AppSpec::new("Editor", (800.0, 600.0), State::default, |_, _| el()))
+    ///     .on_panic(|state, report, _tx| {
+    ///         state.last_error = Some(report.details());
+    ///     })
+    ///     .run();
+    /// ```
+    pub fn on_panic(mut self, f: impl Fn(&mut S, &crate::PanicReport, &mut Tx) + 'static) -> Self {
+        self.runtime.recover_panics = true;
+        self.runtime.on_panic = Some(std::rc::Rc::new(f));
         self
     }
 }

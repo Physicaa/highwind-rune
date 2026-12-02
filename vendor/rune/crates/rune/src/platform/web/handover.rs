@@ -63,6 +63,7 @@ impl Browser {
             return false;
         }
         if !loss.is_webgl() {
+            self.shared_webgpu = None;
             return self.handle_webgpu_loss(event_loop, why);
         }
         match web_math::loss_action_for_policy(self.gpu_loss_policy, true, self.start == Start::GpuFirst, self.embedded, self.document) {
@@ -185,6 +186,7 @@ impl Browser {
             r.last_presented = None;
             r.draw.enter_terminal_failed();
             r.app.release_compositor_gpu();
+            r.app.cancel_frame_captures(crate::CaptureError::DeviceLost);
             r.teardown_terminal_input(window.as_ref());
         }
         self.proxy.send_event(Wake::App).ok();

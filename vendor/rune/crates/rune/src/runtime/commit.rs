@@ -100,6 +100,8 @@ pub(crate) struct CommitState {
     mounted_gen: u64,
     /// Whether layout feedback may still cause a commit (see `layout_read`).
     feedback: layout_read::Feedback,
+    /// Opt-in per-window panic recovery state (`App::recover_panics`).
+    pub(crate) panic: panic_recovery::PanicRecovery,
 }
 
 impl CommitState {
@@ -142,6 +144,7 @@ impl CommitState {
             mounted_seen: HashSet::default(),
             mounted_gen: 0,
             feedback: Default::default(),
+            panic: Default::default(),
             #[cfg(debug_assertions)]
             last_commit_clock: f64::NEG_INFINITY,
         }
@@ -519,11 +522,14 @@ pub(super) struct Measurement<'a> {
     pub(super) keyboard_inset: f32,
     pub(super) maximized: bool,
     pub(super) full_screen: bool,
+    pub(super) keep_awake: bool,
     pub(super) window_backdrop: crate::WindowBackdrop,
     pub(super) window_backdrop_supported: u8,
     pub(super) renderer_kind: crate::RendererKind,
     /// Caption buttons drawn over the view's root.
     pub(super) caption: Option<crate::titlebar::Caption>,
+    /// Interior resize bands drawn over the view's root for Wayland `DecorationMode::Server`.
+    pub(super) server_resize_edges: Option<crate::titlebar::linux::Sides>,
     pub(super) system_accent: crate::SystemAccent,
     pub(super) system_contrast: Option<crate::SystemContrast>,
     pub(super) system_increased_contrast: bool,
@@ -580,6 +586,8 @@ pub(super) struct Measurement<'a> {
     pub(super) primary_pointer_read: bool,
     pub(super) layout_seen: layout_read::LayoutRects,
     pub(super) layout_reads: layout_read::LayoutReads,
+    pub(super) panic: &'a mut panic_recovery::PanicRecovery,
+    pub(super) clock: f64,
 }
 
 /// Owned result of completed measurement. Scene mutation consumes this once; retries never
@@ -671,6 +679,7 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }
         self.prune_text_selection();
+        self.flush_pending_panic_hook(app);
         budget.end(self.commit.watch.cause);
     }
 
@@ -708,6 +717,7 @@ pub(super) fn unwrapped_width(style: &mut CompactStyle, vertical: bool) {
     let w = style.size().width;
     if w.is_auto() || w == Dimension::percent(1.0) {
         style.set_width(Dimension::max_content());
+        if style.flex_basis() == Dimension::ZERO { style.set_flex_basis(auto()); }
         if style.min_size().width.is_auto() { style.set_min_width(percent(1.0)); }
     }
     style.set_flex_shrink(0.0);

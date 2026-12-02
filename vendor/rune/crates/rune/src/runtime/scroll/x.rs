@@ -318,7 +318,7 @@ impl WheelLock {
     /// A delta arrived at `now`, on (dx, dy) points: a gesture idle too long, ended, with
     /// different modifiers, or wholly on the other axis (Shift let go, a tilt, a second wheel),
     /// is over, and this delta starts the next.
-    fn delta(&mut self, now: f64, dx: f32, dy: f32, mods: crate::Mods, pending: Option<Attempt>) {
+    fn delta(&mut self, now: f64, dx: f32, dy: f32, mods: crate::Mods, pending: Option<Attempt>) -> bool {
         let phased = self.phase.phased();
         let idle = if phased { PHASED_IDLE } else { WHEEL_IDLE };
         let flipped = !phased && self.run.arriving().horizontal().is_some_and(|h| if h { dx == 0.0 } else { dy == 0.0 });
@@ -331,6 +331,7 @@ impl WheelLock {
         }
         self.mods = Some(mods);
         self.phase = self.phase.moving(now);
+        stale && phased && !ended
     }
 
     /// The viewport a vertical delta `dy` at (x, y) at `now` keeps to, when it continues the run.
@@ -366,9 +367,10 @@ impl WheelLock {
     pub(in crate::runtime) fn end_vertical(&mut self) { self.vertical = None; }
 
     /// The platform began a gesture at `now`: its first delta picks the axis afresh, unless it
-    /// is the momentum of one that just ended.
-    fn began(&mut self, now: f64, active: bool, queued: bool, pending: Option<Attempt>) {
-        let momentum = !self.phase.momentum() && (active || queued) && self.phase.ended().is_some_and(|e| now - e <= MOMENTUM_GAP);
+    /// is the momentum of one that just ended (`os_momentum`: macOS sends its own momentum phase;
+    /// hosts with synthesized momentum start a fresh gesture on every `Began`).
+    fn began(&mut self, now: f64, active: bool, queued: bool, pending: Option<Attempt>, os_momentum: bool) {
+        let momentum = os_momentum && !self.phase.momentum() && (active || queued) && self.phase.ended().is_some_and(|e| now - e <= MOMENTUM_GAP);
         // A new touch is a new run; its momentum keeps the one it has.
         if !momentum { self.restart(pending); self.vertical = None; }
         self.phase = if momentum { WheelPhase::Momentum { at: now } } else { WheelPhase::Phased { at: now } };
@@ -462,15 +464,16 @@ impl requests::ScrollTables {
     /// is over, and this delta starts the next. Without phases, a modifier change or a delta
     /// wholly on the other axis (Shift let go, a tilt, a second wheel) also starts a new gesture.
     #[inline]
-    pub(in crate::runtime) fn wheel_delta(&mut self, now: f64, dx: f32, dy: f32, mods: crate::Mods, pending: Option<Attempt>) {
+    pub(in crate::runtime) fn wheel_delta(&mut self, now: f64, dx: f32, dy: f32, mods: crate::Mods, pending: Option<Attempt>) -> bool {
         self.drop_holds();
-        self.wheel_lock.delta(now, dx, dy, mods, pending);
+        self.wheel_lock.delta(now, dx, dy, mods, pending)
     }
 
     #[inline]
     pub(super) fn wheel_began_at(&mut self, now: f64, queued: bool, pending: Option<Attempt>) {
         let active = self.wheel_lock.owner() != &WheelOwner::Unpicked;
-        self.wheel_lock.began(now, active, queued, pending);
+        let os_momentum = !self.trackpad_momentum();
+        self.wheel_lock.began(now, active, queued, pending, os_momentum);
     }
 
     #[inline]
@@ -490,7 +493,7 @@ impl requests::ScrollTables {
         let frame = mode::XFrame { spring: st.spring, dt, catch_up, scale, land_wheel };
         let max = st.x.max;
         let stepped = st.x.motion.step(&mut st.x.offset, max, frame);
-        if stepped.wheel { st.moved(); }
+        if stepped.by_hand { st.moved(); }
         if let Some(source) = stepped.source { st.note_source(source); }
         let moving = stepped.moving;
         let clamped = st.x.offset.clamp(0.0, st.x.max);
@@ -541,7 +544,38 @@ impl RuntimeCore {
     pub(in crate::runtime) fn wheel_scroll_for(&mut self, gesture: Attempt, ev: crate::WheelEvent, phased: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
         let (x, y) = (ev.x, ev.y);
         let (dx, dy) = shift_scroll_delta(ev);
+        let synth_trackpad = self.scroll.trackpad_momentum() && phased && ev.precise && !ev.notch && !ev.momentum;
+        if synth_trackpad {
+            if ev.phase == crate::GesturePhase::Began && matches!(self.scroll.trackpad_state(), scroll_trackpad::State::Idle) {
+                self.trackpad_began(self.now_clock());
+            }
+            if dx != 0.0 || dy != 0.0 {
+                if self.reduced_motion || self.settled {
+                    self.cancel_trackpad_pan_clamped();
+                    self.wheel_scroll_axes(gesture, x, y, dx, dy, ev, phased, start);
+                } else {
+                    self.scroll.wheel_lock.sync_gesture(gesture);
+                    let horizontal = match self.scroll.wheel_lock.keeps_axis(gesture, dx, dy, phased) {
+                        Some(h) => h,
+                        None => {
+                            let scroller = (dx.abs() > dy.abs()).then(|| self.scroll_at_axis_from(x, y, true, start)).flatten();
+                            self.scroll.wheel_lock.repick(gesture, scroller)
+                        }
+                    };
+                    self.trackpad_pan_delta(gesture, x, y, dx, dy, ev.mods, horizontal, start);
+                }
+            }
+            if ev.phase == crate::GesturePhase::Ended {
+                self.trackpad_ended(self.now_clock());
+            }
+            return;
+        }
         if dx == 0.0 && dy == 0.0 { return; }
+        self.wheel_scroll_axes(gesture, x, y, dx, dy, ev, phased, start);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wheel_scroll_axes(&mut self, gesture: Attempt, x: f32, y: f32, dx: f32, dy: f32, ev: crate::WheelEvent, phased: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
         self.scroll.wheel_lock.sync_gesture(gesture);
         // Without phases, a delta wholly on the other axis is another wheel turning (Shift let
         // go, a tilt, a second device), so it picks afresh rather than being dropped.
@@ -572,18 +606,25 @@ impl RuntimeCore {
         let queued = self.wheel_queued(Some(gesture));
         let pending = self.wheel_pending();
         self.scroll.wheel_began_at(now, queued, pending);
+        if self.scroll.trackpad_momentum() {
+            self.trackpad_began(now);
+        }
     }
 
     /// The platform ended a trackpad gesture (`TouchPhase::Ended` or `Cancelled`).
     pub fn wheel_ended(&mut self) {
         let now = self.now_clock();
         self.scroll.wheel_ended_at(now);
+        if self.scroll.trackpad_momentum() && !self.wheel_queued(None) {
+            self.trackpad_ended(now);
+        }
     }
 
     /// The window lost the pointer or focus: a gesture in progress won't report its end here.
     pub(in crate::runtime) fn wheel_lost(&mut self) {
         let pending = self.wheel_pending();
         self.scroll.wheel_lost(pending);
+        self.trackpad_lost();
     }
 
     /// Scrolls the horizontal viewport latched for `gesture` (or the innermost one at (x, y)) by
@@ -591,38 +632,57 @@ impl RuntimeCore {
     /// (`Self::wheel_notch`).
     #[allow(clippy::too_many_arguments)]
     fn wheel_x(&mut self, gesture: Attempt, x: f32, y: f32, dx: f32, notch: bool, momentum: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
-        self.release_hover_hold();
-        self.dismiss_help();
         let latched = match self.scroll.wheel_lock.owner_of(gesture) { Some(WheelOwner::Horizontal(id)) => Some(*id), _ => None }.filter(|id| {
             self.tree.node_index.get(id).is_some_and(|&i| self.is_scroll_viewport(i, true))
         });
-        let Some(id) = latched.or_else(|| self.scroll_at_axis_from(x, y, true, start)) else { return };
+        let Some(id) = latched.or_else(|| self.scroll_at_axis_from(x, y, true, start)) else {
+            self.release_hover_hold();
+            self.dismiss_help();
+            return;
+        };
+        self.interrupt_scroll_coast(Some((id, true)));
         let glides = notch && self.wheel_glides();
+        let curve_cfg = self.scroll.wheel_curve();
         let scale = f64::from(self.env.scale * self.zoom());
-        let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
+        let Some(st) = self.scroll.scrolls.get_mut(&id) else {
+            self.release_hover_hold();
+            self.dismiss_help();
+            return;
+        };
         let before = st.x.offset;
         if glides {
             let easing = matches!(st.x.motion, XMotion::Wheel(_));
-            let mut curve = match st.x.motion { XMotion::Wheel(c) => c, _ => scroll_wheel::WheelCurve::still(st.x.offset) };
+            let mut curve = match st.x.motion { XMotion::Wheel(c) => c, _ => scroll_wheel::WheelEase::still(st.x.offset, curve_cfg) };
             curve.follow(st.x.offset);
             let to = (curve.target() + st.x.toward(f64::from(dx))).clamp(0.0, st.x.max);
-            if !curve.retarget(to, scale) {
+            let moved = curve.retarget_with(to, scale, curve_cfg);
+            if moved {
+                st.x.motion = XMotion::Wheel(curve);
+                st.moved();
+            } else if easing {
                 // Sent back to where it is: it stays put.
-                if easing { st.x.motion = XMotion::Rest; }
-                return;
+                st.x.motion = XMotion::Rest;
             }
-            st.x.motion = XMotion::Wheel(curve);
-            st.moved();
-            log_event!(self, "wheel-x-notch {dx:.1}");
-            self.pointer.scroll_cancels_press(&self.tree, id);
+            // Release hover hold after entering XMotion::Wheel so layout_moving() is true.
+            self.release_hover_hold();
+            self.dismiss_help();
+            if moved {
+                log_event!(self, "wheel-x-notch {dx:.1}");
+                self.pointer.scroll_cancels_press(&self.tree, id);
+            }
             return;
         }
         st.x.offset = (st.x.offset + st.x.toward(f64::from(dx))).clamp(0.0, st.x.max);
         st.x.motion = XMotion::Rest;
         st.moved();
-        log_event!(self, "wheel-x {dx:.1}");
-        if st.x.offset != before {
+        let moved = st.x.offset != before;
+        if moved {
             st.note_source(if momentum { crate::ScrollSource::Momentum } else { crate::ScrollSource::Direct });
+        }
+        self.release_hover_hold();
+        self.dismiss_help();
+        log_event!(self, "wheel-x {dx:.1}");
+        if moved {
             self.pointer.scroll_cancels_press(&self.tree, id);
         }
     }
@@ -669,35 +729,51 @@ impl RuntimeCore {
 
     /// `Tx::scroll_into_view` on x: scrolls the nearest horizontal viewport around row `key`
     /// (within `scope`, when given) just far enough to show it, leaving its `El::scroll_margin`.
-    pub(in crate::runtime) fn reveal_row_x(&mut self, scope: Option<&str>, key: &str) {
-        let target = self.live_named(scope, key)
-            .map(|i| (i, self.tree.nodes[i].target[0], self.tree.nodes[i].local.w))
-            .or_else(|| {
-                let (i, [x0, _, x1, _]) = self.highlight_target_in(&self.tree.nodes, scope, key)?;
-                (!self.subtree_exiting(i)).then_some((i, x0, (x1 - x0).max(0.0)))
-            });
-        let Some((i, target_x, target_w)) = target else { return };
-        let Some(v) = std::iter::successors(self.tree.nodes[i].parent, |&p| self.tree.nodes[p].parent)
-            .take_while(|&p| in_scope(&self.tree.nodes[p].path, scope))
-            .find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.x()) else { return };
-        let view = &self.tree.nodes[v];
-        // From the viewport's start edge: its right, right to left.
-        let start = match view.flow {
-            crate::el::Flow::Ltr => target_x - view.target[0],
-            crate::el::Flow::Rtl => view.target[2] - (target_x + target_w),
-        };
-        let (left, width, viewport) = (f64::from(start), f64::from(target_w), f64::from(view.local.w));
-        let (margin, id) = (f64::from(view.scroll_edges.margin), view.id);
-        // A vertical reveal may have just mounted rows (virtual ones) that widened the content.
-        let max = self.scroll_overflow_x(v).max(0.0);
-        let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
-        st.x.max = max;
-        let offset = scroll_edge::reveal(st.x.offset, left, width, viewport, margin).clamp(0.0, max);
-        if offset == st.x.offset { return; }
-        st.x.offset = offset;
-        st.x.motion = XMotion::Rest;
-        st.moved();
-        st.note_source(crate::ScrollSource::Programmatic);
+    pub(in crate::runtime) fn reveal_row_x(&mut self, app: &mut dyn AppDriver, scope: Option<&str>, key: &str, instant: bool) {
+        for pass in 0..4 {
+            let geometry = self.live_named(scope, key)
+                .map(|i| (i, self.tree.nodes[i].target[0], self.tree.nodes[i].local.w))
+                .or_else(|| {
+                    let (i, [x0, _, x1, _]) = self.highlight_target_in(&self.tree.nodes, scope, key)?;
+                    (!self.subtree_exiting(i)).then_some((i, x0, (x1 - x0).max(0.0)))
+                })
+                .and_then(|(i, target_x, target_w)| {
+                    let v = std::iter::successors(self.tree.nodes[i].parent, |&p| self.tree.nodes[p].parent)
+                        .take_while(|&p| in_scope(&self.tree.nodes[p].path, scope))
+                        .find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.x())?;
+                    let view = &self.tree.nodes[v];
+                    let start = match view.flow {
+                        crate::el::Flow::Ltr => target_x - view.target[0],
+                        crate::el::Flow::Rtl => view.target[2] - (target_x + target_w),
+                    };
+                    Some((v, f64::from(start), f64::from(target_w), f64::from(view.local.w)))
+                })
+                .or_else(|| {
+                    let (list, index) = self.resolve_virtual_row(scope, key)?;
+                    if !list.horizontal { return None; }
+                    let id = *self.tree.path_ids.get(&list.scroll_path)?;
+                    let v = *self.tree.node_index.get(&id)?;
+                    let left = f64::from(list.top + list.pad_left + list.item_offset(index));
+                    let width = f64::from(list.item_extent(index));
+                    Some((v, left, width, f64::from(list.viewport)))
+                });
+            let Some((v, left, width, viewport)) = geometry else { return };
+            let (margin, id) = (f64::from(self.tree.nodes[v].scroll_edges.margin), self.tree.nodes[v].id);
+            let max = self.scroll_overflow_x(v).max(0.0);
+            let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
+            st.x.max = max;
+            let offset = scroll_edge::reveal(st.x.offset, left, width, viewport, margin).clamp(0.0, max);
+            if (offset - st.x.offset).abs() < 1e-6 && pass > 0 { return; }
+            if offset != st.x.offset {
+                st.x.offset = offset;
+                st.x.motion = XMotion::Rest;
+                st.moved();
+                st.note_source(crate::ScrollSource::Programmatic);
+            }
+            let window = if pass == 0 { self.virtual_window_changed() } else { self.virtual_viewport_uncovered() };
+            if !window { return; }
+            self.commit_virtual_scroll(app, &Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() });
+        }
     }
 }
 

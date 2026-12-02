@@ -1,9 +1,11 @@
 //! Leaf content painting inside a box: vector shapes, images, icons and rich text.
 
 mod clip;
-mod icon;
+pub(in crate::runtime::paint) mod icon;
 mod shape;
 mod text;
+
+pub(in crate::runtime) use text::GradientGlyphCache;
 
 use super::*;
 
@@ -20,6 +22,9 @@ pub(in crate::runtime) struct LeafBox {
     pub origin_pt: [f32; 2],
     /// Laid-out `[width, height]` in points (with growth-row height), passed to `El::shape_with`.
     pub shape_size: [f32; 2],
+    /// Direct clockwise rotation `(angle, pivot)` in device px for a pure shape leaf that bypassed
+    /// `open_turned_layer`.
+    pub direct_turn: Option<(f32, [f32; 2])>,
     /// Inherited rigid translation in device px (scrolls, sticky shifts, growth rows, containment).
     pub rigid: [f32; 2],
     /// Whether pixel snapping is active for this node.

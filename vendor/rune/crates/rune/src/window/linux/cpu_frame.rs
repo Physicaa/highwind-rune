@@ -72,6 +72,8 @@ impl Cpu {
 impl RetiredCpu {
     /// The CPU side back, where the display allows that (`Retired::revive`); its next frame is
     /// painted and sent whole.
+    // Returns `Err(self)` by value to preserve ownership without heap-allocating.
+    #[allow(clippy::result_large_err)]
     pub(super) fn revive(self) -> Result<Cpu, RetiredCpu> {
         let RetiredCpu { frames, mut painter, radius } = self;
         match frames.revive() {
@@ -87,24 +89,56 @@ impl RetiredCpu {
 
 pub(in crate::window) use crate::window::cpu_first::opens_on_cpu;
 
+type HandoverRejected = (
+    Arc<Window>,
+    Option<crate::a11y::Adapter>,
+    Option<crate::platform::wayland::transient::TransientGuard>,
+);
+
 impl Host {
     /// The rest of `try_create` for an opaque window that opens on the CPU: no GPU, no surface. A
     /// Wayland window comes on screen with its first frame (it has no buffer, and so isn't
     /// shown, before). `Err` gives the window back when the display takes no CPU frames, for
     /// `try_create` to open it on the GPU.
-    pub(in crate::window) fn open_on_cpu(&mut self, event_loop: &ActiveEventLoop, window: Arc<Window>, a11y: Option<crate::a11y::Adapter>, built: bool) -> Result<(), (Arc<Window>, Option<crate::a11y::Adapter>)> {
-        self.open_on_cpu_with_job(event_loop, window, a11y, built, GpuJob::Waiting { tries: 0, retry_at: None })
+    // Returns owned window, accessibility adapter, and Wayland transient guard on Err without boxing.
+    #[allow(clippy::result_large_err)]
+    pub(in crate::window) fn open_on_cpu(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window: Arc<Window>,
+        a11y: Option<crate::a11y::Adapter>,
+        wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
+        built: bool,
+    ) -> Result<(), HandoverRejected> {
+        self.open_on_cpu_with_job(event_loop, window, a11y, wayland_transient, built, GpuJob::Waiting { tries: 0, retry_at: None })
     }
 
     /// Fallback for a transparent window whose pre-swapchain GPU startup failed: opens on the CPU
     /// with alpha buffers (`wl_shm` ARGB8888 or X11 32-bit ARGB, falling back to 24-bit opaque
     /// with the theme background if the display gives no alpha) and `GpuJob::Failed` so Vulkan
     /// is never retried in a loop.
-    pub(in crate::window) fn open_on_cpu_fallback(&mut self, event_loop: &ActiveEventLoop, window: Arc<Window>, a11y: Option<crate::a11y::Adapter>, built: bool) -> Result<(), (Arc<Window>, Option<crate::a11y::Adapter>)> {
-        self.open_on_cpu_with_job(event_loop, window, a11y, built, GpuJob::Failed)
+    #[allow(clippy::result_large_err)]
+    pub(in crate::window) fn open_on_cpu_fallback(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window: Arc<Window>,
+        a11y: Option<crate::a11y::Adapter>,
+        wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
+        built: bool,
+    ) -> Result<(), HandoverRejected> {
+        self.open_on_cpu_with_job(event_loop, window, a11y, wayland_transient, built, GpuJob::Failed)
     }
 
-    fn open_on_cpu_with_job(&mut self, event_loop: &ActiveEventLoop, window: Arc<Window>, a11y: Option<crate::a11y::Adapter>, built: bool, job: GpuJob) -> Result<(), (Arc<Window>, Option<crate::a11y::Adapter>)> {
+    #[allow(clippy::result_large_err)]
+    fn open_on_cpu_with_job(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window: Arc<Window>,
+        a11y: Option<crate::a11y::Adapter>,
+        wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
+        built: bool,
+        job: GpuJob,
+    ) -> Result<(), HandoverRejected> {
         let phys = window.inner_size();
         let size = drawable_size(None, (phys.width, phys.height), max_surface_dim(None));
         // A client-side frame's window keeps its pixels' alpha for the frame's corner arcs; a
@@ -112,7 +146,7 @@ impl Host {
         // servers without a 32-bit ARGB visual).
         let client_frame = self.client_frame(&window);
         let want_alpha = client_frame || self.options.transparent;
-        let Some(frames) = Frames::new(&window, size, want_alpha) else { return Err((window, a11y)) };
+        let Some(frames) = Frames::new(&window, size, want_alpha) else { return Err((window, a11y, wayland_transient)) };
         let has_alpha = frames.has_alpha();
         crate::render::cpu_boot::attach_text(&mut self.app.rt_mut().text.atlas);
         let cpu = Cpu { frames, painter: CpuPainter::new(crate::window::cpu_first::painter_threads()), radius: 0. };
@@ -156,6 +190,7 @@ impl Host {
                 wayland_present: (self.wayland && self.frame_presented.wanted())
                     .then(|| crate::platform::wayland::presentation::SurfacePresentation::for_window(&window))
                     .flatten(),
+                wayland_transient,
                 float_on_open: crate::window::chrome::float_on_open::State::new(self.float_on_open),
                 ..Default::default()
             },
@@ -179,6 +214,7 @@ impl Host {
         });
         self.apply_window_color_scheme();
         self.sync_window_backdrop(false);
+        self.sync_keep_awake();
         self.apply_placement(event_loop);
         if !self.announce_created(false) { return Ok(()); }
         if let Some(w) = self.win.as_mut() {
@@ -336,6 +372,17 @@ impl FrameHost for CpuWindowFrame<'_> {
         match painted {
             Ok(painted) => {
                 clear_corners(canvas.bytes, stride, (width, height), radius, &painted.rects);
+                let captures = rt.take_frame_captures();
+                if !captures.is_empty() {
+                    crate::frame::capture::capture_cpu_buffer(
+                        canvas.bytes,
+                        (width, height),
+                        stride,
+                        rt.env.scale,
+                        captures,
+                        &mut |id, res| self.host.frame_capture.send(id, res),
+                    );
+                }
                 crate::marks::mark_once(&FIRST_PAINT, "frame.first.painted");
                 if !kept { self.owed = true; }
                 RenderPrep::Ready(Some(painted.rects))
@@ -348,6 +395,17 @@ impl FrameHost for CpuWindowFrame<'_> {
                     && let Ok(painted) = painter.paint(&scene.degraded(true), &mut Target::with_stride(&mut *canvas.bytes, width, height, stride))
                 {
                     clear_corners(canvas.bytes, stride, (width, height), radius, &painted.rects);
+                    let captures = rt.take_frame_captures();
+                    if !captures.is_empty() {
+                        crate::frame::capture::capture_cpu_buffer(
+                            canvas.bytes,
+                            (width, height),
+                            stride,
+                            rt.env.scale,
+                            captures,
+                            &mut |id, res| self.host.frame_capture.send(id, res),
+                        );
+                    }
                     crate::marks::mark_once(&FIRST_PAINT, "frame.first.painted");
                     if !kept { self.owed = true; }
                     return RenderPrep::Ready(Some(painted.rects));
@@ -385,6 +443,22 @@ impl FrameHost for CpuWindowFrame<'_> {
         if prepared.is_some() && let Some(l) = self.host.win.as_mut() {
             crate::marks::mark_once(&FIRST_CPU, "frame.first.cpu");
             if !l.first_frame.ready() { l.first_frame.gpu_done(); }
+            if self.host.app.rt().has_pending_subtree_captures() {
+                let rt = self.host.app.rt_mut();
+                let requests = rt.take_subtree_captures();
+                if let Some(cpu) = l.native.mode.cpu() {
+                    for (id, key) in requests {
+                        let res = cpu.painter.capture_subtree_core(rt, &key);
+                        rt.resolve_subtree_capture(id, res);
+                    }
+                } else {
+                    for (id, key) in requests {
+                        let res = rt.capture_subtree_pixels_core(&key);
+                        rt.resolve_subtree_capture(id, res);
+                    }
+                }
+                l.request_redraw();
+            }
         }
         crate::time::now()
     }
@@ -412,12 +486,16 @@ impl FrameHost for CpuWindowFrame<'_> {
             false,
         );
         // Motion's next frame: a Wayland compositor says when (its frame callback holds winit's
-        // redraw until then), if this frame sent it anything; otherwise the display's refresh
-        // interval from now, as nothing else paces a CPU frame.
+        // redraw until then) once we ask for the redraw, if this frame sent it anything; otherwise
+        // the display's refresh interval from now, as nothing else paces a CPU frame.
         let paced = self.sent && l.native.mode.cpu().is_some_and(|cpu| cpu.frames.paced());
-        if !self.host.idle && !paced {
-            let hz = l.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(60., |mhz| f64::from(mhz) / 1000.);
-            l.backoff_step(BackoffEvent::At(crate::time::now() + std::time::Duration::from_secs_f64(1. / hz.clamp(24., 480.))));
+        match next_cpu_frame(self.host.idle, paced) {
+            NextCpuFrame::Idle => {}
+            NextCpuFrame::RequestRedraw => l.request_redraw(),
+            NextCpuFrame::Backoff => {
+                let hz = l.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(60., |mhz| f64::from(mhz) / 1000.);
+                l.backoff_step(BackoffEvent::At(crate::time::now() + std::time::Duration::from_secs_f64(1. / hz.clamp(24., 480.))));
+            }
         }
         self.host.meter.set_pacing(l.pacing_state(!self.host.idle));
     }
@@ -446,6 +524,27 @@ pub(super) fn clear_corners(bytes: &mut [u8], stride: usize, size: (u32, u32), r
                 for byte in &mut bytes[pixel..pixel + 4] { *byte = (f32::from(*byte) * keep + 0.5) as u8; }
             }
         }
+    }
+}
+
+/// How a Linux CPU-first window schedules its follow-up frame when settling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NextCpuFrame {
+    /// Nothing asks for another frame.
+    Idle,
+    /// Wayland frame callback will release winit's throttled redraw once we request it.
+    RequestRedraw,
+    /// Unpaced path (X11, or Wayland frame that presented nothing): pace by display refresh.
+    Backoff,
+}
+
+pub(super) fn next_cpu_frame(idle: bool, paced: bool) -> NextCpuFrame {
+    if idle {
+        NextCpuFrame::Idle
+    } else if paced {
+        NextCpuFrame::RequestRedraw
+    } else {
+        NextCpuFrame::Backoff
     }
 }
 

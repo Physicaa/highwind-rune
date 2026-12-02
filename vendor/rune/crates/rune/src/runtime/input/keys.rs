@@ -29,13 +29,17 @@ impl RuntimeCore {
             one.text_focused = false;
             if took { return true; }
         }
-        if self.element_key_preview(app, ev, one) { return true; }
-        if self.element_key(app, ev, one) { return true; }
+        let active_layer = self.active_key_layer();
+        let layer_scope = active_layer.filter(|&l| self.focus_inside_layer(l));
+        if let Some(layer) = active_layer && layer_scope.is_none() && self.run_key_layer(app, layer, ev, one) {
+            return true;
+        }
+        if self.element_key_preview(app, ev, one, layer_scope) { return true; }
+        if self.element_key(app, ev, one, layer_scope) { return true; }
         one.physical_key = None;
-        if self.default_button_key(app, ev, one) { return true; }
+        if self.default_button_key(app, ev, one, layer_scope) { return true; }
         one.physical_key = physical_key;
         if self.playground_nav(app, ev, one) { return true; }
-        if app_first && !app.playground_typing() && app.has_on_key() && Tx::took(app.on_key(ev, one), one) { return true; }
         if self.focused_input().is_some() {
             self.edit.input_click.clear_last();
         }
@@ -43,8 +47,15 @@ impl RuntimeCore {
             return true;
         }
         // Escape the focused element passed on closes the topmost open surface that asks
-        // (`El::on_escape`), wherever focus is, before a field's blur or a modal's dismissal.
-        if ev.key == crate::Key::Escape && ev.mods == crate::Mods::default() && self.escape_surface(app, one) { return true; }
+        // (`El::on_escape`), wherever focus is, before a field's blur, a modal's dismissal or
+        // the window's `on_key`.
+        if ev.key == crate::Key::Escape && ev.mods == crate::Mods::default() && self.escape_surface(app, one, layer_scope) { return true; }
+        if app_first && !app.playground_typing() && app.has_on_key() && Tx::took(app.on_key(ev, one), one) { return true; }
+        let mut layer_tried = false;
+        if let Some(layer) = layer_scope && ev.key == crate::Key::Escape {
+            layer_tried = true;
+            if self.run_key_layer(app, layer, ev, one) { return true; }
+        }
         one.physical_key = None;
         let read_only = self.focused_input_read_only();
         // Inside a list item or code block, Tab (and Shift+Tab in lists) edits the document by default.
@@ -64,7 +75,7 @@ impl RuntimeCore {
                 return true;
             }
         }
-        if self.focus_key(app, ev, shown, one) { return true; }
+        if self.focus_key(app, ev, shown, layer_scope, one) { return true; }
         if ev.edit_command() == Some('v') && let Some(target) = self.paste_target() {
             // Capture the target in event order, before another queued click can
             // change focus. An empty/image clipboard still consumes the command.
@@ -78,7 +89,7 @@ impl RuntimeCore {
         }
         let input_handles = match &ev.key {
             crate::edit::Key::Function(_) | crate::edit::Key::ContextMenu | crate::edit::Key::Tab | crate::edit::Key::PageUp | crate::edit::Key::PageDown
-            | crate::edit::Key::Insert | crate::edit::Key::PrintScreen | crate::edit::Key::ScrollLock | crate::edit::Key::Pause
+            | crate::edit::Key::Insert | crate::edit::Key::PrintScreen | crate::edit::Key::CapsLock | crate::edit::Key::NumLock | crate::edit::Key::ScrollLock | crate::edit::Key::ModeChange | crate::edit::Key::GroupNext | crate::edit::Key::Pause
             | crate::edit::Key::Media(_) | crate::edit::Key::BrowserBack | crate::edit::Key::BrowserForward => false,
             crate::edit::Key::Command(_) => match ev.edit_command() {
                 Some('a') => true,
@@ -87,6 +98,8 @@ impl RuntimeCore {
                 Some('b' | 'i' | 'u') => !read_only && self.focused_input().is_some_and(|i| i.edit.format_chord(ev).is_some()),
                 _ => false,
             },
+            // Hyper / distinct XKB Meta chords never insert text and reach app key handlers.
+            crate::edit::Key::Text(_) if one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta() => false,
             // Alt+Space is the window menu's, so a field leaves it to the shell.
             _ if ev.is_window_menu_chord() => false,
             _ => !ev.is_command_chord() || ev.control_binding().is_some(),
@@ -128,6 +141,9 @@ impl RuntimeCore {
             return true;
         }
         one.physical_key = physical_key;
+        if let Some(layer) = layer_scope && !layer_tried && self.run_key_layer(app, layer, ev, one) {
+            return true;
+        }
         if !app_first && !app.playground_typing() && app.has_on_key() && Tx::took(app.on_key(ev, one), one) {
             if self.has_secure_focus() { log_event!(self, "key [redacted]"); } else { log_event!(self, "key {:?}", ev.key); }
             return true;
@@ -370,7 +386,7 @@ impl RuntimeCore {
     ) -> bool {
         if self.focused_input_disabled() { return false; }
         let Some(path) = self.kbd.focus.owned() else { return false };
-        let Some((access, submit, change, selection_change, animate_layout, single_line, max_len, secure, revealed_override, line_home_end_override)) =
+        let Some((access, submit, change, selection_change, animate_layout, single_line, max_len, secure, revealed_override, line_home_end_override, concealed_override, replacements_override, byte_order_override)) =
             self.focused_input().map(|i| (
                 i.access.clone(),
                 i.submit.clone(),
@@ -382,26 +398,55 @@ impl RuntimeCore {
                 i.edit.is_secure(),
                 i.revealed_override,
                 i.line_home_end_override,
+                i.concealed_override.clone(),
+                i.replacements_override.clone(),
+                i.byte_order_override,
             ))
         else {
             return false;
         };
         let Some(access) = access else { return false };
         self.edit.input_click.clear_last();
-        {
+        let (saved_concealed, saved_replacements, saved_byte_order) = {
             let edit = access(app.states());
             edit.set_single_line(single_line);
             edit.set_max_len(max_len);
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
             if let Some(line_home_end) = line_home_end_override { edit.set_line_home_end(line_home_end); }
-        }
+            let sc = concealed_override.map(|ranges| {
+                let prev = edit.concealed().to_vec();
+                edit.set_concealed(ranges);
+                prev
+            });
+            let sr = replacements_override.map(|reps| {
+                let prev = edit.replacements().to_vec();
+                edit.set_replacements(reps);
+                prev
+            });
+            let sb = byte_order_override.map(|bo| {
+                let prev = edit.is_byte_order();
+                edit.set_byte_order(bo);
+                prev
+            });
+            (sc, sr, sb)
+        };
         let before = change.as_ref().map(|_| zeroize::Zeroizing::new(access(app.states()).text.clone()));
         let before_sel = {
             let e = access(app.states());
             e.carets()
         };
+        let prev_commit = tx.commit;
         let mut out = f(app.states(), &access, tx);
+        if let Some(prev) = saved_concealed {
+            access(app.states()).set_concealed(prev);
+        }
+        if let Some(prev) = saved_replacements {
+            access(app.states()).set_replacements(prev);
+        }
+        if let Some(prev) = saved_byte_order {
+            access(app.states()).set_byte_order(prev);
+        }
         // Submit and Escape's blur act once per press; held keys still type, move and delete.
         if tx.key_repeat { out.submit = false; out.blur = false; }
         // Typing is the user's own hand: no animation.
@@ -441,7 +486,11 @@ impl RuntimeCore {
             sub(app.states(), tx);
         } else if out.submit {
             // A field with nothing to submit passes Return to the default button, as in a sheet.
-            self.press_default_button(app, tx);
+            let layer_scope = self.active_key_layer().filter(|&l| self.focus_inside_layer(l));
+            if !self.press_default_button_in(app, tx, layer_scope) && layer_scope.is_some() {
+                tx.commit = prev_commit;
+                return false;
+            }
         }
         true
     }
@@ -467,9 +516,9 @@ impl RuntimeCore {
     /// element itself, outermost first (DOM capture-phase `keydown` / WPF `PreviewKeyDown`).
     /// Runs for focused text fields too (including one scrolled out of a virtual list), stops at
     /// an active modal or inert boundary, and never runs on key-up.
-    pub(in crate::runtime) fn element_key_preview(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    pub(in crate::runtime) fn element_key_preview(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
         let i = match self.focused_index() {
-            Some(i) if self.can_focus(i) || (self.active_modal() == Some(i) && self.reachable(i)) => i,
+            Some(i) if self.can_focus(i) || (self.is_active_modal(i) && self.reachable(i)) => i,
             None if self.focused_input().is_some() => {
                 let Some(path) = self.kbd.focus.path() else { return false };
                 let Some(anc) = std::iter::successors(path.rsplit_once('/').map(|(head, _)| head), |p| p.rsplit_once('/').map(|(head, _)| head))
@@ -483,7 +532,7 @@ impl RuntimeCore {
             _ => return false,
         };
         let mut handlers: Vec<_> = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
-            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j))
+            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
             .filter_map(|j| self.tree.nodes[j].focus.key_preview.clone())
             .collect();
         handlers.reverse();
@@ -492,11 +541,11 @@ impl RuntimeCore {
 
     /// `El::on_key` handlers on the focused element and its ancestors, innermost first. A
     /// focused text field's keys stay its own.
-    pub(in crate::runtime) fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    pub(in crate::runtime) fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
         let Some(i) = self.focused_index() else { return false };
         if !self.can_focus(i) || self.focused_input().is_some() { return false; }
         let handlers: Vec<_> = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
-            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j))
+            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
             .filter_map(|j| self.tree.nodes[j].focus.key.clone())
             .collect();
         let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[i].flow == crate::el::Flow::Rtl);
@@ -571,7 +620,7 @@ impl RuntimeCore {
         // A key ends a middle-click autoscroll, and does nothing else.
         if self.pointer.autoscroll_key() { self.kbd.note_key_consumed(true); return; }
         // Escape cancels a held drag first, or releases an active pointer lock, and goes no further.
-        if ev.key == crate::Key::Escape && (self.cancel_drag() || self.release_pointer_lock()) {
+        if ev.key == crate::Key::Escape && (self.escape_drag() || self.release_pointer_lock()) {
             self.kbd.note_key_consumed(true);
             return;
         }
@@ -615,7 +664,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn app_paste_handler(&self) -> Option<crate::el::PasteFn> {
-        self.tree.nodes.get(self.active_modal().unwrap_or_else(|| self.app_root()))?.handlers.on_paste.clone()
+        self.tree.nodes.get(self.modal_tab_scope().unwrap_or_else(|| self.app_root()))?.handlers.on_paste.clone()
     }
     #[cfg(test)]
     pub(crate) fn accepts_paste(&self) -> bool {
@@ -646,6 +695,15 @@ impl RuntimeCore {
     }
     pub(crate) fn read_result(&mut self, id: u64, content: crate::ClipboardContent) {
         self.frame.queue.push(Action::ClipboardRead(id, content));
+    }
+    pub(crate) fn primary_read_result(&mut self, id: u64, text: Option<String>) {
+        self.frame.queue.push(Action::PrimarySelectionRead(id, text));
+    }
+    pub(crate) fn formats_result(&mut self, id: u64, formats: Vec<String>) {
+        self.frame.queue.push(Action::ClipboardFormats(id, formats));
+    }
+    pub(crate) fn format_read_result(&mut self, id: u64, data: Option<Vec<u8>>) {
+        self.frame.queue.push(Action::ClipboardFormatRead(id, data));
     }
     pub(crate) fn copy_image_result(&mut self, id: u64, result: Result<(), crate::CopyImageError>) {
         self.frame.queue.push(Action::CopyImageDone(id, result));
@@ -728,6 +786,10 @@ impl RuntimeCore {
         self.kbd.take_key_consumed()
     }
 }
+
+#[cfg(test)]
+#[path = "key_layer_tests.rs"]
+mod key_layer_tests;
 
 #[cfg(test)]
 #[path = "key_preview_tests.rs"]
