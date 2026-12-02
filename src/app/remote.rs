@@ -62,61 +62,6 @@ fn sanitize_label(label: &str) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{MAX_URL_BYTES, valid_web_url};
-
-    #[test]
-    fn accepts_absolute_http_and_https_urls() {
-        for url in [
-            "https://example.com/",
-            "HTTPS://example.com",
-            "http://127.0.0.1:3000/?name=some%20text&redirect=%2F#page",
-            "http://[::1]:3000/",
-            "https://bücher.example/é",
-        ] {
-            assert!(valid_web_url(url), "{url}");
-        }
-        let base = "https://example.com/";
-        let limit = format!("{base}{}", "x".repeat(MAX_URL_BYTES - base.len()));
-        assert!(valid_web_url(&limit));
-        assert!(!valid_web_url(&format!("{limit}x")));
-    }
-
-    #[test]
-    fn rejects_non_web_urls_and_syntax_that_needs_repair() {
-        for url in [
-            "",
-            "/etc/passwd",
-            "//example.com/",
-            "-https://example.com/",
-            "file:///etc/passwd",
-            "javascript:alert(1)",
-            "data:text/plain,hello",
-            "custom://example.com/",
-            "https:example.com",
-            "https:/example.com",
-            "https:///example.com",
-            "https://",
-            "https://example.com:99999/",
-            "https://[::1",
-            "https://user:password@example.com/",
-            "https://@example.com/",
-            " https://example.com/",
-            "https://example.com/ ",
-            "https://exa\tmple.com/",
-            "https://example.com/\n",
-            "https://example.com/\0",
-            "https://example.com/\u{0085}",
-            "https://example.com/?q=one two",
-            "https://example.com/\\path",
-            "https://example.com/%oops",
-        ] {
-            assert!(!valid_web_url(url), "{url:?}");
-        }
-    }
-}
-
 impl Workspace {
     pub fn toggle_remote_control(&mut self, host: usize) {
         self.settings.hosts[host].remote_control = !self.settings.hosts[host].remote_control;
@@ -706,5 +651,60 @@ impl Workspace {
                 outcome,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_URL_BYTES, valid_web_url};
+
+    #[test]
+    fn accepts_absolute_http_and_https_urls() {
+        for url in [
+            "https://example.com/",
+            "HTTPS://example.com",
+            "http://127.0.0.1:3000/?name=some%20text&redirect=%2F#page",
+            "http://[::1]:3000/",
+            "https://bücher.example/é",
+        ] {
+            assert!(valid_web_url(url), "{url}");
+        }
+        let base = "https://example.com/";
+        let limit = format!("{base}{}", "x".repeat(MAX_URL_BYTES - base.len()));
+        assert!(valid_web_url(&limit));
+        assert!(!valid_web_url(&format!("{limit}x")));
+    }
+
+    #[test]
+    fn rejects_non_web_urls_and_syntax_that_needs_repair() {
+        for url in [
+            "",
+            "/etc/passwd",
+            "//example.com/",
+            "-https://example.com/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/plain,hello",
+            "custom://example.com/",
+            "https:example.com",
+            "https:/example.com",
+            "https:///example.com",
+            "https://",
+            "https://example.com:99999/",
+            "https://[::1",
+            "https://user:password@example.com/",
+            "https://@example.com/",
+            " https://example.com/",
+            "https://example.com/ ",
+            "https://exa\tmple.com/",
+            "https://example.com/\n",
+            "https://example.com/\0",
+            "https://example.com/\u{0085}",
+            "https://example.com/?q=one two",
+            "https://example.com/\\path",
+            "https://example.com/%oops",
+        ] {
+            assert!(!valid_web_url(url), "{url:?}");
+        }
     }
 }
