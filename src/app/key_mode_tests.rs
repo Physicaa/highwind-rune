@@ -1125,6 +1125,70 @@ fn a_narrow_bar_drops_the_mode_word_and_a_wide_one_keeps_it() {
     }
 }
 
+/// The review's regression (#235): at 640×480, with more tabs than the strip holds, a key
+/// mode and a receiving download or a pending sequence, the reporter's layout ended Close at
+/// 670.5, the left layout ended Settings at 662.5 and the split one ended Maximize at 685.5.
+#[test]
+fn overflowing_tabs_a_mode_and_a_chip_keep_every_button_inside_640() {
+    for (layout, _) in &WINDOW_LAYOUTS[1..] {
+        for sequence in [false, true] {
+            let (mut ws, _rx) = tabbed_workspace("split");
+            lay_out(&mut ws, layout);
+            with_modes(&mut ws, false);
+            let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+            let template = view.windows[0].clone();
+            for i in 0..8 {
+                let mut tab = template.clone();
+                tab.window_id = Some(format!("extra-{i}"));
+                tab.label = Some(format!("a-very-long-project-name-and-terminal-{i}"));
+                view.windows.push(tab);
+            }
+            if !sequence {
+                with_download(&mut ws);
+            }
+            let mut rt = runtime_at(ws, (640., 480.));
+            settle(&mut rt);
+            ctrl(&mut rt, Code::KeyL, 'l');
+            if sequence {
+                ctrl(&mut rt, Code::KeyB, 'b');
+            }
+            settle(&mut rt);
+            let note = format!("{layout}, sequence={sequence}");
+            assert!(
+                has(&rt, "previous-tabs") && has(&rt, "next-tabs"),
+                "{note}: the tabs overflow their strip"
+            );
+            assert!(has(&rt, "mode-chip"), "{note}");
+            let other = if sequence {
+                "pending-sequence"
+            } else {
+                "download-chip"
+            };
+            assert!(has(&rt, other), "{note}: {other}");
+            bar_controls_fit(&rt, 640., &note);
+            let end = [
+                "commands",
+                "new-tab",
+                "settings",
+                "minimize-app",
+                "maximize-app",
+                "close-app",
+            ]
+            .into_iter()
+            .map(|key| rect(&rt, key))
+            .map(|r| r[0] + r[2])
+            .fold(0., f32::max);
+            assert!(end <= 640.5, "{note}: the buttons end at {end}");
+            let chip = rect(&rt, other);
+            assert!(
+                chip[0] + chip[2] <= rect(&rt, "title-drag")[0] + 0.5,
+                "{note}: {other} clears the drag space: {chip:?}"
+            );
+            std::fs::remove_file(&rt.state.settings_path).ok();
+        }
+    }
+}
+
 /// Window buttons beside Close take their share before the bar counts as wide: a bar that
 /// is wide with Close alone is narrow with two more buttons.
 #[test]

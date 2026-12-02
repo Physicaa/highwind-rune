@@ -140,6 +140,7 @@ fn a_layout_at_the_right_draws_its_buttons_in_the_desktops_order() {
         settings[0] + settings[2] <= divider[0] && divider[0] + divider[2] <= minimize[0],
         "a divider sets them off from the toolbar's own: {settings:?} {divider:?} {minimize:?}"
     );
+    assert!(!has(&rt, "toolbar-divider-left"), "none at the left end");
     assert_eq!(rect(&rt, "toggle-sidebar")[0], 10.);
     assert_in_order(&rt, &[&OWN[..], &WINDOW[..]].concat(), WIDTH);
 
@@ -166,11 +167,15 @@ fn a_layout_at_the_left_puts_them_before_the_sidebar_toggle() {
     assert_eq!(close, [0., 0., 46., 52.], "the first takes the left corner");
     assert_eq!(minimize, [46., 0., 36., 52.]);
     assert_eq!(maximize, [82., 0., 36., 52.]);
-    let (divider, toggle) = (rect(&rt, "toolbar-divider"), rect(&rt, "toggle-sidebar"));
+    let (divider, toggle) = (
+        rect(&rt, "toolbar-divider-left"),
+        rect(&rt, "toggle-sidebar"),
+    );
     assert!(
         maximize[0] + maximize[2] <= divider[0] && divider[0] + divider[2] <= toggle[0],
         "then the divider and the toolbar's own controls: {divider:?} {toggle:?}"
     );
+    assert!(!has(&rt, "toolbar-divider"), "none at the right end");
     let settings = rect(&rt, "settings");
     assert!(
         (WIDTH - (settings[0] + settings[2]) - 10.).abs() < 0.5,
@@ -221,6 +226,22 @@ fn a_layout_split_across_both_ends_draws_each_where_it_is_named() {
     assert_eq!(rect(&rt, "close-app"), [0., 0., 46., 52.]);
     assert_eq!(rect(&rt, "maximize-app"), [WIDTH - 46., 0., 46., 52.]);
     assert_eq!(rect(&rt, "minimize-app"), [WIDTH - 82., 0., 36., 52.]);
+    // Each end has its own divider, under its own key.
+    for key in ["toolbar-divider-left", "toolbar-divider"] {
+        let drawn = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .count();
+        assert_eq!(drawn, 1, "{key}");
+    }
+    let (left, right) = (
+        rect(&rt, "toolbar-divider-left"),
+        rect(&rt, "toolbar-divider"),
+    );
+    assert!(46. <= left[0] && left[0] + left[2] <= rect(&rt, "toggle-sidebar")[0]);
+    let settings = rect(&rt, "settings");
+    assert!(settings[0] + settings[2] <= right[0] && right[0] + right[2] <= WIDTH - 82.);
     assert_in_order(
         &rt,
         &[
@@ -258,7 +279,7 @@ fn a_button_the_layout_leaves_out_is_not_drawn() {
         lay_out(&mut rt, layout);
         assert!(drawn(&rt).is_empty(), "{layout:?}");
         assert!(
-            !has(&rt, "toolbar-divider"),
+            !has(&rt, "toolbar-divider") && !has(&rt, "toolbar-divider-left"),
             "{layout:?}: nothing to set off"
         );
         let (toggle, settings) = (rect(&rt, "toggle-sidebar"), rect(&rt, "settings"));
@@ -339,7 +360,7 @@ fn a_press_asks_the_window_and_maximize_names_what_it_will_do() {
 }
 
 #[test]
-fn the_buttons_fit_the_smallest_window_and_follow_the_interface_zoom() {
+fn the_buttons_fit_the_smallest_window_and_a_zoomed_one() {
     for layout in [
         "appmenu:minimize,maximize,close",
         "close,minimize,maximize:",
@@ -354,16 +375,43 @@ fn the_buttons_fit_the_smallest_window_and_follow_the_interface_zoom() {
         assert_in_order(&rt, &keys, 640.);
         let drag = rect(&rt, "title-drag");
         assert!(drag[2] >= 48., "{layout}: the window still drags: {drag:?}");
-        // Zoomed, the bar is laid out in fewer points and still holds them all.
-        rt.update(|s, _| s.settings.ui_scale = 1.25);
+
+        // At 125% an 800 pt window lays its bar out in the same 640 points, and every
+        // control ends inside the window's 800.
+        let (mut ws, _host) = tabbed_workspace("split");
+        ws.window_buttons = ButtonLayout::parse(layout);
+        ws.settings.ui_scale = 1.25;
+        let mut rt = runtime_at(ws, (800., 600.));
         settle(&mut rt);
-        for key in &keys {
-            let r = rect(&rt, key);
-            assert!(
-                r[2] > 0. && r[0] >= -0.5 && r[0] + r[2] <= 640. + 0.5,
-                "{layout}: {key} stays in the window at 125%: {r:?}"
-            );
-        }
+        assert_eq!(
+            rt.state.ui_scale(),
+            1.25,
+            "{layout}: the zoom is not clamped"
+        );
+        assert_eq!(rt.state.bar_room() + reserve(layout), 640., "{layout}");
+        assert_in_order(&rt, &keys, 800.);
+        let end = keys
+            .iter()
+            .map(|key| rect(&rt, key))
+            .map(|r| r[0] + r[2])
+            .fold(0., f32::max);
+        assert!(end <= 800.5, "{layout}: the controls end at {end}");
+        // Zoomed with the bar: a 36 pt button is 45 window points wide.
+        assert_eq!(rect(&rt, "minimize-app")[2], 45., "{layout}");
+        let drag = rect(&rt, "title-drag");
+        assert!(drag[2] >= 60., "{layout}: the window still drags: {drag:?}");
+    }
+}
+
+/// What a layout's buttons take of the bar beyond Close alone at the right: two more 36 pt
+/// buttons there; or three at the left with their divider and gap for the margin, less
+/// Close and its divider at the right; or one at the left and one more at the right.
+fn reserve(layout: &str) -> f32 {
+    match layout {
+        "appmenu:minimize,maximize,close" => 72.,
+        "close,minimize,maximize:" => (118. + 7. + 8. - 10.) - (13. + 46. - 10.),
+        "close:minimize,maximize" => (46. + 7. + 8. - 10.) + 36.,
+        _ => panic!("no reserve noted for {layout}"),
     }
 }
 
@@ -374,7 +422,8 @@ fn a_window_the_system_frames_draws_none_whatever_the_layout() {
     rt.update(|s, _| s.own_frame = false);
     settle(&mut rt);
     assert!(drawn(&rt).is_empty());
-    assert!(!has(&rt, "toolbar-divider") && bands(&rt).is_empty());
+    assert!(!has(&rt, "toolbar-divider") && !has(&rt, "toolbar-divider-left"));
+    assert!(bands(&rt).is_empty());
     assert_eq!(rect(&rt, "toggle-sidebar")[0], 10.);
     // The title row of a unified window is the system's, with its traffic lights.
     rt.update(|s, _| {

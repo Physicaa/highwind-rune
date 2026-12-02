@@ -39,6 +39,9 @@ receiving download in the bar:
   its `mode` word and the download chip its file name sooner. Where even the floors do not
   fit, the identity chip gives up its words, down to the host's icon and the chevron, and
   then the mode chip gives up to 16 pt, so no button leaves the window at 640 pt.
+- A chip or tab track that is absent is no longer an empty element in the bar, which took
+  an 8 pt gap each. This applies with Close alone too: the tabs get that room, and a chip
+  sits 8 pt closer to the one before it. The macOS title row is unchanged.
 - A layout change reveals the active tab again in its narrower or wider strip.
 - A top corner belongs to its button only while the toolbar is drawn. With the toolbar
   hidden, or waiting for the pointer, both corners resize the window.
@@ -80,13 +83,16 @@ the window manager offers one. None of that changed.
 - `src/app/window_controls_tests.rs`: headless placement and behaviour. The default and
   GNOME's default leave every rect where it was; right, left and split layouts; missing
   buttons; buttons the window system rules out; presses and the Restore label; the 640 pt
-  minimum and 125% zoom; a system-framed window and the macOS title row draw none; a hidden
+  minimum and 125% zoom in an 800 pt window; a system-framed window and the macOS title row
+  draw none; each end's divider under its own key; a hidden
   or hover toolbar takes the buttons and their corners with it and gives them back when
   revealed; a layout change reveals the active tab.
 - `src/app/key_mode_tests.rs` and `src/app/prompt_tests.rs`: the crowded-bar checks run
   under the default, right, left and split layouts. A key mode with a pending sequence, a
   receiving download, a waiting question, a long host name, sidebar tabs and 150% zoom
-  leave every button in the window and the drag space whole, at 640 pt and up.
+  leave every button in the window and the drag space whole, at 640 pt and up. One test
+  pins the review's case: more tabs than the strip holds, a mode and a download or a
+  sequence at 640×480 under the right, left and split layouts.
 - `window_buttons_draw`: real-font captures, run individually with `REX_TEST_SNAP_DIR`
   (`REX_M229_MINIMUM=1` for 640×480), thirteen states each. The images above are crops of
   its output.

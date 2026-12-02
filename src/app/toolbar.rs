@@ -92,15 +92,14 @@ fn has_tab_track(s: &Workspace) -> bool {
 /// button leaves the window. Nothing where Close is alone: the floors fit the smallest
 /// window by themselves.
 ///
-/// The parts are `toolbar`'s children in order. One that draws nothing (`None` is absent,
-/// 0 is an empty element) still takes a gap.
+/// The parts are `toolbar`'s children in order; an absent one takes neither width nor gap.
 fn shortfall(s: &Workspace) -> f32 {
     if window_controls::reserve(s) <= 0. {
         return 0.;
     }
     let sequence = s.settings.terminal.key_sequence_hints
         && s.bindings.pending_label(s.effective_keymap()).is_some();
-    let download = super::downloads_view::chip_label(s).map_or(0., |chip| {
+    let download = super::downloads_view::chip_label(s).map(|chip| {
         if chip.compact {
             DOWNLOAD_CHIP_SHORT
         } else {
@@ -110,16 +109,12 @@ fn shortfall(s: &Workspace) -> f32 {
     let parts = [
         Some(30.),
         Some(IDENTITY_MIN),
-        Some(if has_tab_track(s) {
-            TAB_TRACK_ARROWS
-        } else {
-            0.
-        }),
+        has_tab_track(s).then_some(TAB_TRACK_ARROWS),
         s.has_mode_chip().then_some(MODE_CHIP_FLOOR),
-        Some(if sequence { SEQUENCE_CHIP_FLOOR } else { 0. }),
+        sequence.then_some(SEQUENCE_CHIP_FLOOR),
         s.has_waiting_prompt().then_some(super::prompts::CHIP_FLOOR),
         s.activity_chip_shown().map(|_| ACTIVITY_CHIP),
-        Some(download),
+        download,
         Some(DRAG_SPACE),
         Some(3. * 36.),
     ];
@@ -528,10 +523,8 @@ pub(super) fn activity_chip(s: &Workspace) -> Option<El> {
 /// One chip while a transfer receives, `↓ build.log 42%` or `↓ 3 files`, and none otherwise,
 /// like the pending-sequence chip. When the bar is short of room it is `↓ 42%` (see
 /// `downloads_view::chip_label`). A press opens the Downloads popover under the chip.
-pub(super) fn download_chip(s: &Workspace) -> El {
-    let Some(text_of) = super::downloads_view::chip_label(s) else {
-        return el();
-    };
+pub(super) fn download_chip(s: &Workspace) -> Option<El> {
+    let text_of = super::downloads_view::chip_label(s)?;
     let super::downloads_view::ChipText {
         label,
         short,
@@ -544,7 +537,7 @@ pub(super) fn download_chip(s: &Workspace) -> El {
     };
     let spoken = format!("Downloads: {}", spoken.trim_start_matches("↓ "));
     let shown = if compact { short } else { label };
-    chip_press(chip(
+    Some(chip_press(chip(
         row()
             .key("download-chip")
             .role("button")
@@ -571,7 +564,7 @@ pub(super) fn download_chip(s: &Workspace) -> El {
                     .shrink(),
             )
             .children(percent.map(|p| text(p).font(medium(11.5)).color(rgb(muted())))),
-    ))
+    )))
 }
 
 /// The innermost active key mode stays visible for as long as it is active, in the toolbar or
@@ -672,8 +665,8 @@ pub fn floating_status(s: &Workspace) -> Option<El> {
     let mode = mode_chip(s);
     let sequence = sequence_chip(s);
     let prompt = prompt_chip(s);
-    let download = super::downloads_view::chip_label(s).is_some();
-    if mode.is_none() && sequence.is_none() && prompt.is_none() && !download {
+    let download = download_chip(s);
+    if mode.is_none() && sequence.is_none() && prompt.is_none() && download.is_none() {
         return None;
     }
     Some(
@@ -682,16 +675,12 @@ pub fn floating_status(s: &Workspace) -> Option<El> {
             .children(mode)
             .children(sequence)
             .children(prompt)
-            .children(download.then(|| download_chip(s))),
+            .children(download),
     )
 }
 
 pub fn toolbar(s: &Workspace) -> El {
-    let fill = s.settings.interface.tabs_fill_available_space
-        && !s.sidebar_tabs()
-        && s.model()
-            .view()
-            .is_some_and(|v| v.windows.iter().any(|t| t.window_id.is_some()));
+    let fill = s.settings.interface.tabs_fill_available_space && has_tab_track(s);
     let window_buttons = window_controls::right(s);
     let at_right = !window_buttons.is_empty();
     row()
@@ -716,16 +705,13 @@ pub fn toolbar(s: &Workspace) -> El {
             |s, tx| s.perform(Intent::Sidebar, tx),
         ))
         .child(identity(s))
-        .child(if s.sidebar_tabs() {
-            el()
-        } else {
-            tab_track(s, 34., 28.)
-        })
+        // A part that is absent is no child at all: an empty one would still take a gap.
+        .children(has_tab_track(s).then(|| tab_track(s, 34., 28.)))
         .children(mode_chip_at(s, mode_chip_floor(s)))
-        .child(sequence_chip(s).unwrap_or_else(el))
+        .children(sequence_chip(s))
         .children(prompt_chip(s))
         .children(activity_chip(s))
-        .child(download_chip(s))
+        .children(download_chip(s))
         // Always at least 48pt of window to drag, outside the tabs.
         .child(
             el().key("title-drag")

@@ -121,8 +121,8 @@ pub fn reserve(s: &Workspace) -> f32 {
     (left_width(s) + right_width(s) - close_alone).max(0.)
 }
 
-fn divider() -> El {
-    el().key("toolbar-divider").w(1.).h(16.).fill(tint(0.1))
+fn divider(key: &'static str) -> El {
+    el().key(key).w(1.).h(16.).fill(tint(0.1))
 }
 
 fn button(s: &Workspace, button: Button, width: f32, at_left: bool) -> El {
@@ -179,7 +179,7 @@ pub fn left(s: &Workspace) -> Option<El> {
                 let width = if i == 0 { WIDTH + MARGIN } else { WIDTH };
                 button(s, b, width, true)
             }))
-            .child(divider().ml(6.)),
+            .child(divider("toolbar-divider-left").ml(6.)),
     )
 }
 
@@ -189,7 +189,7 @@ pub fn right(s: &Workspace) -> Vec<El> {
     let last = buttons.len().saturating_sub(1);
     let mut out = Vec::with_capacity(buttons.len() + 1);
     if !buttons.is_empty() {
-        out.push(divider().mx(6.));
+        out.push(divider("toolbar-divider").mx(6.));
     }
     out.extend(buttons.iter().enumerate().map(|(i, &b)| {
         let width = if i == last { WIDTH + MARGIN } else { WIDTH };
