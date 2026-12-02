@@ -39,10 +39,6 @@ fn space(ev: &KeyEvent, tx: &Tx) -> bool {
 
 /// Global actions also reach fields and dialogs. Matching is still data-driven.
 pub fn global_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    // A focused field gets here without `on_key`: the same keys are no shortcut's here.
-    if keyboard_state_key(&ev.key) {
-        return false;
-    }
     if s.recording().is_some() {
         return super::recorder::key(s, ev, tx);
     }
@@ -53,6 +49,11 @@ pub fn global_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) -> bool {
+    // No shortcut is a lock or layout-switch key's, and none waiting for its next key ends
+    // on one. A focused field gets here through `global_key`, without `on_key`.
+    if keyboard_state_key(&ev.key) {
+        return false;
+    }
     let input = Input {
         event: ev,
         code: tx.physical_key(),
