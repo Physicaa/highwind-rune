@@ -76,7 +76,7 @@ got `revision_too_low` for `server.pairing.close`. At 30 both
 
 The older branches of the Program Resume and prompt checks also passed on
 an actual API 21 server, snapshot 2562. The tests above did not pair a
-device or use a real SSH agent. The all-features client suite (1,722 tests),
+device or use a real SSH agent. The all-features client suite (1,723 tests),
 vendored SDK suite (183 tests), formatting, and Clippy passed.
 
 To reproduce the main checks using binaries from the matching package

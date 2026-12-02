@@ -18,9 +18,10 @@ the pane menu. A watch waits for the foreground view and ends on close,
 host or session switch, or a new connection epoch.
 
 The restart wording refers to Rex snapshot 2670 with server restore enabled.
-Rex owns persistence and execution. Rex Rune uses only escaped metadata and
-does not show, store, copy, type or run launch arguments. Enter and row clicks
-do not activate anything, and the popup does not send input to the terminal.
+Rex owns persistence and execution. Rex Rune uses only escaped metadata. It
+discards launch arguments and the `env` field added in [API 31](../server-api28.md).
+Enter and row clicks do not activate anything, and the popup does not send
+input to the terminal.
 No pane cue, Activity entry, notification, sound, toolbar badge or setting
 is added. See [API 24 compatibility](../server-api24.md) for the difference
 between snapshots 2646 and 2670 and [API 27 compatibility](../server-api27.md)

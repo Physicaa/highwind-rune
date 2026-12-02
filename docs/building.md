@@ -396,7 +396,7 @@ through `[patch]` in [`Cargo.toml`](../Cargo.toml):
   its tests. The other Rune crates and nine
   upstream registry patches use the same revision.
 - [`vendor/rexrs/`](../vendor/rexrs/REX-RUNE.md): `a10y/rexrs` at `780be3f` (MIT
-  OR Apache-2.0), plus revision-27 generated types, explicit API-revision range
+  OR Apache-2.0), plus revision-31 generated types, explicit API-revision range
   negotiation and preservation of an empty `attach_session_ids`.
 - [`vendor/ghostty-vt/`](../vendor/ghostty-vt/REX-RUNE.md): the crates.io
   `ghostty-vt` 0.8.0 source (Apache-2.0; Ghostty itself is MIT), plus a safe

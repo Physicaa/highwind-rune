@@ -55,8 +55,11 @@ Local changes:
   `client.undo_close` responses, minimal and full `focus_history.reverse`
   responses, and `com.superlogical.terminal.ports` responses with unknown
   `status` values and optional `pid`.
-- `tests/snapshot_2714.rs` covers optional creation keys and both current and
-  legacy Program Resume records.
+- `tests/snapshot_2714.rs` covers optional creation keys and Program Resume
+  records with and without `source` and `reported_command`.
+- `tests/snapshot_2870.rs` covers optional pairing status, tunnel info for
+  TCP, Unix sockets and session SSH agents, and the optional Program Resume
+  `env` field.
 - The generator preserves `attach_session_ids` as `Option<Vec<String>>`:
   omitting it selects a default session, while an explicit `[]` attaches none.
   A serialization test covers this distinction.
