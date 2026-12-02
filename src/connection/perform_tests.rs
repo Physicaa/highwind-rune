@@ -14,7 +14,8 @@ async fn boot_remote(listener: &TcpListener) -> WebSocketStream<TcpStream> {
 }
 async fn event(ws: &mut WebSocketStream<TcpStream>, id: &str) {
     send(ws, json!({"type":"event","seq":1,"payload":{"type":"client_perform_requested","payload":{
-        "call_id":id,"action":"client.sidebar.toggle","session_id":"unattached",
+        "call_id":id,"action":"client.url.open","args":{"url":"https://example.com/"},
+        "session_id":"unattached",
         "requester":{"client_id":"cli", "info":{"name":"rex"}, "principal":{"display":"uid 1000"}}
     }}})).await;
 }
@@ -219,6 +220,8 @@ async fn reconnect_discards_old_requests_and_old_replies_even_with_reused_call_i
     .await
     .unwrap();
     let current = queued(&host).await;
+    assert_eq!(current.request.action, "client.url.open");
+    assert_eq!(current.request.args, json!({"url":"https://example.com/"}));
     assert_ne!(current.epoch, old.epoch);
     assert_eq!(host.model.lock().unwrap().performs.len(), 1);
     host.model.lock().unwrap().performs.clear();

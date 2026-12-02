@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Open web links with `rex open` (#231):** Hosts that already have Remote control on can now open web links. `rex open` uses the client's default browser on Linux, BSD, and macOS and accepts HTTP and HTTPS only. File opening is unsupported.
+
 ### Changed
 
 - **Upgraded Rune to `8a40d595` (#233):** Pins Rune and its upstream registry patches to `8a40d595204b5cdf53dff8306b263856ecee5237`. The patches are now nine: `accesskit_unix` joins them and gives Linux table cells AT-SPI's TableCell interface. The top-level `RUNE_PRESENT_MODE` override moves onto upstream's shared surface setup and still leaves overlays alone. `Tx::system_dark`, the GSettings bus-loss guard (#79) and the 3 pt native titlebar drag threshold are kept. Text field carets, as in Settings search and the find bar, now blink at the desktop's rate and stay steady with reduced motion. Terminal content still never blinks.

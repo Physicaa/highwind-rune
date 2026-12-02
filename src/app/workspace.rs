@@ -45,6 +45,8 @@ pub struct HostState {
     pub keymap_notices: HashSet<String>,
     /// Sessions awaiting a block inventory on this connection.
     pub(super) session_close_checks: HashSet<String>,
+    /// Remote URL budget for this saved host, retained across connection epochs.
+    pub(super) url_opens: super::remote::UrlOpenRate,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -164,6 +166,8 @@ pub struct Workspace {
     pub title: String,
     #[cfg(test)]
     pub opened_links: Vec<String>,
+    #[cfg(test)]
+    pub(super) url_opener_result: Option<fn() -> Result<(), super::platform::open::LaunchUrlError>>,
     /// (active tab and its place, pane width, sidebar open, chips in the bar) when the active
     /// tab was last revealed.
     pub last_tab: (Option<(String, usize)>, i32, bool, u8),
@@ -393,6 +397,8 @@ impl Workspace {
             title: "Rex".into(),
             #[cfg(test)]
             opened_links: Vec::new(),
+            #[cfg(test)]
+            url_opener_result: None,
             last_tab: (None, 0, false, 0),
             reveal_tab_again: false,
             tab_strip: TabStrip::default(),
@@ -549,6 +555,7 @@ impl Workspace {
             prefetch: HashSet::new(),
             keymap_notices: HashSet::new(),
             session_close_checks: HashSet::new(),
+            url_opens: Default::default(),
         }
     }
 
