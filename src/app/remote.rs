@@ -224,23 +224,23 @@ impl Workspace {
                 ),
             ));
         }
-        if remote == Remote::OpenUrl {
-            if !self.hosts[host].model.connected || pending.received.elapsed() >= MAX_WAIT {
-                return Err(Outcome::error(
-                    "internal",
-                    "Rex Rune did not act in time or the host disconnected; nothing was done.",
-                ));
-            }
-            if !super::platform::open::URL_SUPPORTED {
-                return Err(Outcome::error(
-                    "not_supported",
-                    "Opening URLs is not supported on this platform.",
-                ));
-            }
+        if remote == Remote::OpenUrl
+            && (!self.hosts[host].model.connected || pending.received.elapsed() >= MAX_WAIT)
+        {
+            return Err(Outcome::error(
+                "internal",
+                "Rex Rune did not act in time or the host disconnected; nothing was done.",
+            ));
         }
         if !self.settings.hosts[host].remote_control {
             self.note_remote_off(host, pending);
             return Err(Outcome::error("refused", REMOTE_OFF));
+        }
+        if remote == Remote::OpenUrl && !super::platform::open::URL_SUPPORTED {
+            return Err(Outcome::error(
+                "not_supported",
+                "Opening URLs is not supported on this platform.",
+            ));
         }
         if !spec.accepts(&request.args) {
             return Err(Outcome::error(

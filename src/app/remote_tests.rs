@@ -126,7 +126,7 @@ fn remote_default_off_and_all_hazards_are_denied_without_side_effects() {
             };
             let expected = match spec.remote() {
                 Remote::Never(_) => "not_supported",
-                Remote::OpenUrl if !URL_SUPPORTED => "not_supported",
+                Remote::OpenUrl if enabled && !URL_SUPPORTED => "not_supported",
                 Remote::TabState | Remote::OpenUrl if enabled => "bad_request",
                 Remote::View { .. } | Remote::TabState | Remote::OpenUrl => "refused",
             };
@@ -186,14 +186,7 @@ fn open_url_uses_requesting_host_consent_and_connection_epoch() {
         &mut tx,
     ));
     ws.remote_perform(1, request.clone(), &mut tx);
-    code(
-        reply(&rx),
-        if URL_SUPPORTED {
-            "refused"
-        } else {
-            "not_supported"
-        },
-    );
+    code(reply(&rx), "refused");
     assert!(ws.opened_links.is_empty());
 
     ws.settings.hosts[1].remote_control = true;
