@@ -13,6 +13,8 @@ pub const OPENER: &str = if cfg!(target_os = "macos") {
     "xdg-open"
 };
 
+pub const URL_SUPPORTED: bool = cfg!(unix);
+
 /// The opener's call for one target, which is its only argument, with nothing inherited.
 pub fn command(target: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(OPENER);
@@ -22,6 +24,31 @@ pub fn command(target: impl AsRef<OsStr>) -> Command {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     command
+}
+
+/// Start the desktop opener for a validated URL. The opener may wait for the browser,
+/// so reap it in the background without making that part of the remote action.
+#[cfg(not(test))]
+pub fn launch_url(url: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let (send, receive) = std::sync::mpsc::channel::<std::process::Child>();
+        std::thread::Builder::new()
+            .name("rex-reap-url-opener".into())
+            .spawn(move || {
+                if let Ok(mut child) = receive.recv() {
+                    let _ = child.wait();
+                }
+            })?;
+        let child = command(url).spawn()?;
+        send.send(child).expect("URL opener reaper is waiting");
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = url;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// The opener's call for one absolute path. `None` for a relative path, which the opener

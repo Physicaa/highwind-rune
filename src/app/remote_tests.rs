@@ -30,8 +30,7 @@ pub(super) fn code(outcome: Outcome, expected: &str) {
 
 #[test]
 fn remote_set_is_exact_and_every_denial_is_described() {
-    let mut allowed: Vec<_> = actions::SPECS
-        .iter()
+    let mut allowed: Vec<_> = actions::offered_specs()
         .filter(|s| matches!(s.remote(), Remote::View { .. }))
         .map(|s| s.name)
         .collect();
@@ -49,13 +48,17 @@ fn remote_set_is_exact_and_every_denial_is_described() {
             "session.select"
         ]
     );
-    let mut tab_state: Vec<_> = actions::SPECS
-        .iter()
+    let mut tab_state: Vec<_> = actions::offered_specs()
         .filter(|s| matches!(s.remote(), Remote::TabState))
         .map(|s| s.name)
         .collect();
     tab_state.sort();
     assert_eq!(tab_state, ["client.tab.mute"]);
+    let open_url: Vec<_> = actions::offered_specs()
+        .filter(|s| s.remote() == Remote::OpenUrl)
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(open_url, ["client.url.open"]);
     assert!(matches!(
         actions::find("client.ports").unwrap().remote(),
         Remote::Never(_)
@@ -69,7 +72,10 @@ fn remote_set_is_exact_and_every_denial_is_described() {
     let declarations = actions::declarations();
     for action in &declarations {
         if matches!(
-            actions::find(&action.name).unwrap().remote(),
+            actions::offered_specs()
+                .find(|s| s.name == action.name)
+                .unwrap()
+                .remote(),
             Remote::Never(_)
         ) {
             assert!(
@@ -104,7 +110,7 @@ fn remote_default_off_and_all_hazards_are_denied_without_side_effects() {
     let sidebar = ws.sidebar.is_open();
     for enabled in [false, true] {
         ws.settings.hosts[0].remote_control = enabled;
-        for spec in actions::SPECS {
+        for spec in actions::offered_specs() {
             if enabled && matches!(spec.remote(), Remote::View { .. }) {
                 continue;
             }
@@ -117,8 +123,8 @@ fn remote_default_off_and_all_hazards_are_denied_without_side_effects() {
             };
             let expected = match spec.remote() {
                 Remote::Never(_) => "not_supported",
-                Remote::TabState if enabled => "bad_request",
-                Remote::View { .. } | Remote::TabState => "refused",
+                Remote::TabState | Remote::OpenUrl if enabled => "bad_request",
+                Remote::View { .. } | Remote::TabState | Remote::OpenUrl => "refused",
             };
             code(outcome, expected);
             assert!(ws.panel.is_none());
@@ -128,6 +134,95 @@ fn remote_default_off_and_all_hazards_are_denied_without_side_effects() {
     }
     assert_eq!(ws.notices.len(), 1, "off notice once per host per launch");
     assert!(ws.notices[0].text.contains("rex (uid 1000)"));
+}
+
+#[test]
+fn open_url_is_advertised_with_one_required_string_argument() {
+    let ws = workspace_hosts(1);
+    let declaration = ws
+        .keymap_declaration()
+        .request
+        .actions
+        .into_iter()
+        .find(|a| a.name == actions::OPEN_URL)
+        .expect("client.keymap advertises client.url.open");
+    assert_eq!(declaration.kind.as_deref(), Some("client"));
+    assert_eq!(
+        declaration.args.unwrap(),
+        json!({
+            "type": "object",
+            "properties": {"url": {"type": "string"}},
+            "required": ["url"],
+            "additionalProperties": false,
+        }),
+    );
+    assert!(
+        actions::find(actions::OPEN_URL).is_none(),
+        "not a shortcut or a returned action"
+    );
+}
+
+#[test]
+fn open_url_uses_requesting_host_consent_and_connection_epoch() {
+    let mut ws = workspace_hosts(2);
+    let rx = capture_host(&mut ws, 1);
+    let mut tx = rune::Tx::default();
+    ws.hosts[1].model.connected = true;
+    ws.hosts[1].model.connection_epoch = 2;
+    ws.settings.hosts[0].remote_control = true;
+    let url = "https://example.com/?a=1&b=2";
+    let mut request = pending(actions::OPEN_URL, json!({"url": url}));
+    request.epoch = 2;
+    assert!(!actions::run(
+        &mut ws,
+        actions::OPEN_URL,
+        &request.request.args,
+        &mut tx,
+    ));
+    ws.remote_perform(1, request.clone(), &mut tx);
+    code(reply(&rx), "refused");
+    assert!(ws.opened_links.is_empty());
+
+    ws.settings.hosts[1].remote_control = true;
+    let mut stale = request.clone();
+    stale.epoch = 1;
+    ws.remote_perform(1, stale, &mut tx);
+    assert!(rx.is_empty());
+    let mut expired = request.clone();
+    expired.received -= Duration::from_secs(6);
+    ws.remote_perform(1, expired, &mut tx);
+    code(reply(&rx), "internal");
+    let mut invalid = request.clone();
+    invalid.request.args = json!({"url": "file:///etc/passwd"});
+    ws.remote_perform(1, invalid, &mut tx);
+    let refused = reply(&rx);
+    assert!(
+        matches!(refused, Outcome::Error { code: "refused", message }
+        if message.contains("HTTP or HTTPS") && !message.contains("/etc/passwd"))
+    );
+    assert!(ws.opened_links.is_empty());
+
+    ws.remote_perform(1, request, &mut tx);
+    if crate::app::platform::open::URL_SUPPORTED {
+        let HostCommand::PerformReply {
+            epoch,
+            call_id,
+            outcome,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected the reply to client.url.open");
+        };
+        assert_eq!(
+            (epoch, call_id.as_str(), outcome),
+            (2, "1", Outcome::Performed)
+        );
+        assert_eq!(ws.opened_links, [url]);
+    } else {
+        code(reply(&rx), "not_supported");
+        assert!(ws.opened_links.is_empty());
+    }
+    assert!(rx.is_empty());
+    assert_eq!(ws.active, 0, "opening a URL does not switch hosts");
 }
 
 #[test]

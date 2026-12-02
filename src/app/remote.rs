@@ -1,5 +1,4 @@
-//! Per-host consent and the deliberately small remote surface: view-only actions plus
-//! explicitly targeted, idempotent tab muting.
+//! Per-host consent for view actions, tab muting and opening HTTP(S) URLs.
 use super::{
     actions::{self, Remote},
     navigation::Visit,
@@ -12,6 +11,7 @@ use rex_rune::connection::{
 };
 use rune::Tx;
 use std::{
+    cell::Cell,
     collections::HashMap,
     time::{Duration, Instant},
 };
@@ -37,6 +37,21 @@ enum MuteTarget {
 }
 
 const TYPING: Duration = Duration::from_millis(1500);
+const REMOTE_OFF: &str = "Remote control is off for this host in Rex Rune. The person at that computer can turn it on in Settings → Remote Hosts. Nothing was done.";
+const MAX_URL_BYTES: usize = 8192;
+
+/// Reject syntax the URL parser would have to repair, and keep the original spelling for
+/// the desktop opener. A valid HTTP(S) URL starts with its scheme, never an option.
+fn valid_web_url(input: &str) -> bool {
+    if input.len() > MAX_URL_BYTES || input.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let violation = Cell::new(false);
+    url::Url::options()
+        .syntax_violation_callback(Some(&|_| violation.set(true)))
+        .parse(input)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && !violation.get())
+}
 
 fn sanitize_label(label: &str) -> String {
     let cleaned = sanitize_text(label, 60);
@@ -44,6 +59,61 @@ fn sanitize_label(label: &str) -> String {
         "tab".into()
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_URL_BYTES, valid_web_url};
+
+    #[test]
+    fn accepts_absolute_http_and_https_urls() {
+        for url in [
+            "https://example.com/",
+            "HTTPS://example.com",
+            "http://127.0.0.1:3000/?name=some%20text&redirect=%2F#page",
+            "http://[::1]:3000/",
+            "https://bücher.example/é",
+        ] {
+            assert!(valid_web_url(url), "{url}");
+        }
+        let base = "https://example.com/";
+        let limit = format!("{base}{}", "x".repeat(MAX_URL_BYTES - base.len()));
+        assert!(valid_web_url(&limit));
+        assert!(!valid_web_url(&format!("{limit}x")));
+    }
+
+    #[test]
+    fn rejects_non_web_urls_and_syntax_that_needs_repair() {
+        for url in [
+            "",
+            "/etc/passwd",
+            "//example.com/",
+            "-https://example.com/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/plain,hello",
+            "custom://example.com/",
+            "https:example.com",
+            "https:/example.com",
+            "https:///example.com",
+            "https://",
+            "https://example.com:99999/",
+            "https://[::1",
+            "https://user:password@example.com/",
+            "https://@example.com/",
+            " https://example.com/",
+            "https://example.com/ ",
+            "https://exa\tmple.com/",
+            "https://example.com/\n",
+            "https://example.com/\0",
+            "https://example.com/\u{0085}",
+            "https://example.com/?q=one two",
+            "https://example.com/\\path",
+            "https://example.com/%oops",
+        ] {
+            assert!(!valid_web_url(url), "{url:?}");
+        }
     }
 }
 
@@ -163,23 +233,16 @@ impl Workspace {
         self.remote_reply_with_notice(host, pending, Outcome::Performed, notice);
     }
 
-    fn remote_policy(
-        &self,
-        host: usize,
-        pending: &Pending,
-        field_focused: bool,
-    ) -> Result<(), Outcome> {
+    fn remote_gate(&mut self, host: usize, pending: &Pending) -> Result<Remote, Outcome> {
         let request = &pending.request;
-        let Some(spec) = actions::find(&request.action) else {
+        let Some(spec) = actions::offered_specs().find(|spec| spec.name == request.action) else {
             return Err(Outcome::error(
                 "not_supported",
                 "This remote action is not supported by Rex Rune; nothing was done.",
             ));
         };
-        let Remote::View { navigation } = spec.remote() else {
-            let Remote::Never(message) = spec.remote() else {
-                unreachable!("Remote::TabState is handled before remote_policy")
-            };
+        let remote = spec.remote();
+        if let Remote::Never(message) = remote {
             return Err(Outcome::error(
                 "not_supported",
                 format!(
@@ -187,12 +250,10 @@ impl Workspace {
                     request.action
                 ),
             ));
-        };
+        }
         if !self.settings.hosts[host].remote_control {
-            return Err(Outcome::error(
-                "refused",
-                "Remote control is off for this host in Rex Rune. The person at that computer can turn it on in Settings → Remote Hosts. Nothing was done.",
-            ));
+            self.note_remote_off(host, pending);
+            return Err(Outcome::error("refused", REMOTE_OFF));
         }
         if !spec.accepts(&request.args) {
             return Err(Outcome::error(
@@ -203,6 +264,17 @@ impl Workspace {
                 ),
             ));
         }
+        Ok(remote)
+    }
+
+    fn remote_view_policy(
+        &self,
+        host: usize,
+        pending: &Pending,
+        field_focused: bool,
+        navigation: bool,
+    ) -> Result<(), Outcome> {
+        let request = &pending.request;
         let selecting = request.action == actions::SELECT_SESSION;
         let model = &self.hosts[host].model;
         let refused = if self.panel.is_some() {
@@ -282,58 +354,23 @@ impl Workspace {
         if pending.epoch != self.hosts[host].model.connection_epoch {
             return;
         }
-        if let Some(spec) =
-            actions::find(&pending.request.action).filter(|s| s.remote() == Remote::TabState)
-        {
-            if !self.settings.hosts[host].remote_control {
-                self.note_remote_off(host, &pending);
-                self.remote_reply(
-                    host,
-                    pending,
-                    Outcome::error(
-                        "refused",
-                        "Remote control is off for this host in Rex Rune. The person at that computer can turn it on in Settings → Remote Hosts. Nothing was done.",
-                    ),
-                );
+        let navigation = match self.remote_gate(host, &pending) {
+            Err(outcome) => {
+                self.remote_reply(host, pending, outcome);
                 return;
             }
-            if !spec.accepts(&pending.request.args) {
-                let message = format!(
-                    "Invalid arguments for {}; nothing was done.",
-                    pending.request.action
-                );
-                self.remote_reply(host, pending, Outcome::error("bad_request", message));
+            Ok(Remote::TabState) => {
+                self.remote_mute(host, pending, tx);
                 return;
             }
-            match self.resolve_remote_mute(host, &pending) {
-                Ok(MuteTarget::Ready(target)) => self.apply_remote_mute(host, pending, target),
-                Ok(MuteTarget::FetchSession(session)) => {
-                    self.next_fetch_id += 1;
-                    let fetch_id = self.next_fetch_id;
-                    let deadline = pending.received + MAX_WAIT;
-                    let epoch = pending.epoch;
-                    self.send(
-                        host,
-                        HostCommand::FetchView {
-                            id: fetch_id,
-                            epoch,
-                            deadline,
-                            session: session.clone(),
-                        },
-                    );
-                    self.remote_mutes.push(PendingMute {
-                        host: self.hosts[host].id,
-                        pending,
-                        fetch_id,
-                        session,
-                        deadline,
-                    });
-                    tx.wake_after(deadline.saturating_duration_since(Instant::now()));
-                }
-                Err(outcome) => self.remote_reply(host, pending, outcome),
+            Ok(Remote::OpenUrl) => {
+                let outcome = self.remote_open_url(host, &pending);
+                self.remote_reply(host, pending, outcome);
+                return;
             }
-            return;
-        }
+            Ok(Remote::View { navigation }) => navigation,
+            Ok(Remote::Never(_)) => unreachable!("remote_gate refused this action"),
+        };
         // Rune supplies Tx focus for input handlers, but not AppHandle::update.
         // Remote requests arrive through the latter, so inspect mounted search editors too.
         let field_focused = tx
@@ -350,18 +387,8 @@ impl Workspace {
                             .is_some_and(|edit| edit.focused)
                     })
             });
-        let outcome = match self.remote_policy(host, &pending, field_focused) {
-            Err(outcome) => {
-                if !self.settings.hosts[host].remote_control
-                    && matches!(
-                        actions::find(&pending.request.action).map(|s| s.remote()),
-                        Some(Remote::View { .. })
-                    )
-                {
-                    self.note_remote_off(host, &pending);
-                }
-                outcome
-            }
+        let outcome = match self.remote_view_policy(host, &pending, field_focused, navigation) {
+            Err(outcome) => outcome,
             Ok(()) => {
                 if pending.request.action == actions::SELECT_SESSION {
                     let visit = self
@@ -393,6 +420,70 @@ impl Workspace {
         self.remote_reply(host, pending, outcome);
     }
 
+    fn remote_open_url(&mut self, host: usize, pending: &Pending) -> Outcome {
+        let url = pending.request.args["url"]
+            .as_str()
+            .expect("validated URL argument");
+        if !valid_web_url(url) {
+            return Outcome::error(
+                "refused",
+                "Only well-formed absolute HTTP or HTTPS URLs without credentials, up to 8192 bytes, can be opened.",
+            );
+        }
+        if !super::platform::open::URL_SUPPORTED {
+            return Outcome::error(
+                "not_supported",
+                "Opening URLs is not supported on this platform.",
+            );
+        }
+        if !self.hosts[host].model.connected || pending.received.elapsed() >= MAX_WAIT {
+            return Outcome::error(
+                "internal",
+                "Rex Rune did not act in time or the host disconnected; nothing was done.",
+            );
+        }
+        #[cfg(test)]
+        self.opened_links.push(url.to_owned());
+        #[cfg(not(test))]
+        if let Err(error) = super::platform::open::launch_url(url) {
+            return Outcome::error(
+                "internal",
+                format!("Could not start the desktop URL opener: {error}"),
+            );
+        }
+        Outcome::Performed
+    }
+
+    fn remote_mute(&mut self, host: usize, pending: Pending, tx: &mut Tx) {
+        match self.resolve_remote_mute(host, &pending) {
+            Ok(MuteTarget::Ready(target)) => self.apply_remote_mute(host, pending, target),
+            Ok(MuteTarget::FetchSession(session)) => {
+                self.next_fetch_id += 1;
+                let fetch_id = self.next_fetch_id;
+                let deadline = pending.received + MAX_WAIT;
+                let epoch = pending.epoch;
+                self.send(
+                    host,
+                    HostCommand::FetchView {
+                        id: fetch_id,
+                        epoch,
+                        deadline,
+                        session: session.clone(),
+                    },
+                );
+                self.remote_mutes.push(PendingMute {
+                    host: self.hosts[host].id,
+                    pending,
+                    fetch_id,
+                    session,
+                    deadline,
+                });
+                tx.wake_after(deadline.saturating_duration_since(Instant::now()));
+            }
+            Err(outcome) => self.remote_reply(host, pending, outcome),
+        }
+    }
+
     pub(super) fn poll_remote_mutes(&mut self, now: Instant) -> bool {
         let mut completions = HashMap::new();
         for host in &mut self.hosts {
@@ -419,14 +510,7 @@ impl Workspace {
             }
             if !self.settings.hosts[host].remote_control {
                 changed = true;
-                self.remote_reply(
-                    host,
-                    mute.pending,
-                    Outcome::error(
-                        "refused",
-                        "Remote control is off for this host in Rex Rune. The person at that computer can turn it on in Settings → Remote Hosts. Nothing was done.",
-                    ),
-                );
+                self.remote_reply(host, mute.pending, Outcome::error("refused", REMOTE_OFF));
                 continue;
             }
             let view_loaded = model.views.contains_key(&mute.session);

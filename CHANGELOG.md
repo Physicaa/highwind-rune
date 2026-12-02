@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Open web links with `rex open` (#231):** Hosts with Remote control enabled can open HTTP and HTTPS links in the client's default browser on Linux, BSD, and macOS. Other schemes and file opening are unsupported.
+
 ## 0.15.1 - 2026-12-01
 
 Terminal text stays aligned beside animations (#214), and Settings adds a choice to skip confirmation for direct closes (#216).
