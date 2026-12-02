@@ -56,3 +56,17 @@ both Linux and wasm at this revision.
   and `src/window/host.rs`.
   Bare-region window menus no longer need a patch: X11 opens on release when
   the WM supports the menu, Wayland on press while the compositor serial is valid.
+- **`El::touch_pans` (#228):** at this revision every element with `on_drag`
+  takes a finger's drag, so a list row that a mouse may pick up stops the list
+  panning under a finger. `El::touch_pans` marks an `on_drag` element a finger
+  never drags: past the touch slop the scroll viewport under it pans as it does
+  over an element with no `on_drag`, the drag the press began hears a cancelled
+  `Phase::Up` (also where no viewport pans), a tap still presses, and a mouse is
+  unchanged. Rex Rune uses it on the session switcher's rows. The flag is in
+  `src/el/handler_set.rs` (and its memo comparison in
+  `src/runtime/commit/memo_reuse.rs`), the builder in `src/el/handlers.rs`, and
+  the two checks in `src/runtime/input/touch.rs` (`press_drags`,
+  `press_touch_pans` at `BeginPan`). `src/app/drag_tests.rs` checks it through
+  the switcher. Upstream later added `El::touch_drag_axis`, which pans across
+  one axis and still drags along the other; remove this patch when a bump
+  brings an equivalent that leaves the whole finger gesture to the viewport.

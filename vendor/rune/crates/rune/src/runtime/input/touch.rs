@@ -428,6 +428,10 @@ impl RuntimeCore {
                 TouchEffect::ClearTitlebar => self.host.titlebar.clear(),
                 TouchEffect::BeginPan { origin, horizontal, vertical } => {
                     let _ = self.touch_scroll_pan(origin.0, origin.1, horizontal, vertical);
+                    // Rex Rune patch: the finger left an `El::touch_pans` element's slop, so
+                    // the drag its press began ends cancelled here, whether or not a viewport
+                    // pans. (`scroll_cancels_press` never cancels a press on an `on_drag`.)
+                    if self.press_touch_pans() { self.cancel_drag(); }
                 }
                 TouchEffect::PanMove { scroll, along } => self.touch_scroll_move(scroll, along),
                 TouchEffect::EndScroll { scroll, velocity } => self.touch_scroll_end(scroll, velocity),
@@ -664,10 +668,17 @@ impl RuntimeCore {
         self.apply_press_focus(ti, x, y, on_link);
     }
 
+    /// Rex Rune patch: whether the held press is on an `El::touch_pans` element.
+    fn press_touch_pans(&self) -> bool {
+        let Some(path) = self.pointer.press.path() else { return false };
+        self.live_index(path).is_some_and(|i| self.tree.nodes[i].handlers.touch_pans && self.tree.nodes[i].handlers.on_drag.is_some())
+    }
+
     /// Whether the held press is on an element that drags, so a finger drags it, not the page.
     fn press_drags(&self) -> bool {
         let Some(path) = self.pointer.press.path() else { return false };
-        self.live_index(path).is_some_and(|i| self.tree.nodes[i].handlers.on_drag.is_some() && !self.drags_out(&self.tree.nodes[i]))
+        // Rex Rune patch: `El::touch_pans` leaves the finger to the scroll viewport.
+        self.live_index(path).is_some_and(|i| self.tree.nodes[i].handlers.on_drag.is_some() && !self.tree.nodes[i].handlers.touch_pans && !self.drags_out(&self.tree.nodes[i]))
     }
 }
 
