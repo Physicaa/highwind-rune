@@ -14,7 +14,7 @@ use rex_rune::{
     settings::MutedTab,
 };
 use rexrs::api::session;
-use rune::{El, Tx, el};
+use rune::{El, Tx, el, row, text};
 use serde_json::{Value, json};
 
 /// Muted tabs are remembered until they close; a server that is never visited again can't
@@ -52,6 +52,31 @@ pub fn muted_mark(window: &str) -> El {
     el().key(format!("tab-muted:{window}"))
         .help("Muted: no activity word or notifications from this tab")
         .child(glyph(&BELL_OFF, 14., rgb(muted())))
+}
+
+/// The room `digits` digits take at a tab number's size; no digit is wider than 7.5 pt.
+pub fn number_width(digits: usize) -> f32 {
+    (digits as f32 * 7.5).ceil()
+}
+
+/// How many digits the highest tab number of a session with `tabs` tabs has.
+pub fn number_digits(tabs: usize) -> usize {
+    tabs.max(1).to_string().len()
+}
+
+/// A tab's position in its session, counting from 1: the number Go to tab takes. It is drawn
+/// before the tab's icons. In a list, `digits` (those of the session's highest number) gives
+/// every row the same column with the number at its right edge, so icons and names line up
+/// from the first tab past the tenth.
+pub fn tab_number(key: String, position: usize, digits: Option<usize>) -> El {
+    let number = text(position.to_string())
+        .key(key)
+        .font(medium(11.5))
+        .color(rgb(muted()));
+    match digits {
+        Some(digits) => row().w(number_width(digits)).justify_end().child(number),
+        None => number,
+    }
 }
 
 /// The outline of the tab a menu, rename form or close confirmation acts on. An overlay, so
@@ -469,7 +494,12 @@ impl Workspace {
                     "Rename tab",
                     &[("Tab name", "", &name)],
                 );
-                self.panel.as_mut().unwrap().tab = Some(target);
+                // The name the tab has now is what a person renames, so it starts selected:
+                // typing replaces it, and clicking into the field still places a caret.
+                let panel = self.panel.as_mut().unwrap();
+                let end = panel.inputs[0].text.len();
+                panel.inputs[0].set_selection(0, end);
+                panel.tab = Some(target);
             }
             TabAction::Mute => {
                 let muted = !self.tab_muted(target.host, &target.window);

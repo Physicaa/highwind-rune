@@ -7,7 +7,7 @@ use super::{
     activity::{progress_bar, tab_activity, tab_name, tab_programs, tab_progress, tab_word},
     panel::Intent,
     tab_icons,
-    tabs::{muted_mark, target_ring},
+    tabs::{muted_mark, number_digits, number_width, tab_number, target_ring},
     theme::*,
     widgets::{chrome_button, glyph},
     window_controls,
@@ -225,11 +225,13 @@ fn identity(s: &Workspace) -> El {
     ))
 }
 
-/// The fill-mode floor reserves 40 pt of name, the actual icon strip and padding, and
+/// The fill-mode floor reserves 40 pt of name, the actual icon strip and padding, the tab
+/// number (`digits` of the session's highest one, `None` when tabs are not numbered) and
 /// whole activity/mute marks. Status words are short; 7 pt per character is generous.
-fn fill_floor(icons: usize, word: Option<&str>, quiet: bool) -> f32 {
+fn fill_floor(icons: usize, digits: Option<usize>, word: Option<&str>, quiet: bool) -> f32 {
     (28. + tab_icons::leading_width(icons)
         + 40.
+        + digits.map_or(0., |digits| 8. + number_width(digits))
         + word.map_or(0., |word| 8. + word.chars().count() as f32 * 7.)
         + if quiet { 8. + 14. } else { 0. })
     .max(96.)
@@ -255,7 +257,11 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
         .gap(2.)
         .on_layout(|s: &mut Workspace, r| s.tab_strip.content = r[2]);
     if let Some(view) = model.view() {
-        for tab in &view.windows {
+        let numbered = s.settings.interface.tab_numbers;
+        // The highest number is the tab count, so every tab reserves room for its digits
+        // and the fill floor never squeezes the name when 9 tabs become 10.
+        let digits = numbered.then(|| number_digits(view.windows.len()));
+        for (position, tab) in view.windows.iter().enumerate() {
             let Some(id) = tab.window_id.clone() else {
                 continue;
             };
@@ -306,6 +312,7 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
             tab_el = if fill {
                 let floor = fill_floor(
                     icons.len(),
+                    digits,
                     word.as_ref().map(|(word, _)| word.as_ref()),
                     quiet,
                 );
@@ -327,6 +334,9 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
                 );
             } else {
                 tab_el = tab_el.radius(8.).hover(tint(0.05));
+            }
+            if numbered {
+                tab_el = tab_el.child(tab_number(format!("tab-number:{id}"), position + 1, None));
             }
             tab_el = tab_icons::append(
                 tab_el,

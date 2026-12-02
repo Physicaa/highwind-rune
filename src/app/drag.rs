@@ -1,5 +1,7 @@
 //! Pointer-only rearrangement. Cues are local; order and geometry are always Rex's.
+//! Sessions reorder from the sidebar and from the switcher with the same request.
 use super::{
+    panel::PanelKind,
     theme::{STILL, accent, rgb},
     workspace::{HostId, Workspace},
 };
@@ -8,7 +10,7 @@ use rex_rune::{
     layout,
 };
 use rexrs::api::session;
-use rune::{El, Live, Phase, PointerButton, el};
+use rune::{El, Live, Phase, PointerButton, Tx, el};
 use std::{cell::RefCell, collections::HashMap};
 
 const SLOP: f32 = 4.;
@@ -19,17 +21,26 @@ type Rect = [f32; 4];
 pub(super) enum Rail {
     Toolbar,
     Sidebar,
+    /// The session switcher's list, under the toolbar's identity chip.
+    Switcher,
 }
 
 impl Rail {
     fn axis(self) -> usize {
-        usize::from(self == Self::Sidebar)
+        usize::from(self != Self::Toolbar)
+    }
+
+    /// The space between two neighbouring rows, in points.
+    fn gap(self) -> f32 {
+        if self == Self::Switcher { 1. } else { 2. }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Item {
     Session(HostId, String),
+    /// A session's row in the switcher: the same session, measured where that list draws it.
+    Switcher(HostId, String),
     Tab(Rail, HostId, String, String),
     Pane(HostId, String, String),
 }
@@ -37,7 +48,10 @@ pub(super) enum Item {
 impl Item {
     fn host(&self) -> HostId {
         match *self {
-            Self::Session(host, _) | Self::Tab(_, host, ..) | Self::Pane(host, ..) => host,
+            Self::Session(host, _)
+            | Self::Switcher(host, _)
+            | Self::Tab(_, host, ..)
+            | Self::Pane(host, ..) => host,
         }
     }
 }
@@ -63,6 +77,9 @@ pub(super) struct Gesture {
     // The foreground context is independent of the source: sidebar rows may be off-session.
     foreground: (HostId, Option<String>, Option<String>),
     point: Option<[f32; 2]>,
+    // The press came from a pointer that hovers (a mouse). Only such a pointer can leave the
+    // window while it holds; a finger hovers nothing from the start.
+    hovers: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -124,6 +141,26 @@ impl State {
             .is_some_and(|g| matches!(g.item, Item::Tab(Rail::Toolbar, ..)))
     }
 
+    /// The pointer is down on something it can carry, so a list's highlight waits for it.
+    /// From the press, not the slop: one fast move can cross the slop and a row together.
+    pub(super) fn holding(&self) -> bool {
+        self.gesture.is_some()
+    }
+
+    /// The mouse carrying a switcher row is no longer over the window.
+    fn left_window(&self, tx: &Tx) -> bool {
+        self.gesture.as_ref().is_some_and(|g| {
+            matches!(g.item, Item::Switcher(..)) && g.hovers && !pointer_in_window(tx)
+        })
+    }
+
+    /// The switcher is a popup: its insertion bar is drawn over it, not under.
+    pub(super) fn in_switcher(&self) -> bool {
+        self.gesture
+            .as_ref()
+            .is_some_and(|g| matches!(g.item, Item::Switcher(..)))
+    }
+
     pub(super) fn bar(&self, scale: f32) -> Option<El> {
         let Some(Cue::Insert { bar, .. }) = self.cue else {
             return None;
@@ -182,10 +219,15 @@ pub(super) fn insertion(
         return None;
     }
     let next = rows.get(slot);
-    // Rows use a 2 pt gap. Sessions can also have tabs between rows, so draw
-    // just above the next session, never halfway through its predecessor's tabs.
+    // The bar sits in the gap above the next row. Sessions can also have tabs between
+    // rows, so draw just above the next session, never halfway through its predecessor's tabs.
     let edge = next.map_or(end, |(_, next)| {
-        next[axis] - if slot == 0 { 0. } else { scale }
+        next[axis]
+            - if slot == 0 {
+                0.
+            } else {
+                scale * rail.gap() / 2.
+            }
     });
     let mut bar = visible;
     let thickness = (2. * scale).min(visible[axis + 2]);
@@ -222,8 +264,24 @@ impl Workspace {
         )
     }
 
+    /// The switcher lists every session of a host in the server's order only while nothing
+    /// filters it, and a row being renamed is a field, not a handle.
+    fn switcher_in_order(&self) -> bool {
+        self.panel.as_ref().is_some_and(|p| {
+            matches!(p.kind, PanelKind::Picker(true))
+                && p.rename.is_none()
+                && p.inputs.first().is_none_or(|i| i.text.trim().is_empty())
+        })
+    }
+
     fn validate_drag(&self, g: &Gesture) -> Option<usize> {
-        if self.panel.is_some() || self.in_copy_mode() || self.drag_context() != g.foreground {
+        // A panel takes the pointer from what is under it. Only the switcher's own rows move
+        // while it is open, and only they need it open.
+        let panel = match g.item {
+            Item::Switcher(..) => self.switcher_in_order(),
+            _ => self.panel.is_none(),
+        };
+        if !panel || self.in_copy_mode() || self.drag_context() != g.foreground {
             return None;
         }
         let host = self.host_index(g.item.host())?;
@@ -243,6 +301,8 @@ impl Workspace {
                                 && model.selected.as_ref() == Some(session)
                         }
                         Rail::Sidebar => sidebar && self.sidebar_tabs(),
+                        // The switcher lists sessions, never tabs.
+                        Rail::Switcher => false,
                     };
                     shown
                         && session_exists(session)
@@ -251,6 +311,7 @@ impl Workspace {
                         })
                 }
                 Item::Session(_, id) => sidebar && session_exists(id),
+                Item::Switcher(_, id) => session_exists(id),
                 Item::Pane(_, window, id) => {
                     host == self.active
                         && model.window().is_some_and(|w| {
@@ -296,6 +357,7 @@ impl Workspace {
                 let clip = match rail {
                     Rail::Toolbar => state.rect(Measure::Rail(*rail))?,
                     Rail::Sidebar => sidebar?,
+                    Rail::Switcher => return None,
                 };
                 let rows = model
                     .views
@@ -346,6 +408,18 @@ impl Workspace {
                 }
                 insertion(&rows, id, Rail::Sidebar, sidebar?, point, scale, end)
             }
+            Item::Switcher(_, id) => {
+                let rows = model
+                    .sessions
+                    .iter()
+                    .map(|s| {
+                        let id = s.session_id.as_str();
+                        Some((id, state.item_rect(Item::Switcher(host_id, id.to_owned()))?))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let clip = state.rect(Measure::Rail(Rail::Switcher))?;
+                insertion(&rows, id, Rail::Switcher, clip, point, scale, None)
+            }
             Item::Pane(_, window, id) => {
                 if point[1] < super::toolbar_reveal::shown_height(self) * scale {
                     return None;
@@ -361,6 +435,39 @@ impl Workspace {
                     .then_some(Cue::Swap(pane.block))
             }
         }
+    }
+
+    /// The switcher's highlight follows the pointer, but stays on the held row for as long
+    /// as a drag lasts: lit rows under a carried row would read as drop targets beside the
+    /// insertion bar. At the release it is the pointer's again: whichever enabled row is
+    /// under it, a footer row as much as a session, so Enter runs the row it was let go on.
+    fn rehover_switcher(&mut self, tx: &Tx) {
+        let row = self
+            .entries()
+            .iter()
+            .enumerate()
+            .position(|(i, e)| e.enabled && tx.is_hovered(&format!("entry:{i}")));
+        if let (Some(row), Some(panel)) = (row, &mut self.panel) {
+            panel.selected = row;
+            panel.row = None;
+        }
+    }
+
+    /// Whether host `host`'s switcher rows are handles now: the list is the server's whole
+    /// order and the host can be asked. A row that is not one takes no drag handler at all,
+    /// so nothing about it changes for a press, a wheel or a finger.
+    pub(super) fn switcher_drags(&self, host: usize) -> bool {
+        self.switcher_in_order() && self.hosts[host].model.connected
+    }
+
+    /// A switcher drag ends when the pointer leaves the window: the platform may report no
+    /// motion after that, and a release would otherwise drop at the last gap it saw inside.
+    pub(super) fn end_switcher_drag_outside(&mut self, tx: &Tx) -> bool {
+        if !self.rearrange.left_window(tx) {
+            return false;
+        }
+        self.cancel_rearrange();
+        true
     }
 
     pub(super) fn cancel_rearrange(&mut self) {
@@ -405,7 +512,7 @@ impl Workspace {
             (Item::Tab(_, _, session, id), Cue::Transfer { session: to, .. }) => {
                 LayoutDrop::TransferWindow(session::TransferWindow::new(session, id, to))
             }
-            (Item::Session(_, id), Cue::Insert { before, .. }) => {
+            (Item::Session(_, id) | Item::Switcher(_, id), Cue::Insert { before, .. }) => {
                 let mut p = session::Move::new(id);
                 p.before_session_id = before;
                 LayoutDrop::MoveSession(p)
@@ -428,6 +535,12 @@ impl Workspace {
     }
 }
 
+/// The pointer is over the window: outside it, driven by touch or before its first move,
+/// nothing is hovered.
+fn pointer_in_window(tx: &Tx) -> bool {
+    tx.is_hovered(super::input::TERMINAL_FOCUS)
+}
+
 /// Rune suppresses primary press and double-press past the same slop. Leave those handlers
 /// in place for short clicks and keyboard activation; middle and secondary stay independent.
 pub(super) fn attach(e: El, item: Item) -> El {
@@ -446,6 +559,7 @@ pub(super) fn attach(e: El, item: Item) -> El {
                     epoch: s.hosts[host].model.connection_epoch,
                     foreground: s.drag_context(),
                     point: None,
+                    hovers: pointer_in_window(tx),
                 };
                 if s.validate_drag(&gesture).is_some() {
                     s.clear_focus_history_walk();
@@ -456,8 +570,15 @@ pub(super) fn attach(e: El, item: Item) -> El {
                 let Some(g) = &mut s.rearrange.gesture else {
                     return;
                 };
+                // A list keyed by position (the switcher) redrew another row in the pressed
+                // element: the drag is over now, as at the release, not a cue left standing.
+                if g.item != item {
+                    s.cancel_rearrange();
+                    tx.instant();
+                    return;
+                }
                 // Match Rune's per-axis click slop, so a release can't be both a click and a drop.
-                if g.item != item || (g.point.is_none() && d.dx.abs().max(d.dy.abs()) <= SLOP) {
+                if g.point.is_none() && d.dx.abs().max(d.dy.abs()) <= SLOP {
                     return;
                 }
                 g.point = Some(d.window_point());
@@ -465,16 +586,28 @@ pub(super) fn attach(e: El, item: Item) -> El {
                 tx.instant();
             }
             Phase::Up => {
-                let Some(g) = s.rearrange.gesture.as_ref().filter(|g| g.item == item) else {
+                let Some(g) = &s.rearrange.gesture else {
                     return;
                 };
+                // A list that is keyed by position (the switcher) can redraw another row in
+                // the pressed element. The press is over all the same, and drops nothing.
+                if g.item != item {
+                    s.cancel_rearrange();
+                    tx.instant();
+                    return;
+                }
                 let was_armed = g.point.is_some();
-                if d.cancelled() {
+                let switcher = matches!(item, Item::Switcher(..));
+                // A release Rune reports at the last point it saw inside is not a drop there.
+                if d.cancelled() || s.rearrange.left_window(tx) {
                     s.cancel_rearrange();
                 } else {
                     s.finish_rearrange(d.window_point());
                 }
                 if was_armed {
+                    if switcher {
+                        s.rehover_switcher(tx);
+                    }
                     tx.instant();
                 }
             }
