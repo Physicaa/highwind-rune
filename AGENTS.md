@@ -99,9 +99,9 @@ Some probes connect to the configured Rex server and create sessions there. Of t
     `Rail::Switcher`; unfiltered list only and no handler on any other row, the bar over the
     popup, the highlight held until release, ended when a mouse leaves the window) with the
     one `session.move` request. Rune gives a finger's drag to any `on_drag` element, so a
-    finger carries a handle row and pans the list only from rows without the handler. Switcher session entries
-    carry an `Entry::id`, so a keyboard selection follows its session across a reorder. The
-    cues never change server-owned layout.
+    finger carries a handle row and pans the list only from rows without the handler.
+    Switcher session entries carry an `Entry::id`, so a keyboard selection follows its
+    session across a reorder. The cues never change server-owned layout.
     `drag_tests.rs` checks Rune pointer dispatch, cancellation, and saved-download drag-out;
     `drag_cues_draw` captures the cues, the switcher's included (`REX_TEST_SNAP_DIR`).
     `connection/layout_drop_tests.rs` checks the exact requests and the worker's epoch and
