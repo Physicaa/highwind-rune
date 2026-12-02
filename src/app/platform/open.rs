@@ -15,6 +15,16 @@ pub const OPENER: &str = if cfg!(target_os = "macos") {
 
 pub const URL_SUPPORTED: bool = cfg!(unix);
 
+const MAX_URL_OPENERS: usize = 4;
+
+fn reserve_url_slot(active: usize) -> Option<usize> {
+    if active < MAX_URL_OPENERS {
+        Some(active + 1)
+    } else {
+        None
+    }
+}
+
 /// The opener's call for one target, which is its only argument, with nothing inherited.
 pub fn command(target: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(OPENER);
@@ -26,29 +36,48 @@ pub fn command(target: impl AsRef<OsStr>) -> Command {
     command
 }
 
-/// Start the desktop opener for a validated URL. The opener may wait for the browser,
-/// so reap it in the background without making that part of the remote action.
 #[cfg(not(test))]
-pub fn launch_url(url: &str) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        let (send, receive) = std::sync::mpsc::channel::<std::process::Child>();
-        std::thread::Builder::new()
-            .name("rex-reap-url-opener".into())
-            .spawn(move || {
-                if let Ok(mut child) = receive.recv() {
-                    let _ = child.wait();
-                }
-            })?;
-        let child = command(url).spawn()?;
-        send.send(child).expect("URL opener reaper is waiting");
-        Ok(())
+pub enum LaunchUrlError {
+    Busy,
+    Io(std::io::Error),
+}
+
+/// Start the desktop opener for a validated URL, or refuse if all four slots are busy.
+/// The opener may wait for the browser, so reap it in the background.
+#[cfg(not(test))]
+pub fn launch_url(url: &url::Url) -> Result<(), LaunchUrlError> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, Relaxed);
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = url;
-        Err(std::io::ErrorKind::Unsupported.into())
+
+    if !URL_SUPPORTED {
+        return Err(LaunchUrlError::Io(std::io::ErrorKind::Unsupported.into()));
     }
+    ACTIVE
+        .fetch_update(Relaxed, Relaxed, reserve_url_slot)
+        .map_err(|_| LaunchUrlError::Busy)?;
+    let slot = Slot;
+    let (send, receive) = std::sync::mpsc::channel::<(std::process::Child, Slot)>();
+    std::thread::Builder::new()
+        .name("rex-reap-url-opener".into())
+        .spawn(move || {
+            if let Ok((mut child, _slot)) = receive.recv() {
+                let _ = child.wait();
+            }
+        })
+        .map_err(LaunchUrlError::Io)?;
+    let child = command(url.as_str()).spawn().map_err(LaunchUrlError::Io)?;
+    assert!(
+        send.send((child, slot)).is_ok(),
+        "URL opener reaper is waiting"
+    );
+    Ok(())
 }
 
 /// The opener's call for one absolute path. `None` for a relative path, which the opener
@@ -118,4 +147,18 @@ fn show_items(path: &Path) -> Result<(), String> {
             Err(_) => Err("the file manager did not answer".into()),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reserve_url_slot;
+
+    #[test]
+    fn remote_opener_slots_stop_at_four() {
+        for active in 0..4 {
+            assert_eq!(reserve_url_slot(active), Some(active + 1));
+        }
+        assert_eq!(reserve_url_slot(4), None);
+        assert_eq!(reserve_url_slot(usize::MAX), None);
+    }
 }

@@ -40,17 +40,35 @@ const TYPING: Duration = Duration::from_millis(1500);
 const REMOTE_OFF: &str = "Remote control is off for this host in Rex Rune. The person at that computer can turn it on in Settings → Remote Hosts. Nothing was done.";
 const MAX_URL_BYTES: usize = 8192;
 
-/// Reject syntax the URL parser would have to repair, and keep the original spelling for
-/// the desktop opener. A valid HTTP(S) URL starts with its scheme, never an option.
-fn valid_web_url(input: &str) -> bool {
+/// Two rapid opens per host, with one slot replenished per second.
+#[derive(Clone, Copy, Default)]
+pub(super) struct UrlOpenRate(Option<Instant>);
+
+impl UrlOpenRate {
+    fn after_open(self, now: Instant) -> Option<Self> {
+        const INTERVAL: Duration = Duration::from_secs(1);
+        const BURST: u32 = 2;
+        let next = self.0.unwrap_or(now).max(now) + INTERVAL;
+        (next <= now + INTERVAL * BURST).then_some(Self(Some(next)))
+    }
+}
+
+/// Reject syntax the URL parser would have to repair. Pass the serialized URL so
+/// the opener receives the same scheme, host and escaping that were validated.
+fn web_url(input: &str) -> Option<url::Url> {
     if input.len() > MAX_URL_BYTES || input.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
+        return None;
     }
     let violation = Cell::new(false);
     url::Url::options()
         .syntax_violation_callback(Some(&|_| violation.set(true)))
         .parse(input)
-        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && !violation.get())
+        .ok()
+        .filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && !violation.get()
+                && url.as_str().len() <= MAX_URL_BYTES
+        })
 }
 
 fn sanitize_label(label: &str) -> String {
@@ -366,36 +384,55 @@ impl Workspace {
     }
 
     fn remote_open_url(&mut self, host: usize, pending: &Pending) -> Outcome {
-        let url = pending.request.args["url"]
-            .as_str()
-            .expect("validated URL argument");
-        if !valid_web_url(url) {
-            return Outcome::error(
-                "refused",
-                "Only well-formed absolute HTTP or HTTPS URLs without credentials, up to 8192 bytes, can be opened.",
-            );
-        }
-        if !super::platform::open::URL_SUPPORTED {
-            return Outcome::error(
-                "not_supported",
-                "Opening URLs is not supported on this platform.",
-            );
-        }
-        if !self.hosts[host].model.connected || pending.received.elapsed() >= MAX_WAIT {
+        use super::platform::open;
+
+        let now = Instant::now();
+        if !self.hosts[host].model.connected || now.duration_since(pending.received) >= MAX_WAIT {
             return Outcome::error(
                 "internal",
                 "Rex Rune did not act in time or the host disconnected; nothing was done.",
             );
         }
-        #[cfg(test)]
-        self.opened_links.push(url.to_owned());
-        #[cfg(not(test))]
-        if let Err(error) = super::platform::open::launch_url(url) {
+        let input = pending.request.args["url"]
+            .as_str()
+            .expect("validated URL argument");
+        let Some(url) = web_url(input) else {
             return Outcome::error(
-                "internal",
-                format!("Could not start the desktop URL opener: {error}"),
+                "refused",
+                "Only well-formed absolute HTTP or HTTPS URLs without credentials, up to 8192 bytes, can be opened.",
+            );
+        };
+        if !open::URL_SUPPORTED {
+            return Outcome::error(
+                "not_supported",
+                "Opening URLs is not supported on this platform.",
             );
         }
+        let Some(rate) = self.hosts[host].url_opens.after_open(now) else {
+            return Outcome::error(
+                "refused",
+                "This host is opening links too quickly. Try again in a second.",
+            );
+        };
+        #[cfg(test)]
+        self.opened_links.push(url.into());
+        #[cfg(not(test))]
+        match open::launch_url(&url) {
+            Ok(()) => {}
+            Err(open::LaunchUrlError::Busy) => {
+                return Outcome::error(
+                    "refused",
+                    "Too many desktop URL openers are still running. Wait for one to finish.",
+                );
+            }
+            Err(open::LaunchUrlError::Io(error)) => {
+                return Outcome::error(
+                    "internal",
+                    format!("Could not start the desktop URL opener: {error}"),
+                );
+            }
+        }
+        self.hosts[host].url_opens = rate;
         Outcome::Performed
     }
 
@@ -656,7 +693,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_URL_BYTES, valid_web_url};
+    use super::{Duration, Instant, MAX_URL_BYTES, UrlOpenRate, web_url};
 
     #[test]
     fn accepts_absolute_http_and_https_urls() {
@@ -667,12 +704,15 @@ mod tests {
             "http://[::1]:3000/",
             "https://bücher.example/é",
         ] {
-            assert!(valid_web_url(url), "{url}");
+            assert!(web_url(url).is_some(), "{url}");
         }
         let base = "https://example.com/";
         let limit = format!("{base}{}", "x".repeat(MAX_URL_BYTES - base.len()));
-        assert!(valid_web_url(&limit));
-        assert!(!valid_web_url(&format!("{limit}x")));
+        assert_eq!(web_url(&limit).unwrap().as_str(), limit);
+        assert!(web_url(&format!("{limit}x")).is_none());
+        let expands = format!("{base}{}", "é".repeat(1400));
+        assert!(expands.len() < MAX_URL_BYTES);
+        assert!(web_url(&expands).is_none());
     }
 
     #[test]
@@ -704,7 +744,43 @@ mod tests {
             "https://example.com/\\path",
             "https://example.com/%oops",
         ] {
-            assert!(!valid_web_url(url), "{url:?}");
+            assert!(web_url(url).is_none(), "{url:?}");
         }
+    }
+
+    #[test]
+    fn normalizes_before_opening_without_double_encoding() {
+        for (input, expected) in [
+            ("HTTPS://EXAMPLE.COM", "https://example.com/"),
+            (
+                "HTTPS://bücher.example/é",
+                "https://xn--bcher-kva.example/%C3%A9",
+            ),
+            (
+                "HTTPS://example.com/%2F?q=some%20text",
+                "https://example.com/%2F?q=some%20text",
+            ),
+        ] {
+            assert_eq!(web_url(input).unwrap().as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn per_host_rate_allows_a_burst_then_refills_one_slot_per_second() {
+        let now = Instant::now();
+        let a = UrlOpenRate::default().after_open(now).unwrap();
+        let a = a.after_open(now).unwrap();
+        assert!(a.after_open(now).is_none());
+        assert!(a.after_open(now + Duration::from_millis(999)).is_none());
+        assert!(
+            UrlOpenRate::default().after_open(now).is_some(),
+            "another host has its own burst"
+        );
+        let later = now + Duration::from_secs(1);
+        let a = a.after_open(later).unwrap();
+        assert!(a.after_open(later).is_none());
+        let rested = now + Duration::from_secs(60);
+        let a = a.after_open(rested).unwrap().after_open(rested).unwrap();
+        assert!(a.after_open(rested).is_none());
     }
 }

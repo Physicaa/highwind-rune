@@ -303,10 +303,13 @@ in-app notice naming host, requester and tab.
 `rex -C LABEL open https://example.com/` opens a link in the default browser on
 the machine running Rex Rune. The requesting host's **Remote control** switch
 applies even when a different host is on screen. The action accepts one absolute
-HTTP or HTTPS URL per request, up to 8192 bytes, with no embedded credentials.
-Linux and BSD use `xdg-open`; macOS uses `open`. Windows reports the action as
-unsupported. Other schemes, including `file:`, are refused. `rex open FILE` is
-not supported by Rex Rune.
+HTTP or HTTPS URL per request, with no embedded credentials and up to 8192 bytes
+both before and after normalization. A host can open two links in a burst and
+regains one slot per second. If four remote URL openers are still running across
+all hosts, further requests are refused until one finishes. Linux and BSD use
+`xdg-open`; macOS uses `open`. Windows reports the action as unsupported.
+Other schemes, including `file:`, are refused. `rex open FILE` is not supported
+by Rex Rune.
 
 Requests not acted on within five seconds are discarded, including time buffered
 during a busy connection step (counted conservatively from that step's start).

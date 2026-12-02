@@ -3,7 +3,8 @@
 
 Pass --rex to choose the Rex CLI (default /usr/bin/rex). REX_BIN defaults to
 target/debug/rex-rune. Requires Xvfb, openbox and xdotool. Uses its own socket,
-HOME, XDG directories and settings. The fake xdg-open only records its argv.
+HOME, XDG directories and settings. The fake xdg-open records its argv and can
+stay busy until the fixture releases it.
 """
 import argparse
 from contextlib import ExitStack
@@ -54,11 +55,16 @@ def exercise(root, rex, binary):
 
     argv_log = root / "opens.jsonl"
     argv_log.touch()
+    release_openers = root / "release-openers"
     fake_opener = root / "xdg-open"
     fake_opener.write_text(
-        f"#!{sys.executable}\nimport json, sys\n"
+        f"#!{sys.executable}\nimport json, sys, time\nfrom pathlib import Path\n"
         f"with open({str(argv_log)!r}, 'a') as log:\n"
         "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        f"release = Path({str(release_openers)!r})\n"
+        "deadline = time.monotonic() + 20\n"
+        "while not release.exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.05)\n"
     )
     fake_opener.chmod(0o700)
     os.environ["PATH"] = f"{root}{os.pathsep}{path}"
@@ -87,15 +93,19 @@ def exercise(root, rex, binary):
         for client in api("client.list", kinds=["app"])["clients"]:
             if client.get("info", {}).get("label") == label:
                 actions = api("client.inspect", client_id=client["client_id"])["actions"]
-                return next((a for a in actions if a["name"] == ACTION), None)
+                action = next((a for a in actions if a["name"] == ACTION), None)
+                if action:
+                    return client["client_id"], action
         return None
 
-    def check_open(label, url, refusal=None):
-        call = cli("-C", label, "open", url)
+    def check_result(call, refusal=None):
         if refusal is None:
             assert call.returncode == 0, call.stderr
         else:
             assert call.returncode != 0 and refusal in call.stderr, (call.returncode, call.stderr)
+
+    def check_open(label, url, refusal=None):
+        check_result(cli("-C", label, "open", url), refusal)
 
     def argv():
         return [json.loads(line) for line in argv_log.read_text().splitlines()]
@@ -120,6 +130,7 @@ def exercise(root, rex, binary):
         }])["session_id"]
         desktop = accept.Desktop()
         stack.callback(desktop.close)
+        stack.callback(release_openers.touch)
         for label, enabled in (("url-open-off", False), ("url-open-on", True)):
             config = root / f"{label}.json"
             config.write_text(json.dumps({
@@ -130,17 +141,47 @@ def exercise(root, rex, binary):
             }))
             log = stack.enter_context((root / f"{label}.log").open("w"))
             desktop.launch(session, config, binary=str(binary), log=log)
-            action = wait(lambda: advertised(label), f"{label} did not advertise {ACTION}")
+            client_id, action = wait(lambda: advertised(label), f"{label} did not advertise {ACTION}")
             assert action["kind"] == "client" and action["args"] == SCHEMA, action
         check_open("url-open-off", URL, "Remote control is off")
         check_open("url-open-on", "file:///etc/passwd", "Only well-formed absolute HTTP or HTTPS")
         assert argv() == [], "a refused request reached xdg-open"
         check_open("url-open-on", URL)
         wait(lambda: argv() == [[URL]], "xdg-open did not receive exactly the expected argv")
-        query = "http://example.com/?a=1&b=2"
-        check_open("url-open-on", query)
-        wait(lambda: argv() == [[URL], [query]], "the query URL was not passed as one exact argument")
-        print("PASS advertised schema, both consent states, file: refusal, and exact opener argv")
+
+        def perform(url, refusal=None):
+            # Supply the original string directly so any canonicalization is Rune's.
+            result = cli("api", "call", "client.perform", json.dumps({
+                "client_id": client_id, "action": ACTION, "args": {"url": url},
+            }))
+            check_result(result, refusal)
+
+        expected = [[URL]]
+        for sent, canonical in (
+            ("HTTPS://EXAMPLE.COM", "https://example.com/"),
+            ("HTTPS://bücher.example/é", "https://xn--bcher-kva.example/%C3%A9"),
+            ("http://example.com/%2F?q=some%20text&a=2", "http://example.com/%2F?q=some%20text&a=2"),
+        ):
+            time.sleep(1.05)  # Leave each opener busy, but replenish this host's rate budget.
+            perform(sent)
+            expected.append([canonical])
+            wait(lambda: argv() == expected, f"expected one canonical argument: {canonical}")
+        time.sleep(1.05)
+        perform("http://example.com/overflow", "Too many desktop URL openers")
+        assert argv() == expected, "a fifth opener was launched"
+        release_openers.touch()
+
+        def reopened():
+            result = cli("-C", "url-open-on", "open", "http://example.com/reopened")
+            if result.returncode != 0:
+                check_result(result, "Too many desktop URL openers")
+                return False
+            return True
+
+        wait(reopened, "no opener slot returned after the fake openers exited")
+        expected.append(["http://example.com/reopened"])
+        wait(lambda: argv() == expected, "reopened URL did not reach the opener")
+        print("PASS schema, consent, file: refusal, canonical argv, four busy openers and slot recovery")
 
 
 def main():

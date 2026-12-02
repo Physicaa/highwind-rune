@@ -45,6 +45,8 @@ pub struct HostState {
     pub keymap_notices: HashSet<String>,
     /// Sessions awaiting a block inventory on this connection.
     pub(super) session_close_checks: HashSet<String>,
+    /// Remote URL budget for this saved host, retained across connection epochs.
+    pub(super) url_opens: super::remote::UrlOpenRate,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -549,6 +551,7 @@ impl Workspace {
             prefetch: HashSet::new(),
             keymap_notices: HashSet::new(),
             session_close_checks: HashSet::new(),
+            url_opens: Default::default(),
         }
     }
 
