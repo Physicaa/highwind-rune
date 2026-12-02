@@ -674,6 +674,74 @@ fn window_id(ws: &Workspace, index: usize) -> String {
 }
 
 #[test]
+fn the_rename_form_opens_with_the_tabs_whole_name_selected() {
+    let (ws, rx) = three_tabs("a");
+    let mut rt = runtime(ws);
+    secondary_click(&mut rt, "tab:b");
+    choose(&mut rt, "Rename tab…");
+    // Settle a few frames: the runtime syncs the field's focus each commit, and the selection
+    // must survive that.
+    for _ in 0..4 {
+        rt.frame(1. / 60.);
+    }
+    let name = rt.state.panel.as_ref().expect("the rename form").inputs[0].clone();
+    assert_eq!(name.text, "two");
+    assert_eq!(
+        (name.anchor, name.focus),
+        (0, 3),
+        "the whole name is selected, so typing replaces it"
+    );
+
+    // The first key typed replaces the name rather than appending to it.
+    press(&mut rt, Key::Text("x".into()));
+    let edited = rt.state.panel.as_ref().unwrap().inputs[0].clone();
+    assert_eq!(edited.text, "x", "typing over the selection replaces it");
+    assert_eq!((edited.anchor, edited.focus), (1, 1), "the caret follows");
+
+    click(&mut rt, "save-form");
+    let sent = requests(&rx);
+    assert_eq!(
+        sent[0].2,
+        json!({"session_id":"s","window_id":"b","label":"x"})
+    );
+}
+
+/// Run by itself with REX_TEST_SNAP_DIR to see the form as it opens; REX_M28_MINIMUM=1
+/// selects 640×480 instead of 1024×700.
+#[test]
+fn rename_tab_selected_draw() {
+    let Some(mut camera) = super::pane_verb_tests::Camera::new() else {
+        return;
+    };
+    let fonts = crate::app::fonts::load("IBM Plex Mono", &[]);
+    let _families = rune::text::with_families("Inter", "IBM Plex Mono");
+    let (ws, _rx) = three_tabs("b");
+    let size = if std::env::var_os("REX_M28_MINIMUM").is_some() {
+        (640., 480.)
+    } else {
+        (1024., 700.)
+    };
+    let mut rt = Runtime::with_text(
+        ws,
+        view,
+        size,
+        Env::new(true, 1.),
+        rune::text::TextSystem::new(fonts.files, fonts.families),
+    );
+    rt.on_key = Some(crate::app::input::on_key);
+    for _ in 0..8 {
+        rt.frame(1. / 60.);
+    }
+    // The tab on screen, as Commands and a double-click open it: at 640 pt its pill can be
+    // scrolled out of the strip.
+    rt.update(|s, tx| s.perform(Intent::RenameWindow("b".into()), tx));
+    for _ in 0..60 {
+        rt.frame(1. / 60.);
+    }
+    camera.snap(&mut rt, "rename-tab-selected");
+}
+
+#[test]
 fn sidebar_tab_rows_open_the_same_menu_for_their_own_session() {
     let (ws, rx) = sidebar_tabs_workspace();
     let mut rt = runtime(ws);

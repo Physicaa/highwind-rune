@@ -556,3 +556,20 @@ fn a_window_with_the_systems_frame_has_no_close_button_or_resize_bands_of_rexs()
     // The toolbar still moves the window.
     assert!(system.iter().any(|k| k == "title-drag"));
 }
+
+#[test]
+fn tab_numbers_show_only_when_enabled_and_precede_the_name() {
+    let _families = rune::text::with_families("Inter", "Inter");
+    let (mut ws, _host) = tabbed_workspace("single");
+    extra_tabs(&mut ws);
+    let mut rt = runtime_at(ws, (1024., 700.));
+    settle(&mut rt);
+    assert!(!has(&rt, "tab-number:extra-0"));
+    rt.update(|s, _| {
+        s.settings.interface.tab_numbers = true;
+        s.reveal_tab_again = true;
+    });
+    settle(&mut rt);
+    assert!(has(&rt, "tab-number:extra-0"));
+    assert!(element(&rt, "tab-number:extra-0").rect[0] < element(&rt, "tab-name:extra-0").rect[0]);
+}

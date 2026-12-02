@@ -177,9 +177,16 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         None => None,
     };
     s.rearrange.finish_view();
+    // The insertion bar is under a popup, except the switcher's own, which is over it.
+    let (under, over) = if s.rearrange.in_switcher() {
+        (None, s.rearrange.bar(scale))
+    } else {
+        (s.rearrange.bar(scale), None)
+    };
     root = root
-        .children(s.rearrange.bar(scale))
-        .child(open.unwrap_or_else(popups::overlay));
+        .children(under)
+        .child(open.unwrap_or_else(popups::overlay))
+        .children(over);
     let mut window = el()
         .key(input::TERMINAL_FOCUS)
         // Rune delivers physical events only to the focused element. Keep this out of
@@ -295,7 +302,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         || activity_changed
         || server_changed
         || appearance_changed;
-    changed |= s.sync_rearrange();
+    changed |= s.sync_rearrange() | s.end_switcher_drag_outside(tx);
     if let Some(panel) = &mut s.panel
         && std::mem::take(&mut panel.reveal)
     {

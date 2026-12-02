@@ -1,6 +1,7 @@
 //! List popups: the session switcher, the host step, Commands and the pane and tab menus. No scrim;
 //! an outside press dismisses and is consumed.
 use super::{
+    drag,
     input::{list_key, rename_key},
     keycaps::keycap,
     panel::{Intent, PaneAction, PanelKind},
@@ -575,9 +576,19 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                 move |s: &mut Workspace, tx: &mut Tx| s.perform(action.clone(), tx),
             );
             if let Some((host, session)) = switcher_session {
+                let item = drag::Item::Switcher(s.hosts[host].id, session.clone());
                 r = r.on_secondary_press(move |s: &mut Workspace, _, _| {
                     s.start_rename(host, session.clone())
                 });
+                // Dragged like its sidebar row: the same handle, slop, cues and request.
+                // Only while the list is the order to drag in; otherwise the row is as it
+                // was, with no handler to take a gesture it would refuse.
+                if s.switcher_drags(host) {
+                    if s.rearrange.dimmed(&item) {
+                        r = r.opacity(drag::DIM);
+                    }
+                    r = drag::attach(s.rearrange.measure_item(r, item.clone()), item);
+                }
             }
             r
         };
@@ -647,8 +658,11 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
         // Rows leave under a short fade, not a hard cut above the hint.
         .scroll_edge_fade(10.)
         .child(list);
+    let switcher = matches!(panel.kind, PanelKind::Picker(true));
+    if switcher {
+        scroller = s.rearrange.measure_rail(scroller, drag::Rail::Switcher);
+    }
     if overflow {
-        let switcher = matches!(panel.kind, PanelKind::Picker(true));
         scroller = scroller.on_scroll_offset(fx.watch(width - 6., view_h, move |offset, max| {
             if offset >= max - 1. {
                 return if sessions {

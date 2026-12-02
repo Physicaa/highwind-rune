@@ -293,6 +293,10 @@ pub fn list_row(
         e = e
             .cursor(Cursor::Pointer)
             .on_hover(move |s: &mut Workspace| {
+                // A row the pointer holds keeps the highlight until it is let go.
+                if s.rearrange.holding() {
+                    return;
+                }
                 if let Some(select) = hover_select {
                     select(s, index);
                 } else if let Some(p) = &mut s.panel {

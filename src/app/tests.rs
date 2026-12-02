@@ -92,6 +92,8 @@ mod tab_fill_tests;
 mod tab_icon_colour_tests;
 #[path = "tab_icon_tests.rs"]
 mod tab_icon_tests;
+#[path = "tab_number_tests.rs"]
+mod tab_number_tests;
 #[path = "tab_tests.rs"]
 mod tab_tests;
 #[path = "terminal_settings_tests.rs"]
