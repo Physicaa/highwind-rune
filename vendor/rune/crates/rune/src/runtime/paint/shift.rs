@@ -80,6 +80,7 @@ pub(super) struct ShiftPlan {
     pub(super) outer_clip: [f32; 4],
     pub(super) outer_paint_clip: [f32; 4],
     pub(super) outer_group_rect: [f32; 4],
+    pub(super) group_rect_moved: bool,
     pub(super) inh_base: u64,
     pub(super) inh_full: u64,
     pub(super) flags: u8,
@@ -96,10 +97,11 @@ pub(super) fn is_pow2_scale(s: f32) -> bool {
 }
 
 #[inline(always)]
-pub(in crate::runtime) fn inh_key_from_base(base: u64, origin: [f32; 4]) -> u64 {
+pub(in crate::runtime) fn inh_key_from_base(base: u64, origin: [f32; 4], group_rect: [f32; 4]) -> u64 {
     let mut h = rune_motion::Fx::default();
     h.write_u64(base);
     bits(&mut h, &origin);
+    bits(&mut h, &group_rect);
     h.finish()
 }
 
@@ -212,6 +214,7 @@ pub(super) fn fold_into_parent(nodes: &[Node], shift: &mut [ShiftRec], rec: Pain
 /// paint by the rigid scroll delta in `pinh`.
 pub(super) fn plan(
     rt: &RuntimeCore,
+    i: usize,
     o: usize,
     pinh: &Inh,
     pcold: &InhCold,
@@ -248,6 +251,17 @@ pub(super) fn plan(
     if (pinh.rigid[0] - sr.origin[2]) != ddx || (pinh.rigid[1] - sr.origin[3]) != ddy {
         return None;
     }
+    let old_group_rect = rt.tree.nodes[i].parent.map_or(inh::DEFAULT_GROUP_RECT, |p| {
+        let po = o - (i - p);
+        k.inh[po].cold.checked_sub(1).map_or(inh::DEFAULT_GROUP_RECT, |c| k.inh_cold[c as usize].group_rect)
+    });
+    let group_rect_moved = if pcold.group_rect == old_group_rect {
+        false
+    } else if pcold.group_rect == [old_group_rect[0] + ddx, old_group_rect[1] + ddy, old_group_rect[2] + ddx, old_group_rect[3] + ddy] {
+        true
+    } else {
+        return None;
+    };
     let s = rt.env.scale;
     // Scroll offsets (`st.drawn`, `st.drawn_x`) and virtual-window origins (`row_dy[ci]`) sit on
     // the 1/64 px grid; continuous spring `row_dy` shifts do not and must paint fresh so
@@ -262,12 +276,15 @@ pub(super) fn plan(
     let max_mag = if is_pow2_scale(s) { 65536.0 } else { 8192.0 };
     if pinh.dx.abs() >= max_mag || pinh.dy.abs() >= max_mag
         || sr.origin[0].abs() >= max_mag || sr.origin[1].abs() >= max_mag
+        || pinh.rigid[0].abs() >= max_mag || pinh.rigid[1].abs() >= max_mag
+        || sr.origin[2].abs() >= max_mag || sr.origin[3].abs() >= max_mag
     {
         return None;
     }
     let (ddx_px, ddy_px) = (ddx * s, ddy * s);
     let shift_x = (pinh.rigid[0] * s + 0.5).floor() - (sr.origin[2] * s + 0.5).floor();
-    let shift_y = (pinh.rigid[1] * s + 0.5).floor() - (sr.origin[3] * s + 0.5).floor();
+    let shift_y = (pinh.rigid[1] * s + pcold.snap_phase + 0.5).floor()
+        - (sr.origin[3] * s + pcold.snap_phase + 0.5).floor();
 
     // Avoid crossing 0 on a moving axis so `f32::round` half-quantum sign flips cannot occur.
     if ddy != 0.0 && !((sr.cull[1] > 0.0 && sr.cull[1] + ddy_px > 0.0) || (sr.cull[3] < 0.0 && sr.cull[3] + ddy_px < 0.0)) {
@@ -308,7 +325,10 @@ pub(super) fn plan(
             return None;
         }
         if (sr.flags & INNER_CLIP) != 0 {
-            if pcold.paint_fade != [0.0; 4] || pcold.fade != [0.0; 4] || pcold.rounded.is_some() {
+            // `safe` below keeps the entire shifted subtree clear of inherited soft-edge fades
+            // (where `pack_fade` clamps offset to 1.0 identically before and after the shift);
+            // only inherited rounded clip masks couple radii to the inner clip rect.
+            if pcold.rounded.is_some() {
                 return None;
             }
             if (sr.flags & CLIP_HIT) != 0 && (shift_x != ddx_px || shift_y != ddy_px) {
@@ -370,6 +390,7 @@ pub(super) fn plan(
         outer_clip: pinh.clip,
         outer_paint_clip: vis_clip,
         outer_group_rect: pcold.group_rect,
+        group_rect_moved,
         inh_base,
         inh_full,
         flags: sr.flags,
@@ -467,7 +488,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
         h.rigid[0] += plan.ddx;
         h.rigid[1] += plan.ddy;
         let old_cold = h.cold;
-        if has_hover {
+        if has_hover || plan.group_rect_moved {
             let mut cold = if old_cold == 0 { InhCold::DEFAULT } else { k.inh_cold[old_cold as usize - 1] };
             let n = &rt.tree.nodes[idx];
             if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
@@ -551,8 +572,8 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
         let new_inh = if d == 0 {
             ps.inh_base = plan.inh_base;
             plan.inh_full
-        } else if !has_clip && !has_hover {
-            inh_key_from_base(ps.inh_base, ps.origin)
+        } else if !has_clip && !has_hover && !plan.group_rect_moved {
+            inh_key_from_base(ps.inh_base, ps.origin, plan.outer_group_rect)
         } else {
             let parent_idx = rt.tree.nodes[idx].parent.unwrap();
             let mut cpinh = rt.paint.inh_scratch[parent_idx];
@@ -580,6 +601,13 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
             glyphs: shift_range(p.glyphs, r.glyphs[0], glyphs as usize),
             ..p
         };
+    }
+    // `copy_shifted` popped `i` from `k.open` and skipped `keep_close`, so fold its shifted
+    // metadata into its freshly painted parent.
+    if let Some(p) = rt.tree.nodes[i].parent {
+        let closed = k.recs[i];
+        k.recs[p].keep &= closed.keep;
+        fold_into_parent(&rt.tree.nodes, &mut k.shift, closed, i, p);
     }
     k.kept += len;
 }
@@ -666,3 +694,9 @@ pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: Shif
 #[cfg(test)]
 #[path = "shift_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "shift_reach_tests.rs"]
+mod reach_tests;
+#[cfg(test)]
+#[path = "shift_shadow_tests.rs"]
+mod shadow_tests;

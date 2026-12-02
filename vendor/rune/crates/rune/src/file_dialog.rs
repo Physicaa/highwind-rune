@@ -37,7 +37,7 @@ mod portal;
 #[cfg(any(all(feature = "native-file-dialog", target_os = "linux"), all(test, unix)))]
 mod portal_format;
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
-pub(crate) use portal::window_focus;
+pub(crate) use portal::{window_focus, window_hidden};
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
 use portal::{show as native, show_files as native_files, show_outcome as portal_show_outcome};
 
@@ -165,7 +165,7 @@ impl FileDialogs {
     pub async fn open_files(&self, options: FileDialogOptions) -> FileDialogFilesResult {
         match &self.0 {
             Backend::Scripted(responses) => {
-                let mut responses = responses.lock().unwrap();
+                let mut responses = crate::sync::lock_unpoisoned(responses);
                 let response = responses.front().ok_or_else(|| FileDialogError("file dialog fixture exhausted".into()))?;
                 if response.kind != FileDialogKind::Open || !response.multiple {
                     return Err(FileDialogError(format!("expected {:?} dialog, received multi-file Open", response.kind)));
@@ -204,7 +204,7 @@ impl FileDialogs {
     async fn show_handles(&self, kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> FileHandlesResult {
         match &self.0 {
             Backend::Scripted(responses) => {
-                let mut responses = responses.lock().unwrap_or_else(|e| e.into_inner());
+                let mut responses = crate::sync::lock_unpoisoned(responses);
                 let response = responses.front().ok_or_else(|| FileDialogError("file dialog fixture exhausted".into()))?;
                 if response.multiple != multiple || response.kind != kind {
                     return Err(FileDialogError(format!(
@@ -235,7 +235,7 @@ impl FileDialogs {
     async fn show(&self, kind: FileDialogKind, options: FileDialogOptions) -> FileDialogResult {
         match &self.0 {
             Backend::Scripted(responses) => {
-                let mut responses = responses.lock().unwrap();
+                let mut responses = crate::sync::lock_unpoisoned(responses);
                 let response = responses.front().ok_or_else(|| FileDialogError("file dialog fixture exhausted".into()))?;
                 if response.multiple {
                     return Err(FileDialogError(format!("expected multi-file {:?} dialog, received {kind:?}", response.kind)));
@@ -614,6 +614,7 @@ impl Tx {
 /// options and the window's handle, never the app's state or the runtime.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct Presenter {
+    #[allow(clippy::type_complexity)]
     showing: Option<(u64, Pin<Box<dyn Future<Output = DialogOutcome>>>)>,
     #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
     sheet_parent: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
@@ -677,10 +678,10 @@ impl Presenter {
     fn stop(&mut self) {
         self.showing = None;
         #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
-        if let Some(window) = self.sheet_parent.take() {
-            if let Some(sheet) = window.attachedSheet() {
-                window.endSheet(&sheet);
-            }
+        if let Some(window) = self.sheet_parent.take()
+            && let Some(sheet) = window.attachedSheet()
+        {
+            window.endSheet(&sheet);
         }
     }
 }
@@ -721,3 +722,69 @@ fn show_over(kind: FileDialogKind, multiple: bool, options: FileDialogOptions, w
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn scripted_file_dialogs_tolerate_poisoned_responses_mutex() {
+    use std::pin::pin;
+    use std::task::{Context, Poll};
+
+    fn poll_ready<T>(fut: impl std::future::Future<Output = T>) -> T {
+        let mut fut = pin!(fut);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(val) => val,
+            Poll::Pending => panic!("scripted file dialog must resolve immediately"),
+        }
+    }
+
+    fn scripted_mutex(dialogs: &FileDialogs) -> &Mutex<VecDeque<ScriptedEntry>> {
+        match &dialogs.0 {
+            Backend::Scripted(m) => m,
+            #[cfg(feature = "native-file-dialog")]
+            Backend::Native => unreachable!(),
+        }
+    }
+
+    let open_one = FileDialogs::scripted([ScriptedFileDialog {
+        kind: FileDialogKind::Open,
+        path: Some(PathBuf::from("alpha.txt")),
+    }]);
+    let m1 = scripted_mutex(&open_one);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _g = m1.lock().unwrap();
+        panic!("poison open");
+    })).is_err());
+    assert!(m1.is_poisoned());
+    assert_eq!(
+        poll_ready(open_one.open(FileDialogOptions::default())),
+        Ok(Some(PathBuf::from("alpha.txt")))
+    );
+
+    let open_many = FileDialogs::scripted_files([Some(vec![
+        PathBuf::from("one.csv"),
+        PathBuf::from("two.csv"),
+    ])]);
+    let m2 = scripted_mutex(&open_many);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _g = m2.lock().unwrap();
+        panic!("poison open_files");
+    })).is_err());
+    assert!(m2.is_poisoned());
+    assert_eq!(
+        poll_ready(open_many.open_files(FileDialogOptions::default())),
+        Ok(Some(vec![PathBuf::from("one.csv"), PathBuf::from("two.csv")]))
+    );
+
+    let pick = FileDialogs::scripted([ScriptedFileDialog {
+        kind: FileDialogKind::Open,
+        path: Some(PathBuf::from("beta.txt")),
+    }]);
+    let m3 = scripted_mutex(&pick);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _g = m3.lock().unwrap();
+        panic!("poison show_handles");
+    })).is_err());
+    assert!(m3.is_poisoned());
+    assert!(poll_ready(pick.pick_file(FileDialogOptions::default())).unwrap().is_some());
+}

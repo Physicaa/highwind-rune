@@ -51,6 +51,7 @@ pub use web::{GpuFallback, GpuFallbackStage};
 pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, RuntimeConfig};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use hooks::TurnScope;
+pub(crate) use quit_request::QuitRequestHook;
 pub(crate) use requests::{window_request_order, Activation, Shared, SharedCore, WindowRequest, WindowRequests};
 pub(crate) use web::OnGpuFallback;
 #[cfg(target_arch = "wasm32")]
@@ -90,13 +91,14 @@ pub struct App<S: 'static> {
     pub(crate) standard_menus: bool,
     pub(crate) keep_running: bool,
     pub(crate) on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
-    pub(crate) on_quit_request: Option<fn(&mut S, &mut Tx) -> QuitResponse>,
+    pub(crate) on_quit_request: Option<QuitRequestHook<S>>,
     pub(crate) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(crate) on_quit: Option<fn(&mut S, &mut Tx)>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) turn_scope: Option<TurnScope<S>>,
     pub(crate) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(crate) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
+    pub(crate) on_power: Option<crate::power::OnPower<S>>,
     pub(crate) on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
     pub(crate) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
     pub(crate) shared: Arc<Shared<S>>,
@@ -106,6 +108,7 @@ pub struct App<S: 'static> {
     pub(crate) has_overlays: bool,
     pub(crate) windows: Vec<crate::AnyWindowSpec>,
     pub(crate) on_window: Option<OnWindow>,
+    pub(crate) on_window_released: Option<OnWindow>,
     pub(crate) on_ready: Option<OnWindow>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) on_window_geometry: Option<crate::window::geometry::OnWindowGeometry<S>>,
@@ -127,6 +130,7 @@ pub struct App<S: 'static> {
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) keep_layout: Option<Box<dyn FnMut(crate::LayoutSeed)>>,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[allow(clippy::type_complexity)]
     pub(crate) same_tab_router: Option<Box<dyn Fn(&str) -> bool>>,
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) on_gpu_fallback: Option<OnGpuFallback>,
@@ -204,6 +208,7 @@ impl<S: 'static> App<S> {
             turn_scope: None,
             on_rest: None,
             on_reopen: None,
+            on_power: None,
             on_open_url: None,
             on_open_files: None,
             shared,
@@ -213,6 +218,7 @@ impl<S: 'static> App<S> {
             has_overlays: false,
             windows: Vec::new(),
             on_window: None,
+            on_window_released: None,
             on_ready: None,
             #[cfg(not(target_arch = "wasm32"))]
             on_window_geometry: None,

@@ -438,10 +438,18 @@ fn detached_metal_layer_retires_presented_drawables_on_idle_poll_and_bounds_resi
         // SAFETY: detached layer on this thread.
         unsafe { let _: () = msg_send![&*layer, setPresentsWithTransaction: Bool::NO]; }
 
-        // Wait for the final GPU pass to finish without polling, then run the idle-rest path.
-        std::thread::sleep(Duration::from_millis(80));
+        // Retire the final GPU pass strictly through the non-blocking idle-rest poll path (bounded
+        // wait so a busy CI runner whose Metal pass takes >80 ms does not flake, without falling
+        // back to `PollType::Wait`).
         assert!(crate::window::rest::should_poll_on_idle_rest(true, false));
-        let status = device.poll(wgpu::PollType::Poll).expect("non-blocking Metal poll");
+        let deadline = crate::time::now() + Duration::from_secs(5);
+        let status = loop {
+            let status = device.poll(wgpu::PollType::Poll).expect("non-blocking Metal poll");
+            if status == wgpu::PollStatus::QueueEmpty || crate::time::now() >= deadline {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
         assert_eq!(status, wgpu::PollStatus::QueueEmpty, "idle poll retires all completed Metal command buffers and drawables");
         rt.text.rest();
         rt.images.rest();

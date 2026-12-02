@@ -98,10 +98,10 @@ pub enum KeyPolicy {
     /// As `OnDemand`, except on Wayland layer-shell: `request_keys` sets exclusive keyboard
     /// interactivity, so the overlay keeps the keys wherever the pointer goes until
     /// `OverlayHandle::release_keys` or a hide. Works on every layer-shell version. While it
-    /// holds them no other surface gets keys, so release them as soon as input ends. There is
-    /// no safety net yet: if the app's event loop hangs while it holds them, the whole desktop
-    /// stays without a keyboard until the process exits or is killed. Other hosts treat it as
-    /// `OnDemand`.
+    /// holds them no other surface gets keys, so release them as soon as input ends. As a
+    /// safety net, if the overlay's event loop stops turning for about 2 s while holding
+    /// exclusive keys, Rune releases keyboard interactivity back to the compositor and delivers
+    /// a blur once the loop resumes. Other hosts treat it as `OnDemand`.
     Exclusive,
 }
 
@@ -167,6 +167,9 @@ pub struct OverlayOptions {
     /// can't use it. Read when the surface is made, at each show on Wayland;
     /// `OverlayHandle::set_xwayland_input` changes it.
     pub xwayland_input: bool,
+    /// Wayland layer-shell: ask the compositor not to idle while shown (`zwp_idle_inhibit_manager_v1`).
+    /// Off by default; `OverlayHandle::set_inhibit_idle` changes it later.
+    pub inhibit_idle: bool,
 }
 
 /// Keeps existing exhaustive `OverlaySpec` literals source compatible.
@@ -578,13 +581,13 @@ impl<T: 'static> ConfiguredOverlay<T> {
         self.wide_color = enabled;
         self
     }
-    /// Controls swap-chain display sync on macOS (`CAMetalLayer.displaySyncEnabled`, default
-    /// `true`), like [`App::vsync`](crate::App::vsync). Ignored on Windows, Linux, iOS, Android,
-    /// and the web.
+    /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
+    /// `true`), like [`App::vsync`](crate::App::vsync). Ignored on iOS, Android, and the web.
     ///
-    /// When `false` on macOS, selects `PresentMode::AutoNoVsync` while `CVDisplayLink` continues
-    /// to pace submissions. Apple's API explicitly allows tearing with display sync disabled, so
-    /// vsync stays on by default.
+    /// When `false` on desktop, selects `PresentMode::AutoNoVsync` (resolving `Immediate`, then
+    /// `Mailbox`, then `Fifo` per surface capabilities; on macOS, disables
+    /// `CAMetalLayer.displaySyncEnabled` while `CVDisplayLink` continues to pace submissions).
+    /// Tearing is allowed with vsync disabled, so vsync stays `true` by default.
     ///
     /// ```no_run
     /// use rune::{OverlayOptions, OverlaySpec, el};
@@ -731,6 +734,9 @@ pub struct OverlayCapabilities {
     /// Wayland toplevel takes no input at all under `OverlayInput::None`, but under `Regions`
     /// its whole surface takes clicks.
     pub click_through: OverlaySupport,
+    /// Whether the overlay can inhibit idle while shown (`zwp_idle_inhibit_manager_v1` on Wayland
+    /// layer-shell). `Unknown` until a surface exists; reading it binds nothing.
+    pub idle_inhibit: OverlaySupport,
 }
 
 impl OverlayCapabilities {
@@ -739,7 +745,7 @@ impl OverlayCapabilities {
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) const fn placed(capture_exclusion: OverlaySupport, nonactivating_keys: OverlaySupport, global_pointer: OverlaySupport) -> Self {
         let s = OverlaySupport::Supported;
-        OverlayCapabilities { capture_exclusion, nonactivating_keys, global_pointer, placement: s, always_on_top: s, click_through: s }
+        OverlayCapabilities { capture_exclusion, nonactivating_keys, global_pointer, placement: s, always_on_top: s, click_through: s, idle_inhibit: OverlaySupport::Unsupported }
     }
 }
 

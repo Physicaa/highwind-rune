@@ -23,6 +23,9 @@ pub(crate) struct FocusSpec {
     pub autofocus: bool,
     pub order: i32,
     pub group: bool,
+    /// [`crate::El::directional_focus`]: unhandled arrow keys move focus geometrically among
+    /// focusable descendants while keeping all controls as normal Tab stops.
+    pub directional: bool,
     pub selected: bool,
     pub reveal_selected: bool,
     /// [`crate::El::virtual_selected_row`]: `Some` once set, holding the selected row's key.
@@ -58,6 +61,8 @@ pub(crate) struct FocusSpec {
     pub below: bool,
     /// [`crate::El::hover_passes_below`].
     pub hover_below: bool,
+    /// [`crate::El::wheel_dismiss_below`].
+    pub wheel_dismiss: bool,
     /// `on_set_value`: a range control's absolute value from assistive technology.
     pub set_value: Option<SetValueFn>,
     /// `on_step`: a slider's arrow and page keys.
@@ -86,6 +91,7 @@ impl crate::cold::Empty for FocusSpec {
         autofocus: false,
         order: 0,
         group: false,
+        directional: false,
         selected: false,
         reveal_selected: false,
         selected_row: None,
@@ -106,6 +112,7 @@ impl crate::cold::Empty for FocusSpec {
         return_to: None,
         below: false,
         hover_below: false,
+        wheel_dismiss: false,
         set_value: None,
         step: None,
         step_limit: None,
@@ -121,6 +128,7 @@ pub(crate) struct ModalSpec {
     pub dismiss: Option<PressFn>,
     pub outside: bool,
     pub wheel_outside: bool,
+    pub secondary_repost: Option<bool>,
 }
 
 impl El {
@@ -236,6 +244,34 @@ impl El {
     /// menus, popups and segments wrap.
     pub fn focus_group(mut self) -> Self {
         self.cold_mut().focus.group = true;
+        self
+    }
+    /// Opt-in 2D directional arrow focus navigation by laid-out geometry (as GTK 4's
+    /// `gtk_widget_child_focus` and CSS Spatial Navigation do).
+    ///
+    /// Unlike [`El::focus_group`], every focusable descendant stays a normal `Tab` / `Shift+Tab`
+    /// stop. Unhandled `Up`, `Down`, `Left` and `Right` keys (those not consumed by a focused
+    /// text field, slider, caret-browsing text, inner `focus_group`, combobox, or `on_key`
+    /// handler) move focus to the nearest reachable focusable control in that direction inside
+    /// this scope, preferring candidates overlapping along the perpendicular band and staying put
+    /// without wrapping when no candidate exists in that direction.
+    ///
+    /// Nested `directional_focus` containers search the innermost scope first and fall through to
+    /// an enclosing `directional_focus` container at an edge, stopping at modal and inert
+    /// boundaries.
+    ///
+    /// ```
+    /// use rune::{El, col, el, row};
+    ///
+    /// let _dialog: El = col()
+    ///     .role("dialog")
+    ///     .label("Confirm")
+    ///     .directional_focus()
+    ///     .child(row().child(el().size(80.0, 32.0).focusable(true)).child(el().size(80.0, 32.0).focusable(true)))
+    ///     .child(row().child(el().size(80.0, 32.0).focusable(true)).child(el().size(80.0, 32.0).focusable(true)));
+    /// ```
+    pub fn directional_focus(mut self) -> Self {
+        self.cold_mut().focus.directional = true;
         self
     }
     pub fn focus_selected(mut self, selected: bool) -> Self {
@@ -427,7 +463,8 @@ impl El {
         self
     }
     /// Return presses this element while it has focus (as Space does), without enabling
-    /// [`Cx::web_focus`](crate::Cx::web_focus) window-wide.
+    /// [`Cx::press_on_return`](crate::Cx::press_on_return) or [`Cx::web_focus`](crate::Cx::web_focus)
+    /// window-wide.
     ///
     /// Rune follows AppKit by default: Return goes to the window's [`El::default_button`], while
     /// Space presses the focused control. Set this on a focusable control with `on_press` that
@@ -487,7 +524,10 @@ impl El {
         self.cold_mut().focus.set_value = Some(Rc::new(move |s, value, tx| f(downcast::<S>(s), value, tx)));
         self
     }
-    /// Return focus to this keyed trigger (or its first focusable child) when removed.
+    /// Return focus to this keyed trigger (or its first focusable child) when removed. With
+    /// [`Cx::focus_into_popovers`](crate::Cx::focus_into_popovers) set, a non-modal dialog (role
+    /// `"dialog"`, a popover's content) with it that mounts while the keyboard has focus on the
+    /// trigger takes focus: its [`El::autofocus`] control, else its first focusable one.
     pub fn focus_return(mut self, trigger: impl Into<String>) -> Self {
         self.cold_mut().focus.return_to = Some(trigger.into());
         self
@@ -505,6 +545,18 @@ impl El {
     /// keep `:hover` beside an open context menu, which puts nothing over them.
     pub fn hover_passes_below(mut self) -> Self {
         self.cold_mut().focus.hover_below = true;
+        self
+    }
+    /// A non-momentum wheel event on this layer (a non-modal overlay's outside-press scrim) runs
+    /// its [`El::on_press`] / [`El::on_press_tx`] callback and, once this layer unmounts,
+    /// forwards the wheel event to what lies beneath — matching [`El::modal_wheel_outside`] for
+    /// non-modal popovers and popup lists without trapping focus or making the background inert.
+    ///
+    /// Off by default. Ignored on elements without a press handler, on zero-delta or momentum
+    /// wheels, and when a higher-painted anchored overlay covers the pointer. If the dismissal
+    /// callback leaves this layer mounted or opens a new modal, the reposted wheel is dropped.
+    pub fn wheel_dismiss_below(mut self, enabled: bool) -> Self {
+        self.cold_mut().focus.wheel_dismiss = enabled;
         self
     }
     /// The control a [`El::modal`] focuses when it opens, as HTML's `autofocus` attribute in a
@@ -615,21 +667,32 @@ impl El {
     /// `has_popup`, and `controls` states, and inert to assistive actions—while pointer and
     /// keyboard input stay blocked outside the modal.
     pub fn modal<S: 'static>(mut self, click_outside: bool, dismiss: impl Fn(&mut S) + 'static) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false,
+        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None,
             dismiss: Some(Rc::new(move |s, _| dismiss(downcast::<S>(s)))) });
         self
     }
     /// [`El::modal`] whose dismissal gets the change's [`Tx`]: a dialog that closes at once
     /// (`tx.instant()`), say.
     pub fn modal_tx<S: 'static>(mut self, click_outside: bool, dismiss: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false,
+        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None,
             dismiss: Some(Rc::new(move |s, tx| dismiss(downcast::<S>(s), tx))) });
         self
     }
     /// Trap focus and make the background inert while mounted, with no Escape or outside-click
     /// dismissal (as HTML's `<dialog closedby="none">`): the modal's own controls close it.
     pub fn modal_trap(mut self) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, dismiss: None });
+        self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, secondary_repost: None, dismiss: None });
+        self
+    }
+    /// Escape closes this open surface, wherever focus is, as a web popover's light dismiss:
+    /// `f` runs for an unmodified Escape, once per press, that the focused element's own key
+    /// handlers (`on_key_preview`, `on_key`, `on_input_key`) passed on, before a focused field's
+    /// blur or a modal's dismissal, unless an input method is composing. The topmost such surface
+    /// hears it; one behind an open modal doesn't (the modal's Escape comes first), one inside it
+    /// does. Focus inside goes back to the trigger ([`El::focus_return`]).
+    /// rune-kit's `Popover` gives its content one from its close callback.
+    pub fn on_escape<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.handlers.on_escape = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
         self
     }
     pub fn modal_click_outside(mut self, enabled: bool) -> Self {
@@ -657,6 +720,35 @@ impl El {
     /// ```
     pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
         if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal { m.wheel_outside = enabled; }
+        self
+    }
+    /// Override whether a secondary press (right-click) outside this dismissible modal reposts
+    /// to what lies beneath once the modal closes.
+    ///
+    /// When unset (the default), Rune follows Chrome's per-OS policy: menu modals (`role("menu")`
+    /// on the modal or a direct child) dismiss and repost on Windows, and dismiss and swallow on
+    /// macOS, Linux and web; non-menu modals dismiss and swallow everywhere. Setting `true` opts
+    /// into dismiss-and-repost on every platform (for single-click context-menu retargeting on
+    /// Linux, macOS and web); setting `false` suppresses reposting even on Windows.
+    ///
+    /// Only applies when outside clicks can dismiss the modal ([`El::modal`] or [`El::modal_tx`]
+    /// with `click_outside == true`); ignored on [`El::modal_trap`], `click_outside == false` and
+    /// non-modals. If the dismissal callback leaves the modal open or replaces it with another
+    /// modal, the reposted press is dropped.
+    ///
+    /// ```
+    /// use rune::{El, col};
+    ///
+    /// struct App { open: bool }
+    /// let _menu: El = col()
+    ///     .role("menu")
+    ///     .modal(true, |s: &mut App| s.open = false)
+    ///     .modal_secondary_repost(true);
+    /// ```
+    pub fn modal_secondary_repost(mut self, repost: bool) -> Self {
+        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal {
+            m.secondary_repost = Some(repost);
+        }
         self
     }
 }

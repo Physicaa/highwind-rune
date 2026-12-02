@@ -52,7 +52,7 @@ pub const RULES: &[Rule] = &[
     Rule { kind: "jump", threshold: 2.0, means: "an edge moves at least this many pt in one frame between still frames, where it shows (its visible part, or what it holds that shows, moves with it, or it brings what it holds into view with no input)" },
     Rule { kind: "step-snap", threshold: 3.0, means: "a visible edge steps at least this many pt in one frame from rest with no user input, even when followed by settle frames" },
     Rule { kind: "excursion", threshold: 2.0, means: "a visible element's screen-space y travels out and back by at least this many pt within 2 s with no user input (total variation minus net displacement)" },
-    Rule { kind: "ink-overlap", threshold: 0.15, means: "two non-ancestor visible ink leaves overlap by more than this share of the smaller leaf" },
+    Rule { kind: "ink-overlap", threshold: 0.15, means: "two non-ancestor visible ink leaves not sharing a MotionIntent::COMPOSITE ancestor overlap by more than this share of the smaller leaf" },
     Rule { kind: "scroll-fight", threshold: 2.0, means: "a pinned scroll's offset moves against its content extent or reverses by at least this many pt within 0.5 s with no user scroll" },
     Rule { kind: "transient-dwell", threshold: 0.12, means: "a visible element or its words appear and vanish or change again in under this many seconds with no user input" },
     Rule { kind: "invariant", threshold: 0.0, means: "a declarative motion invariant supplied by the app failed on one or more frames" },
@@ -443,12 +443,12 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                 continue;
             }
             // Back at the same place a few frames later: a blink, not a removal.
-            if let Some(&(_, back)) = tr[i].frames.iter().find(|f| f.0 > k && f.0 <= k + 12) {
-                if (back.rect[1] - last.rect[1]).abs() < 4.0 && seen(&back, size) {
-                    out.push(Finding { kind: "flicker", element: short(&tr[i].path), frame: k,
-                        detail: format!("vanished at opacity {:.2} and came back {} frames later at the same place", last.op, tr[i].frames.iter().find(|f| f.0 > k).unwrap().0 - k) });
-                    continue;
-                }
+            if let Some(&(_, back)) = tr[i].frames.iter().find(|f| f.0 > k && f.0 <= k + 12)
+                && (back.rect[1] - last.rect[1]).abs() < 4.0 && seen(&back, size)
+            {
+                out.push(Finding { kind: "flicker", element: short(&tr[i].path), frame: k,
+                    detail: format!("vanished at opacity {:.2} and came back {} frames later at the same place", last.op, tr[i].frames.iter().find(|f| f.0 > k).unwrap().0 - k) });
+                continue;
             }
             if last.op >= rule("pop-out") {
                 left.entry(k).or_default().push((i, last));
@@ -537,6 +537,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
     let mut geo: Vec<(usize, Finding)> = painted::painted(rec, &loops);
     for (i, t) in tr.iter().enumerate() {
         if loops.contains(&i) || t.frames.len() < 3 { continue; }
+        #[allow(clippy::needless_range_loop, reason = "axis is an edge index into AXES, not a per-item walk")]
         for axis in 0..4 {
             // Deltas between consecutive frames, None across a gap.
             let fs = &t.frames;

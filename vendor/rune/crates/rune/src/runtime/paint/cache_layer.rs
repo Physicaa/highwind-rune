@@ -122,6 +122,7 @@ impl NodeCache {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn open(&self, eff_scale: f32, s: f32, settled: bool, now: f64, commit_gen: u64,
         is_resident: bool, scale_motion: ScaleMotion, paint_hash: u64, check: impl FnOnce() -> bool,
         glyph_start: usize) -> (ScaleSettle, RasterPass, Option<AnotherFrame>) {
@@ -248,6 +249,7 @@ impl RuntimeCore {
                     // Never retain a raster of a secret, even when the field is unfocused.
                     || n.text.as_ref().is_some_and(|t| t.redacted)
                     || n.input.as_ref().is_some_and(|inp| inp.edit.focused || inp.edit.is_secure())
+                    || self.edit.caret_blink.is_target_node(n.id)
                     || n.text.as_ref().is_some_and(|t| t.cold.advance_in.is_some());
                 let check = n.text.as_ref().is_some_and(|t| t.cold.live.is_some())
                     || n.live.iter().any(|b| !n.vis_flags.cache() || !matches!(b.property, crate::live::Property::Offset | crate::live::Property::Scale));
@@ -436,7 +438,12 @@ impl state::PaintState {
         let bh = (b3 - b1).max(0.0);
         if bw > crate::render::MAX_CACHE_DIM as f32 || bh > crate::render::MAX_CACHE_DIM as f32 {
             self.evict_cache(text, ac.node_id);
+            let before = instances.len();
+            let opacity = instances[start].fill[3];
             crate::render::end_layer(instances, surfaces, marks, start, surface_start);
+            if instances.len() < before {
+                self.keep.cycles.layer_folded(start, opacity);
+            }
             return;
         }
         let mut sig = h.finish();

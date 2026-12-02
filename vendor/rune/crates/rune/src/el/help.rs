@@ -292,4 +292,30 @@ impl El {
         self.cold_mut().help_side = Some(side);
         self
     }
+    /// Seconds the pointer rests on this element before its [`El::help`] tooltip shows,
+    /// overriding [`HelpLook::delay`](crate::HelpLook::delay) and
+    /// [`Runtime::help_delay`](crate::Runtime::help_delay) for this element. Negative or
+    /// non-finite values clamp to `0.0`.
+    pub fn help_delay(mut self, secs: f64) -> Self {
+        let secs = if secs.is_finite() && secs > 0.0 { secs } else { 0.0 };
+        self.cold_mut().help_delay = Some(secs);
+        self
+    }
+    /// Places this element's [`El::help`] tooltip against the element keyed `key` (a key or
+    /// key path such as `"row-3/face"`, matched as [`Runtime::find`](crate::Runtime::find) and
+    /// [`PopupAnchor::Key`](crate::PopupAnchor::Key) match), with the same side, flip and clamp
+    /// rules. Hover hit-testing, wait timing and dismissal remain on this element, so a larger
+    /// hit target can anchor its tooltip tightly against a smaller drawn face.
+    ///
+    /// Matches a live element inside this element's own subtree first (so repeated rows can use
+    /// a local key such as `"face"`), then anywhere in the window. Falls back to this element's
+    /// own drawn box when `key` is empty, missing, exiting, unmounted, or not drawn. The native
+    /// macOS tooltip path continues to use this element's own rect for its hover region.
+    pub fn help_anchor(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        if !key.is_empty() || !self.cold.is_empty() {
+            self.cold_mut().help_anchor = (!key.is_empty()).then_some(key);
+        }
+        self
+    }
 }

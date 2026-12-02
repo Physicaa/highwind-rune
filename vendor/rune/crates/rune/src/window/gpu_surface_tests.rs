@@ -262,7 +262,7 @@ fn a_square_window_never_fades_its_corners() {
     target.copy(&mut enc);
     gpu.queue.submit([enc.finish()]);
     let pixels = target.read(&gpu.device);
-    for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+    for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
         assert_eq!(pixel[3], 255, "pixel {i} faded with no radius");
     }
 }
@@ -410,7 +410,7 @@ fn a_renderer_after_a_failed_hand_over_draws_the_text_the_first_one_did() {
     // A window that opens on the CPU: its glyphs queue for the CPU fill, and its frames fill them.
     attach_text(&mut rt.core_mut().text.atlas);
     rt.frame(0.0);
-    let mut painter = CpuPainter::new(1);
+    let painter = CpuPainter::new(1);
     painter.fill_masks(&mut rt.core_mut().text.atlas);
     let Some(gpu) = Gpu::test_headless() else { return };
     let format = wgpu::TextureFormat::Bgra8Unorm;
@@ -433,7 +433,7 @@ fn a_renderer_after_a_failed_hand_over_draws_the_text_the_first_one_did() {
         renderer.submit(&gpu.queue, enc);
         target.read(&gpu.device)
     };
-    let lit = |px: &[u8]| px.chunks_exact(4).filter(|p| p[3] > 0).count();
+    let lit = |px: &[u8]| px.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
     let first = draw(rt.core_mut());
     assert!(lit(&first) > 20, "the hand-over frame draws the text");
     // Try 1 failed after its frame (`fail_gpu`): its renderer is gone and the CPU draws on.
@@ -441,4 +441,163 @@ fn a_renderer_after_a_failed_hand_over_draws_the_text_the_first_one_did() {
     painter.fill_masks(&mut rt.core_mut().text.atlas);
     let second = draw(rt.core_mut());
     assert!(second == first, "try 2's renderer draws {} lit pixels, try 1's {}", lit(&second), lit(&first));
+}
+
+/// Web previously performed only 2 of `cpu_takes_atlases_back`'s 4 steps (`attach_text` +
+/// `refill_gpu_masks`), leaving `images.invalidate()` unset and `renderer_kind` / `images.backing`
+/// stuck on GPU. Verify that `cpu_takes_atlases_back` + `set_renderer_kind(Cpu)` invalidates
+/// both atlases and restores CPU image backing, while switching back to `RendererKind::Gpu`
+/// releases CPU image copies.
+#[test]
+fn cpu_takes_atlases_back_invalidates_images_and_text_with_renderer_kind_round_trip() {
+    use crate::RendererKind;
+    use crate::pixels::{Backing, Pixels};
+    use crate::runtime::{Cx, Env, Runtime};
+
+    let px = Pixels::new();
+    px.set(16, 16, [40, 180, 90, 255].repeat(16 * 16));
+    let mut rt = Runtime::new(
+        px,
+        |img: &Pixels, cx: &mut Cx<Pixels>| {
+            let label = if cx.renderer_kind().is_cpu() { "cpu" } else { "gpu" };
+            crate::el::col()
+                .size(64.0, 64.0)
+                .child(crate::el::text(label))
+                .child(crate::el::el().key("pic").size(16.0, 16.0).pixels(img))
+        },
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+
+    // Simulate a GPU frame having uploaded every image page and cleared dirty flags.
+    rt.set_renderer_kind(RendererKind::Gpu);
+    rt.frame(0.0);
+    assert_eq!(rt.core().renderer_kind(), RendererKind::Gpu);
+    assert_eq!(rt.core().images.backing(), Backing::Gpu);
+    assert_eq!(rt.core().images.cpu_bytes(), 0);
+    let page_count = rt.core().images.pages.len();
+    assert!(page_count > 0);
+    for i in 0..page_count {
+        rt.core_mut().images.clear_page_uploads(i);
+    }
+
+    // Old 2-of-4 web sequence (`attach_text` + `refill_gpu_masks`) left `images` un-invalidated.
+    crate::render::cpu_boot::attach_text(&mut rt.core_mut().text.atlas);
+    rt.core_mut().text.atlas.refill_gpu_masks();
+    let mut old_uploads = 0usize;
+    for i in 0..page_count {
+        rt.core_mut().images.drain_page_uploads(i, false, |_, _, _, _, _| { old_uploads += 1; });
+    }
+    assert_eq!(
+        old_uploads, 0,
+        "2-of-4 sequence alone does not schedule image re-uploads for the next GPU renderer",
+    );
+
+    // Unified 4-step helper + `set_renderer_kind(Cpu)` invalidates both atlases and restores CPU backing.
+    cpu_takes_atlases_back(rt.core_mut());
+    rt.set_renderer_kind(RendererKind::Cpu);
+    assert_eq!(rt.core().renderer_kind(), RendererKind::Cpu);
+    assert_eq!(rt.core().images.backing(), Backing::Cpu);
+    assert!(rt.core().images.cpu_bytes() > 0, "CPU fallback must restore image page CPU copies");
+    let mut new_uploads = 0usize;
+    for i in 0..page_count {
+        rt.core_mut().images.drain_page_uploads(i, false, |_, _, _, _, _| { new_uploads += 1; });
+    }
+    assert!(
+        new_uploads > 0,
+        "cpu_takes_atlases_back must mark image pages for re-upload to the next GPU renderer",
+    );
+    assert!(rt.core().stale(), "changing renderer_kind must mark the view dirty");
+
+    // Switching back to GPU updates `Cx::renderer_kind()` and releases CPU backing copies.
+    rt.frame(0.0);
+    rt.set_renderer_kind(RendererKind::Gpu);
+    assert_eq!(rt.core().renderer_kind(), RendererKind::Gpu);
+    assert_eq!(rt.core().images.backing(), Backing::Gpu);
+    assert_eq!(rt.core().images.cpu_bytes(), 0);
+    assert!(rt.core().stale());
+}
+
+/// Terminal GPU loss on web runs the same runtime input/IME/pointer/timer/dialog teardown as
+/// native `Host::enter_terminal_gpu_loss`: held modifiers, pointer capture, IME composition,
+/// timer frames, and pending file dialogs are cleared immediately.
+#[test]
+fn terminal_loss_input_teardown_clears_modifiers_pointer_ime_and_keys() {
+    use crate::runtime::{Cx, Env, Runtime};
+    use winit::keyboard::ModifiersState;
+
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| crate::el::el().key("box").size(64.0, 64.0),
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.pointer_move(10.0, 10.0);
+    rt.pointer_down(10.0, 10.0);
+    let mut mods = ModifiersState::SHIFT | ModifiersState::CONTROL;
+    let mut control_click = true;
+
+    crate::input::host_events::hide_reset(rt.core_mut(), &mut mods, &mut control_click);
+    rt.core_mut().cancel_timer_frame();
+    rt.core_mut().refuse_file_dialog("the GPU device was lost");
+    let _ = rt.core_mut().pointer_lock_lost();
+    rt.cancel_popups();
+
+    assert_eq!(mods, ModifiersState::empty());
+    assert!(!control_click);
+    assert!(!rt.core().pointer_captured(), "active pointer capture must be cancelled");
+    assert!(rt.core().edit.ime_reset, "IME composition must be marked for reset");
+    assert!(rt.core().keys_queued(), "keys_lost must queue FocusLost release");
+}
+
+#[cfg(feature = "test-gpu-noop")]
+#[test]
+fn configure_and_acquire_checked_skip_zero_sized_surface_without_calling_wgpu() {
+    use std::num::NonZeroU32;
+    use std::ptr::NonNull;
+    use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle};
+    use crate::frame::surface_stats::SurfaceMeter;
+    use crate::window::surface::configure::{ConfigureErrorKind, configure_checked, generation};
+    use crate::window::surface::pacing::acquire_checked;
+
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop.enable = true;
+    let instance = wgpu::Instance::new(descriptor);
+    #[allow(unsafe_code)]
+    // SAFETY: NOOP backend never dereferences raw handles on any platform.
+    let surface = unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(RawDisplayHandle::Xcb(XcbDisplayHandle::new(Some(NonNull::dangling()), 0))),
+            raw_window_handle: RawWindowHandle::Xcb(XcbWindowHandle::new(NonZeroU32::new(1).unwrap())),
+        })
+    }
+    .unwrap();
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let gpu = Gpu::from_device(instance, adapter, device, queue);
+
+    let mut meter = SurfaceMeter::new("zero-noop", Arc::default());
+    for (width, height) in [(0, 0), (0, 120), (200, 0)] {
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: 1,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+            color_space: Default::default(),
+        };
+        let err = configure_checked(&surface, &gpu, &config).unwrap_err();
+        assert_eq!(err.kind, ConfigureErrorKind::Refused);
+        assert!(err.message.contains("zero width or height"), "must reject before wgpu: {}", err.message);
+        assert!(!err.message.contains("Validation Error: In Surface::configure"), "must never invoke wgpu configure: {}", err.message);
+        assert_eq!(generation(&surface), 0, "rejected 0x0 configure must not advance surface generation");
+        assert_eq!(acquire_checked(&surface, &gpu, &config, true, 1, &mut meter, true), Err(Missed::Occluded));
+    }
+    assert_eq!(meter.totals().occluded, 3);
+    assert_eq!(meter.totals().outdated, 0);
 }

@@ -9,6 +9,16 @@ mod spans;
 mod wrap;
 
 impl El {
+    /// This element's static text, when it has one: a text or rich element's [`TextSpec`], not a
+    /// field's ([`El::pill`] and friends do nothing on a field, which styles its own pills).
+    #[inline]
+    pub(crate) fn static_text_mut(&mut self) -> Option<&mut crate::cold::SharedBox<TextSpec>> {
+        if self.cold.input.is_some() {
+            return None;
+        }
+        self.text.as_mut()
+    }
+
     /// Keeps this text's height its lines' own, unrounded (22.4 points for a line at a 22.4
     /// line height, 24.375 device pixels for a 19.5 point line at 1.25x), as a browser lays out
     /// a paragraph: a stack of texts lands where a web page's does rather than gaining up to a
@@ -63,8 +73,12 @@ impl El {
                 cold.strikes.clear();
                 cold.overlines.clear();
                 cold.span_boxes.clear();
+                cold.no_wrap_ranges.clear();
                 cold.highlights.clear();
                 cold.line_fills.clear();
+                cold.isolates.clear();
+                cold.inline_boxes.clear();
+                cold.inline_anchors.clear();
                 cold.pills.clear();
                 cold.rings.clear();
                 cold.blocks.clear();
@@ -157,7 +171,7 @@ impl El {
         }
         self
     }
-    /// Vertically aligns a text element's or [`text_input`](crate::text_input)'s laid-out lines
+    /// Vertically aligns a text element's or [`text_input`]'s laid-out lines
     /// inside its content box when the box is taller than the text, as CSS Box Alignment
     /// `align-content` does (`Align::Center` matches HTML `<input type="text">` vertical
     /// centring). Defaults to [`Align::Start`] (top of the content box).

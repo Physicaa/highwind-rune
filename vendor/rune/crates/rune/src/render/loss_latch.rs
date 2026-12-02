@@ -15,6 +15,11 @@ use std::sync::{
 
 use crate::machine::Effects;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod terminal;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use terminal::TerminalLoss;
+
 /// Maximum UTF-8 byte length stored for a latched GPU failure reason so an unbounded driver or
 /// validation message cannot grow memory.
 pub(crate) const MAX_REASON_BYTES: usize = 512;
@@ -34,10 +39,11 @@ pub(crate) const MAX_REASON_BYTES: usize = 512;
 ///
 /// - Commands already handed to `wgpu::Queue::submit` or `wgpu::Queue::present` cannot be
 ///   recalled from the driver.
-/// - On macOS, Rune's default native Metal backend implements `Device::set_device_lost_callback`
-///   (failed command buffers and `Device::destroy`), while `Device::on_uncaptured_error` is a
-///   no-op; apps relying on uncaptured validation/OOM errors on macOS should opt into
-///   [`App::gpu_backend`](crate::App::gpu_backend)`(`[`GpuBackend::Wgpu`](crate::GpuBackend::Wgpu)`)`.
+/// - On macOS, Rune's default native Metal backend reports losses through
+///   `Device::set_device_lost_callback` (failed command buffers and `Device::destroy`) and
+///   errors through `Device::on_uncaptured_error`: shader and pipeline errors and the calls it
+///   doesn't implement. It validates far less than wgpu does, so most misuse wgpu would report
+///   isn't an error there.
 /// - On `wasm32`, [`GpuLossPolicy::Terminal`] skips CPU canvas fallback and WebGL2 context
 ///   restoration (`event.preventDefault()` is omitted on `webglcontextlost`).
 /// - Windows only in this step: overlays share the process GPU pool; when a `Terminal` window
@@ -396,7 +402,6 @@ impl GpuLossLatch {
     }
 
     /// Registers a one-shot hook and returns a [`WakeGuard`] that removes it on drop.
-    #[must_use]
     pub(crate) fn add_wake_guard(self: &Arc<Self>, wake: WakeHook) -> WakeGuard {
         let id = self.add_wake(wake);
         WakeGuard {

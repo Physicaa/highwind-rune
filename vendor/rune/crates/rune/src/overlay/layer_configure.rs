@@ -217,7 +217,7 @@ impl OverlayCore {
         let monitor = monitor(event_loop, &self.options.display);
         let scale = monitor.as_ref().map_or(1.0, |m| m.scale_factor()).ceil() as i32;
         let hold_keys = showing && self.key_hold.is_held();
-        let layer = match crate::platform::layer_shell::LayerSurface::new(
+        let mut layer = match crate::platform::layer_shell::LayerSurface::new(
             display,
             self.name,
             self.at,
@@ -230,12 +230,21 @@ impl OverlayCore {
             Err(crate::platform::layer_shell::NewError::OutputGone) => return StartLayer::OutputGone,
             Err(crate::platform::layer_shell::NewError::Unavailable) => return StartLayer::Fallback,
         };
+        if let Some(wake) = crate::sync::lock_unpoisoned(&self.shared.wake).clone() {
+            layer.watch_exclusive_keys(wake, hold_keys);
+        }
         self.wayland_globals = Some(layer.globals_handle());
-        self.shared.native.lock().unwrap().1 = crate::OverlayCapabilities::placed(
+        let mut caps = crate::OverlayCapabilities::placed(
             OverlaySupport::Unsupported,
             if layer.supports_keys() { OverlaySupport::Supported } else { OverlaySupport::Unsupported },
             OverlaySupport::Unsupported,
         );
+        caps.idle_inhibit = if layer.supports_idle_inhibit() {
+            OverlaySupport::Supported
+        } else {
+            OverlaySupport::Unsupported
+        };
+        crate::sync::lock_unpoisoned(&self.shared.native).1 = caps;
         let effects = step(&mut self.pending_layer.phase, Event::Started { scale });
         if effects.into_iter().any(|effect| effect == Effect::DropLayer) {
             self.pending_layer.layer = None;
@@ -296,7 +305,7 @@ impl OverlayCore {
             match self.attach(app, Backing::Layer(layer), scale as f32) {
                 Some(live) => {
                     self.surface.made(live);
-                    self.shared.failure.lock().unwrap().take();
+                    crate::sync::lock_unpoisoned(&self.shared.failure).take();
                     self.sync_window_backdrop(app.rt_mut(), false);
                     let showing = self.presence.shown();
                     self.ready(app, showing);
@@ -312,7 +321,7 @@ impl OverlayCore {
                     }
                 }
                 None => {
-                    let has_failure = self.shared.failure.lock().unwrap().is_some();
+                    let has_failure = crate::sync::lock_unpoisoned(&self.shared.failure).is_some();
                     self.hide(app);
                     if !has_failure {
                         self.fail(app, "the platform could not create its window or surface".into());

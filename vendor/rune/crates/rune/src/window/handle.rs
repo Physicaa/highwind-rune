@@ -23,13 +23,35 @@ pub(super) struct NativeWindow {
     pub(super) route: Mutex<Route>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(super) enum BoundSink {
+    EventLoop(EventLoopProxy<WakeEvent>),
+    #[cfg(test)]
+    Test(Arc<dyn Fn(WakeEvent) + Send + Sync>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BoundSink {
+    fn send(&self, event: WakeEvent) {
+        match self {
+            Self::EventLoop(proxy) => {
+                proxy.send_event(event).ok();
+            }
+            #[cfg(test)]
+            Self::Test(send) => send(event),
+        }
+    }
+}
+
 /// Where a window's requests go.
 pub(super) enum Route {
     /// No host yet, or a headless run, which takes them each turn (`take_headless`).
     Unbound { queued: Vec<Request> },
-    /// The host's event loop and slot.
+    /// The host's event loop and slot, plus any activation token extracted from pre-bind
+    /// `WindowHandle::activate` requests for a window that opens visibly at launch.
     #[cfg(not(target_arch = "wasm32"))]
-    Bound { proxy: EventLoopProxy<WakeEvent>, slot: usize },
+    Bound { proxy: BoundSink, slot: usize, startup_token: Option<String> },
     /// Non-winit host callback (Android page stack and host-side tests).
     #[cfg(not(target_arch = "wasm32"))]
     Callback { send: Arc<dyn Fn(WakeEvent) + Send + Sync>, slot: usize },
@@ -49,13 +71,52 @@ impl WindowHandle {
     pub(crate) fn new(key: &str) -> Self { Self { native: Arc::default(), key: key.into() } }
 
     /// Routes requests to the window's host, starting with those queued before it existed.
+    /// When `extract_startup_token` is true (the window opens visibly during initial
+    /// `Host::resume`), extracts any leading pre-bind `WindowHandle::activate` token so
+    /// `Host::resume` passes it into `create_window` (`with_activation_token`) instead of
+    /// deferring it to a post-map `WakeEvent::Window`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn bind(&self, proxy: EventLoopProxy<WakeEvent>, slot: usize) {
-        let mut route = self.native.route.lock().unwrap();
-        if let Route::Unbound { queued } = &mut *route {
-            for request in std::mem::take(queued) { proxy.send_event(request(slot)).ok(); }
+    pub(super) fn bind(&self, proxy: EventLoopProxy<WakeEvent>, slot: usize, extract_startup_token: bool) {
+        self.bind_sink(BoundSink::EventLoop(proxy), slot, extract_startup_token);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bind_sink(&self, proxy: BoundSink, slot: usize, extract_startup_token: bool) {
+        let queued = {
+            let mut route = crate::sync::lock_unpoisoned(&self.native.route);
+            let queued = match &mut *route {
+                Route::Unbound { queued } => Some(std::mem::take(queued)),
+                Route::Bound { .. } | Route::Callback { .. } => None,
+            };
+            *route = Route::Bound { proxy: proxy.clone(), slot, startup_token: None };
+            queued
+        };
+        let Some(queued) = queued.filter(|q| !q.is_empty()) else { return };
+        let events: Vec<WakeEvent> = queued.into_iter().map(|request| request(slot)).collect();
+        let (token, remaining) = if extract_startup_token {
+            extract_startup_activation_token(events)
+        } else {
+            (None, events)
+        };
+        if token.is_some()
+            && let Route::Bound { startup_token, .. } =
+                &mut *crate::sync::lock_unpoisoned(&self.native.route)
+        {
+            *startup_token = token;
         }
-        *route = Route::Bound { proxy, slot };
+        for event in remaining {
+            proxy.send(event);
+        }
+    }
+
+    /// Takes the activation token extracted from pre-bind `WindowHandle::activate` requests.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn take_startup_token(&self) -> Option<String> {
+        let mut route = crate::sync::lock_unpoisoned(&self.native.route);
+        match &mut *route {
+            Route::Bound { startup_token, .. } => startup_token.take(),
+            Route::Unbound { .. } | Route::Callback { .. } => None,
+        }
     }
 
     /// Routes requests to a non-winit host callback (Android page stack and host-side tests),
@@ -65,7 +126,7 @@ impl WindowHandle {
     pub(crate) fn bind_callback(&self, send: Arc<dyn Fn(WakeEvent) + Send + Sync>, slot: usize) {
         self.native.non_winit.store(true, Ordering::Release);
         let queued = {
-            let mut route = self.native.route.lock().unwrap();
+            let mut route = crate::sync::lock_unpoisoned(&self.native.route);
             let queued = match &mut *route {
                 Route::Unbound { queued } => std::mem::take(queued),
                 Route::Bound { .. } | Route::Callback { .. } => Vec::new(),
@@ -96,7 +157,7 @@ impl WindowHandle {
     /// A headless run never binds a host; it takes the queued requests instead.
     #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
     pub(crate) fn take_headless(&self) -> Vec<WakeEvent> {
-        let queued = match &mut *self.native.route.lock().unwrap() {
+        let queued = match &mut *crate::sync::lock_unpoisoned(&self.native.route) {
             Route::Unbound { queued } => std::mem::take(queued),
             #[cfg(not(target_arch = "wasm32"))]
             Route::Bound { .. } | Route::Callback { .. } => Vec::new(),
@@ -106,19 +167,21 @@ impl WindowHandle {
 
     #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
     pub(crate) fn headless_pending(&self) -> bool {
-        matches!(&*self.native.route.lock().unwrap(), Route::Unbound { queued } if !queued.is_empty())
+        matches!(&*crate::sync::lock_unpoisoned(&self.native.route), Route::Unbound { queued } if !queued.is_empty())
     }
 
     pub(super) fn send(&self, request: impl FnOnce(usize) -> WakeEvent + Send + 'static) {
         #[cfg(not(target_arch = "wasm32"))]
-        let callback = {
-            let mut route = self.native.route.lock().unwrap();
+        enum Dispatch {
+            Bound(BoundSink, usize),
+            Callback(Arc<dyn Fn(WakeEvent) + Send + Sync>, usize),
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let dispatch = {
+            let mut route = crate::sync::lock_unpoisoned(&self.native.route);
             match &mut *route {
-                Route::Bound { proxy, slot } => {
-                    proxy.send_event(request(*slot)).ok();
-                    return;
-                }
-                Route::Callback { send, slot } => Some((Arc::clone(send), *slot)),
+                Route::Bound { proxy, slot, .. } => Dispatch::Bound(proxy.clone(), *slot),
+                Route::Callback { send, slot } => Dispatch::Callback(Arc::clone(send), *slot),
                 Route::Unbound { queued } => {
                     queued.push(Box::new(request));
                     return;
@@ -126,13 +189,14 @@ impl WindowHandle {
             }
         };
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((send, slot)) = callback {
-            send(request(slot));
+        match dispatch {
+            Dispatch::Bound(proxy, slot) => proxy.send(request(slot)),
+            Dispatch::Callback(send, slot) => send(request(slot)),
         }
         #[cfg(target_arch = "wasm32")]
         {
             // The web host binds no route, so `Unbound` is the only variant here.
-            let mut route = self.native.route.lock().unwrap();
+            let mut route = crate::sync::lock_unpoisoned(&self.native.route);
             let Route::Unbound { queued } = &mut *route;
             queued.push(Box::new(request));
         }
@@ -149,7 +213,7 @@ impl WindowHandle {
     /// and pacing: current totals, and per-second rates updated once a second while it draws.
     pub fn surface_stats(&self) -> SurfaceStats { crate::frame::surface_stats::read(&self.native.stats) }
     pub(super) fn window(&self) -> Result<Arc<Window>, String> {
-        self.native.window.lock().unwrap().upgrade().ok_or_else(|| "window is closed".into())
+        crate::sync::lock_unpoisoned(&self.native.window).upgrade().ok_or_else(|| "window is closed".into())
     }
     /// macOS CGWindowID for ScreenCaptureKit exclusion; None before registration or after destruction.
     pub fn window_number(&self) -> Option<u32> {
@@ -167,9 +231,34 @@ impl WindowHandle {
         let bits = self.native.scale_bits.load(Ordering::Acquire);
         (bits != 0).then(|| f64::from_bits(bits))
     }
+    /// The display this window currently occupies, resolved the same way as [`crate::displays`]
+    /// (including Wayland `wl_output` / `zxdg_output_v1` logical geometry and fractional scale).
+    ///
+    /// Unlike [`Self::placement`], this works on Wayland once the compositor has mapped the window
+    /// onto an output, so callers can read the window's monitor bounds, scale, native identity, or
+    /// [`Display::work_area`](crate::Display::work_area) without relying on desktop window
+    /// coordinates. Returns `None` before creation, while closed, on Wayland before the window
+    /// enters an output, and on headless, web, or non-winit runs. Call it on the UI thread.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("browser", AppSpec::new("Browser", (960.0, 640.0), || (), |_, _| el()))
+    ///     .on_window(|handle| {
+    ///         if let Some(display) = handle.display() {
+    ///             let _work_area = display.work_area();
+    ///         }
+    ///     });
+    /// let _ = spec;
+    /// ```
+    pub fn display(&self) -> Option<crate::Display> {
+        let window = self.window().ok()?;
+        crate::window::displays::for_window(&window)
+    }
     /// Where the window is on the desktop and whether it's maximized, minimized or full screen,
     /// to save and reopen it there. None while it's closed, and on Wayland, which hides window
-    /// positions. Call it on the UI thread.
+    /// positions (use [`Self::display`] when you only need the window's current monitor). Call it
+    /// on the UI thread.
     pub fn placement(&self) -> Option<crate::windows::WindowPlacement> {
         let window = self.window().ok()?;
         #[cfg(target_os = "macos")]
@@ -347,14 +436,18 @@ impl WindowHandle {
         let limits = crate::window::spec::WindowSizeLimits::new(min, max);
         self.send(move |slot| WakeEvent::SizeLimits(slot, limits));
     }
-    /// Constrains this window's content area to `ratio = Some((width, height))` during user
-    /// edge/corner resizes, or clears the constraint with `None` (or any non-positive /
-    /// non-finite ratio). Retained across native window recreation.
+    /// Constrains this window's content area to `ratio = Some((width, height))`, or clears the
+    /// constraint with `None` (or any non-positive / non-finite ratio). Retained across native
+    /// window recreation.
     ///
-    /// Enforced on macOS (`NSWindow.contentAspectRatio`), Windows (`WM_SIZING` content-area
-    /// adjustment, composing with `min_size`/`max_size`), and X11 (`WM_NORMAL_HINTS` `PAspect`).
-    /// Safe to call from any thread; requests made before the window starts apply once it does.
-    /// Ignored on Wayland, iOS, Android, web, and headless runs.
+    /// Enforced during user resizes on macOS (`NSWindow.contentAspectRatio`), Windows
+    /// (`WM_SIZING` content-area adjustment, composing with `min_size`/`max_size`), and X11
+    /// (`WM_NORMAL_HINTS` `PAspect`); Wayland exposes no toplevel aspect-ratio protocol for user
+    /// drags. Programmatic resizes ([`Self::resize`], [`Self::resize_instant`],
+    /// [`crate::Tx::resize_window`]) that overflow the screen's usable area (or `max_size`)
+    /// scale their content area down proportionally at `ratio` without shrinking below
+    /// `min_size`. Safe to call from any thread; requests made before the window starts apply
+    /// once it does. Ignored on iOS, Android, web, and headless runs without a desktop.
     ///
     /// ```no_run
     /// use rune::{AppSpec, WindowSpec, el};
@@ -462,6 +555,32 @@ impl WindowHandle {
         let handle = window.display_handle().map_err(|e| e.to_string())?;
         Ok(f(handle))
     }
+}
+
+/// Extracts any leading pre-bind `WindowRequest::Open(Some(token))` before the first `Hide` or
+/// `Close`, removing the consumed `Open(Some(_))` events while preserving all other queued events
+/// in order. When multiple leading activation tokens were queued, the latest wins.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn extract_startup_activation_token(events: Vec<WakeEvent>) -> (Option<String>, Vec<WakeEvent>) {
+    let mut token = None;
+    let mut seen_hide_or_close = false;
+    let mut remaining = Vec::with_capacity(events.len());
+    for event in events {
+        if !seen_hide_or_close {
+            match event {
+                WakeEvent::Window(_, WindowRequest::Open(Some(t))) if !t.is_empty() => {
+                    token = Some(t);
+                    continue;
+                }
+                WakeEvent::Window(_, WindowRequest::Hide | WindowRequest::Close) => {
+                    seen_hide_or_close = true;
+                }
+                _ => {}
+            }
+        }
+        remaining.push(event);
+    }
+    (token, remaining)
 }
 
 #[cfg(target_os = "macos")]
