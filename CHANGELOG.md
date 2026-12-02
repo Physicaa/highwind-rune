@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Rex Server API 31:** Rex Rune negotiates revisions 0 through 31, including Rex snapshot 2870. Program Resume keeps its metadata-only display and discards the new environment field. [Compatibility record](docs/server-api28.md).
+
 ## 0.16.0 - 2026-12-02
 
 `rex open` opens web links (#231), Linux window buttons follow the desktop's button layout (#229), tabs can show their numbers (#227), sessions reorder from the switcher (#228), Rename tab selects the name (#222), Rune moves to `8a40d595`, and held keys repeat in terminals on KDE Plasma Wayland (#219).

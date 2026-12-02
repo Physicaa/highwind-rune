@@ -233,10 +233,10 @@ details are in [Building and
 development](docs/building.md#vendored-dependencies).
 
 Thanks to [Superlogical Rex](https://www.superlogical.com/rex) for the server
-and protocol this client follows (API revision 27, with revisions 0-26 also
+and protocol this client follows (API revision 31, with revisions 0-30 also
 supported), and to [m4nik1/rex-linux-client](https://github.com/m4nik1/rex-linux-client)
 and [noahdunnagan/rmx](https://github.com/noahdunnagan/rmx) for protocol work
 that served as references.
 
-See [the API compatibility record](docs/server-api27.md) for the tested Rex
+See [the API compatibility record](docs/server-api28.md) for the tested Rex
 snapshots and their wire behavior.

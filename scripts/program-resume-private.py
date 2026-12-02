@@ -30,6 +30,8 @@ EVENT = "program_resume_changed"
 UUID = "01234567-89ab-4def-8123-456789abcdef"
 FIXTURE_ARG = "--resume-fixture-argument"
 FIXTURE_EXTRA_ARG = "fixture-extra-argument"
+FIXTURE_ENV_NAME = "RESUME_TEST_VALUE"
+FIXTURE_ENV_VALUE = "synthetic-resume-environment"
 
 STAND_IN = r"""
 #include <stdlib.h>
@@ -135,10 +137,12 @@ def stop(proc):
 
 
 def metadata_only(obj):
-    # The stand-ins have no secrets. Still, don't retain or print argument arrays.
+    # The stand-ins have no secrets. Still, don't retain or print any launch values.
     obj.pop("command", None)
     if "reported_command" in obj:
         obj["reported_command"] = True  # Keep only the field-presence check.
+    if "env" in obj:
+        obj["env"] = obj["env"] == [f"{FIXTURE_ENV_NAME}={FIXTURE_ENV_VALUE}"]
     return obj
 
 
@@ -350,7 +354,8 @@ def worker(probe, fixture, sid, maximum):
             assert line, "worker exited without reporting its model"
             assert not any(
                 marker in line
-                for marker in ('"command"', '"reported_command"', FIXTURE_ARG, FIXTURE_EXTRA_ARG)
+                for marker in ('"command"', '"reported_command"', '"env"',
+                               FIXTURE_ARG, FIXTURE_EXTRA_ARG, FIXTURE_ENV_VALUE)
             ), "unexpected launch arguments in worker output"
             return json.loads(line)
 
@@ -493,10 +498,12 @@ def verify_live(probe, fixture):
 
 def verify_new_metadata(probe, fixture):
     fixture.reporters()
-    fixture.config.write_text(
+    rule = (
         'rex.set("resume.trust.unlisted", { command = {"unlisted"},'
-        f' flags = {{["{FIXTURE_ARG}"] = "drop"}}, detect = true }})\n'
+        f' flags = {{["{FIXTURE_ARG}"] = "drop"}}, detect = true'
     )
+    fixture.config.write_text(rule + ' })\n')
+    fixture.env[FIXTURE_ENV_NAME] = FIXTURE_ENV_VALUE
     fixture.launch(restore=True)
     with ExitStack() as stack:
         check = Control(stack, fixture.sock, 24)
@@ -507,13 +514,17 @@ def verify_new_metadata(probe, fixture):
                 flush=True,
             )
             return
-        control = Control(stack, fixture.sock, 27)
+        maximum = min(revision, 31)
+        if maximum >= 31:
+            fixture.config.write_text(rule + f', env = {{ {FIXTURE_ENV_NAME} = "keep" }} }})\n')
+            fixture.reload()
+        control = Control(stack, fixture.sock, maximum)
         sid, (detected, reported) = fixture.create(control, 2)
         control.attach(stack, sid, (detected, reported))
         for block in (detected, reported):
             fixture.wait_for_shell(control, sid, block)
-        initial, run = stack.enter_context(worker(probe, fixture, sid, 27))
-        assert initial["api_revision"] == 27 and initial["snapshots"] == {}
+        initial, run = stack.enter_context(worker(probe, fixture, sid, maximum))
+        assert initial["api_revision"] == maximum and initial["snapshots"] == {}
 
         control.write(sid, detected, f"unlisted {FIXTURE_EXTRA_ARG}\n")
         record, = control.changed(detected, "detected")
@@ -526,14 +537,19 @@ def verify_new_metadata(probe, fixture):
         fixture.start_reporter(control, sid, reported, "unlisted", FIXTURE_ARG)
         record, = control.changed(reported, "report")
         assert record.get("trusted") and "source" not in record and "reported_command" not in record
-        for revision in (24, 25, 26, 27):
+        assert "env" not in record
+        for revision in range(24, maximum + 1):
             with ExitStack() as observer:
                 wire = Control(observer, fixture.sock, revision)
                 wire.call("session.attach", session_id=sid)
                 record, = wire.records(sid, detected)
-                assert ("source" in record) == (revision >= 27)
+                assert ("source" in record) == (revision >= 27) and "env" not in record
                 record, = wire.records(sid, reported)
                 assert record.get("trusted") and ("reported_command" in record) == (revision >= 25)
+                if revision >= 31:
+                    assert record.get("env") is True, "missing or incorrect Program Resume env"
+                else:
+                    assert "env" not in record
 
         reads = fixture.read_count()
         run("watch")
@@ -542,11 +558,13 @@ def verify_new_metadata(probe, fixture):
             model = run("snapshot")
             return model if not model["reading"] else None
 
-        model = wait(finished, "worker did not finish the API 27 reads")
+        model = wait(finished, f"worker did not finish the API {maximum} reads")
         assert fixture.read_count() == reads + 2
         assert rows(model, reported)[0]["source"] == "reported"
         assert rows(model, reported)[0]["verdict"] == {"trusted": True, "rule": "unlisted"}
         print("PASS [8] detected events, extra_argument and API 25/27 metadata gates", flush=True)
+        if maximum >= 31:
+            print("PASS [9] API 31 reports kept env only in reads; worker omits it", flush=True)
 
 
 def verify_restart(fixture):

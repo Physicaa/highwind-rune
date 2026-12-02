@@ -33,9 +33,12 @@ pub struct DownloadBegin {
     pub r#ref: String,
     /// The files and directories to send. Each is absolute, or starts with ~ for the home
     /// directory, or is relative to the block's working directory, and may be a pattern with *, ?
-    /// and \[...\] as Go's filepath.Match reads them. A path or pattern that matches nothing fails
-    /// the request. Each match becomes one top-level entry of the tar, named after the last part of
-    /// its path.
+    /// and \[...\] as Go's filepath.Match reads them. On Windows, a path that starts with a single
+    /// slash or backslash is read the way Windows reads it. /C:/x means C:\x, so the path from a
+    /// file:///C:/x URL can be sent unchanged, and \x means x at the top of the working directory's
+    /// drive. Percent escapes such as %20 are not decoded. A path or pattern that matches nothing
+    /// fails the request. Each match becomes one top-level entry of the tar, named after the last
+    /// part of its path.
     #[serde(default, deserialize_with = "crate::api::nullable")]
     pub paths: Vec<String>,
     /// Send directories, with everything in them. Without it a directory among the matches fails
@@ -98,6 +101,10 @@ pub struct UploadBegin {
     /// one top-level entry, and that entry takes this name, replacing a file already there. A
     /// trailing separator says it must be a directory. Absolute, or starting with ~ for the home
     /// directory, or relative to the block's working directory. Empty means the working directory.
+    /// On Windows, a path that starts with a single slash or backslash is read the way Windows
+    /// reads it. /C:/x means C:\x, so the path from a file:///C:/x URL can be sent unchanged, and
+    /// \x means x at the top of the working directory's drive. Percent escapes such as %20 are not
+    /// decoded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// How many top-level entries the tar will hold. At least 1.
@@ -127,6 +134,10 @@ impl UploadBegin {
     /// one top-level entry, and that entry takes this name, replacing a file already there. A
     /// trailing separator says it must be a directory. Absolute, or starting with ~ for the home
     /// directory, or relative to the block's working directory. Empty means the working directory.
+    /// On Windows, a path that starts with a single slash or backslash is read the way Windows
+    /// reads it. /C:/x means C:\x, so the path from a file:///C:/x URL can be sent unchanged, and
+    /// \x means x at the top of the working directory's drive. Percent escapes such as %20 are not
+    /// decoded.
     pub fn path(mut self, value: impl Into<String>) -> Self {
         self.path = Some(value.into());
         self

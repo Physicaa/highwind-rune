@@ -9,13 +9,25 @@
 pub struct InfoResponse {
     /// How the tunnel runs: dial or listen.
     pub flavor: String,
-    /// For a dial tunnel, the host and port it connects to. Left out for a listen tunnel.
+    /// For a dial tunnel, the host and port it connects to, or the absolute path of the Unix socket
+    /// it connects to. A path starts with a slash, which a host and port never do. Left out for a
+    /// listen tunnel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// For a listen tunnel, the IP address and port it listens on, including the port it picked if
-    /// it was asked for port 0. Left out for a dial tunnel.
+    /// it was asked for port 0, or the absolute path of the Unix socket it listens on. A path
+    /// starts with a slash, which an IP address and port never do. Left out for a dial tunnel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    /// For a tunnel on a Unix socket, the path option it was created with, exactly as it was sent.
+    /// target or address holds the path the server resolved it to, which differs for a path that
+    /// started with ~/. Left out for a tunnel on a TCP address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_path: Option<String>,
+    /// True for a listen tunnel that is the SSH agent of the terminals in its session. address
+    /// holds the Unix socket the server chose for it. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_agent: Option<bool>,
     /// For a dial tunnel, where the owner said it listens, if it said. Left out for a listen
     /// tunnel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
