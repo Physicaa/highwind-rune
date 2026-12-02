@@ -630,6 +630,42 @@ fn window_buttons_draw() {
         };
         s.hosts[0].model.downloads.push(transfer);
     });
+    // Each bar again with Number tabs on (#227), whose numbers widen the pills.
+    for numbered in [false, true] {
+        rt.update(move |s, _| {
+            s.settings.interface.tab_numbers = numbered;
+            s.reveal_tab_again = true;
+        });
+        let numbers = if numbered { "-numbered" } else { "" };
+        for (name, layout) in [
+            ("close-right", "appmenu:close"),
+            ("all-right", "appmenu:minimize,maximize,close"),
+            ("all-left", "close,minimize,maximize:appmenu"),
+            ("split", "close:minimize,maximize"),
+        ] {
+            lay_out(&mut rt, layout);
+            camera.snap(
+                &mut rt,
+                &format!("window-buttons-crowded-{name}{numbers}{suffix}"),
+            );
+            // What the picture shows is what the tests assert: nothing past the window's edge.
+            for key in WINDOW.into_iter().chain(OWN) {
+                if has(&rt, key) {
+                    let r = rect(&rt, key);
+                    assert!(
+                        r[0] >= -0.5 && r[0] + r[2] <= size.0 + 0.5,
+                        "{name}{numbers}: {key} {r:?}"
+                    );
+                }
+            }
+        }
+    }
+    // And numbered without the chips, where the pills have their room.
+    rt.update(|s, _| {
+        s.bindings.clear_modes();
+        s.hosts[0].model.downloads.clear();
+        s.reveal_tab_again = true;
+    });
     for (name, layout) in [
         ("close-right", "appmenu:close"),
         ("all-right", "appmenu:minimize,maximize,close"),
@@ -637,16 +673,6 @@ fn window_buttons_draw() {
         ("split", "close:minimize,maximize"),
     ] {
         lay_out(&mut rt, layout);
-        camera.snap(&mut rt, &format!("window-buttons-crowded-{name}{suffix}"));
-        // What the picture shows is what the tests assert: nothing past the window's edge.
-        for key in WINDOW.into_iter().chain(OWN) {
-            if has(&rt, key) {
-                let r = rect(&rt, key);
-                assert!(
-                    r[0] >= -0.5 && r[0] + r[2] <= size.0 + 0.5,
-                    "{name}: {key} {r:?}"
-                );
-            }
-        }
+        camera.snap(&mut rt, &format!("window-buttons-{name}-numbered{suffix}"));
     }
 }

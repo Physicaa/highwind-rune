@@ -1128,12 +1128,15 @@ fn a_narrow_bar_drops_the_mode_word_and_a_wide_one_keeps_it() {
 /// The review's regression (#235): at 640×480, with more tabs than the strip holds, a key
 /// mode and a receiving download or a pending sequence, the reporter's layout ended Close at
 /// 670.5, the left layout ended Settings at 662.5 and the split one ended Maximize at 685.5.
+/// Number tabs (#227) is on for half of it: wider pills change nothing the bar reserves.
 #[test]
 fn overflowing_tabs_a_mode_and_a_chip_keep_every_button_inside_640() {
     for (layout, _) in &WINDOW_LAYOUTS[1..] {
-        for sequence in [false, true] {
+        for (sequence, numbered) in [(false, false), (true, false), (false, true), (true, true)] {
             let (mut ws, _rx) = tabbed_workspace("split");
             lay_out(&mut ws, layout);
+            // Number tabs widens every pill by its number; the strip scrolls them all the same.
+            ws.settings.interface.tab_numbers = numbered;
             with_modes(&mut ws, false);
             let view = ws.hosts[0].model.views.get_mut("s").unwrap();
             let template = view.windows[0].clone();
@@ -1153,7 +1156,8 @@ fn overflowing_tabs_a_mode_and_a_chip_keep_every_button_inside_640() {
                 ctrl(&mut rt, Code::KeyB, 'b');
             }
             settle(&mut rt);
-            let note = format!("{layout}, sequence={sequence}");
+            let note = format!("{layout}, sequence={sequence}, numbered={numbered}");
+            assert_eq!(has(&rt, "tab-number:split"), numbered, "{note}");
             assert!(
                 has(&rt, "previous-tabs") && has(&rt, "next-tabs"),
                 "{note}: the tabs overflow their strip"

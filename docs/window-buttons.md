@@ -92,10 +92,12 @@ the window manager offers one. None of that changed.
   receiving download, a waiting question, a long host name, sidebar tabs and 150% zoom
   leave every button in the window and the drag space whole, at 640 pt and up. One test
   pins the review's case: more tabs than the strip holds, a mode and a download or a
-  sequence at 640×480 under the right, left and split layouts.
+  sequence at 640×480 under the right, left and split layouts, with Number tabs off and
+  on. Numbered pills are wider, but the bar reserves the strip's arrows, not its pills.
 - `window_buttons_draw`: real-font captures, run individually with `REX_TEST_SNAP_DIR`
-  (`REX_M229_MINIMUM=1` for 640×480), thirteen states each. The images above are crops of
-  its output.
+  (`REX_M229_MINIMUM=1` for 640×480), twenty-one states each: the layouts, the crowded
+  bars, and both again with Number tabs on (#227). The images above are crops of its
+  output.
 - `scripts/window-controls-private.py`: real input on private desktops with a private bus,
   a stand-in Settings portal that serves and signals the key, and a private Rex server
   (`0.1.0-snapshot.2714`).
