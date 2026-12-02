@@ -224,7 +224,7 @@ pub(crate) fn read_linux_fallback() -> LinuxBlinkRaw {
         return LinuxBlinkRaw { enabled: None, cycle_ms: Some(ms) };
     }
     // SAFETY: `gnome_cursor_blink` dynamically resolves GIO symbols, checks every pointer for
-    // null, and releases each GLib object before returning.
+    // null, and releases the schema and settings. The shared bus reference is kept.
     let gnome = unsafe { gnome_cursor_blink() };
     if gnome.enabled.is_some() || gnome.cycle_ms.is_some() {
         return gnome;

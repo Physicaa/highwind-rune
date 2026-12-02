@@ -3,9 +3,10 @@
 
 Starts its own Rex server, session D-Bus, headless sway, fcitx5 (an input method, without
 which sway never gives a client text input focus) and tools/vptr's virtual keyboard, then
-opens the client with WAYLAND_DEBUG=client and reads the `zwp_text_input_v3.set_content_type`
-requests it sends: the prompt must advertise purpose 13 (terminal) with no hints, the find
-field 0 (normal), and the prompt 13 again after Escape. This checks the protocol the client
+opens the client with WAYLAND_DEBUG=client and reads the `zwp_text_input_v3` requests it
+sends. Each state must be enabled, given its content type and committed on one text input:
+the prompt purpose 13 (terminal) with no hints, the find field 0 (normal), and the prompt 13
+again after Escape. This checks the protocol the client
 speaks, not Plasma Keyboard itself.
 
 Requires rex, sway, fcitx5, dbus-daemon, xkbcli, a built client and a built vptr.
@@ -26,8 +27,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = os.environ.get("REX_BIN", str(ROOT / "target/debug/rex-rune"))
 VPTR = os.environ.get("REX_VPTR", str(ROOT / "tools/vptr/target/release/vptr"))
-CONTENT_TYPE = re.compile(r"-> zwp_text_input_v3#\d+\.set_content_type\((\d+), (\d+)\)")
-TERMINAL, NORMAL = ("0", "13"), ("0", "0")
+REQUEST = re.compile(r"-> zwp_text_input_v3#(\d+)\.(enable|disable|set_content_type|commit)\(([^)]*)\)")
+TERMINAL, NORMAL = "0, 13", "0, 0"
 LEFTCTRL, LEFTSHIFT, KEY_F, ESCAPE = 29, 42, 33, 1
 
 
@@ -38,6 +39,25 @@ def wait(predicate, message, seconds=10):
             return
         time.sleep(0.05)
     raise AssertionError(message() if callable(message) else message)
+
+
+def committed(requests, start, expected):
+    """The index just past the first commit, at or after `start`, of a text input that was
+    enabled and then given `expected` as its content type, with no disable in between; None
+    when the client has not committed that state."""
+    state = {}
+    for index in range(start, len(requests)):
+        obj, request, args = requests[index]
+        enabled, purpose = state.get(obj, (False, None))
+        if request == "enable":
+            state[obj] = (True, None)
+        elif request == "disable":
+            state[obj] = (False, None)
+        elif request == "set_content_type" and enabled:
+            state[obj] = (True, args)
+        elif request == "commit" and enabled and purpose == expected:
+            return index + 1
+    return None
 
 
 def run(work):
@@ -117,20 +137,31 @@ def run(work):
             "PATH": f"{stub}{os.pathsep}{env['PATH']}", "WAYLAND_DEBUG": "client",
             "REX_RUNE_NO_UPDATE_CHECK": "1"})
 
-        def last():
-            found = CONTENT_TYPE.findall(trace.read_text(errors="replace"))
-            return found[-1] if found else None
+        cursor = 0
 
-        wait(lambda: last() == TERMINAL,
-             lambda: f"the prompt never advertised the terminal purpose, last {last()}", 20)
-        print("prompt: set_content_type(0, 13)")
+        def requests():
+            return REQUEST.findall(trace.read_text(errors="replace"))
+
+        def expect(purpose, what, seconds=10):
+            # Each state must be enabled, typed and committed on one text input after the last.
+            nonlocal cursor
+            found = []
+
+            def reached():
+                found[:] = [committed(requests(), cursor, purpose)]
+                return found[0] is not None
+
+            wait(reached, lambda: f"{what}: no enable, set_content_type({purpose}) and commit; "
+                 f"requests since the last state: {requests()[cursor:][-8:]}", seconds)
+            cursor = found[0]
+            print(f"{what}: enable, set_content_type({purpose}), commit")
+
+        expect(TERMINAL, "prompt", 20)
         keys(f"kdown {LEFTCTRL}", f"kdown {LEFTSHIFT}", "mods 5", f"kdown {KEY_F}", f"kup {KEY_F}",
              f"kup {LEFTSHIFT}", f"kup {LEFTCTRL}", "mods 0")
-        wait(lambda: last() == NORMAL, lambda: f"the find field kept {last()}")
-        print("find field: set_content_type(0, 0)")
+        expect(NORMAL, "find field")
         keys(f"kdown {ESCAPE}", f"kup {ESCAPE}")
-        wait(lambda: last() == TERMINAL, lambda: f"the prompt did not get its purpose back, last {last()}")
-        print("prompt again: set_content_type(0, 13)")
+        expect(TERMINAL, "prompt again")
     finally:
         for process in reversed(processes):
             process.terminate()

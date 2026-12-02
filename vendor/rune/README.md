@@ -40,7 +40,8 @@ both Linux and wasm at this revision.
   and `src/window/win32/handover{.rs,/thread.rs}` asks for it directly.
   `src/window/mod.rs` and `src/lib.rs` expose `PresentChoice` and
   `choose_present` for Rex's tests. `present_mode` and
-  `present_mode_with` are also compiled on wasm so the platform-independent
+  `present_mode_with`, and the `ALLOW_NO_VSYNC` constant they read (already
+  false there), are also compiled on wasm so the platform-independent
   test API can reuse Rune's policy. Surface configuration and environment
   reads still compile only on native targets.
 - **IME purpose read-back:** `Runtime::ime_purpose` reports the content purpose
@@ -51,11 +52,12 @@ both Linux and wasm at this revision.
 - **Optional GSettings session-bus loss ([#79](../../docs/investigations/79-session-bus-loss.md)):**
   clear GIO's exit-on-close flag before creating GSettings in the shared
   preference reader. This now covers animation, double-click interval, contrast,
-  text scale and colour scheme fallbacks. Retain one owned shared connection
+  text scale, colour scheme and caret blink fallbacks. Retain one owned shared connection
   reference for the backend's deferred acquisition and release the previous reference outside
   the mutex. An unavailable or closed bus leaves the preference unavailable.
   No retries or changes to the Settings portal or notification workers. Files:
-  `src/platform/preferences.rs` and its safety comment in `src/platform/text_scale.rs`.
+  `src/platform/preferences.rs` and its safety comments in `src/platform/text_scale.rs`
+  and `src/platform/caret_blink.rs`.
 - **Native titlebar interactions (partly upstream):** top-level mouse moves
   handled by Rune outside macOS still wait for travel of more than 3 pt on
   either axis. The patched test in `src/window/host/draw_tests.rs` checks

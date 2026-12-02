@@ -151,7 +151,6 @@ pub(crate) fn drawable_size(current: Option<(u32, u32)>, reported: (u32, u32), m
 /// Whether the current target is a desktop platform that honours `vsync(false)`
 /// ([`wgpu::PresentMode::AutoNoVsync`]): macOS, Windows, and desktop Unix (Linux/BSD). Mobile
 /// platforms (iOS, Android) and the web ignore it.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const ALLOW_NO_VSYNC: bool = cfg!(any(
     target_os = "macos",
     target_os = "windows",
