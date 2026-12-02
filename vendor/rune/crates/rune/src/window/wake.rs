@@ -28,12 +28,13 @@ pub(crate) enum WakeEvent {
     ResizeAnchor(usize, crate::ResizeAnchor),
     SizeLimits(usize, crate::window::spec::WindowSizeLimits),
     AspectRatio(usize, Option<(f32, f32)>),
+    KeepAwake(usize, bool),
     /// App-wide color scheme changed (`AppHandle::set_color_scheme`): every host syncs with
     /// `app_color_scheme()`.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     AppColorScheme,
-    Place(usize, crate::windows::PlaceRequest),
+    Place(usize, Box<crate::windows::PlaceRequest>),
     Frame(usize, crate::window::frame::FrameRequest),
     /// Windows: the window's or an overlay's swap chain can take the frame it waits for (`slot`).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -70,6 +71,10 @@ pub(crate) enum WakeEvent {
     /// wakes the immediate next turn so `about_to_wait` drains it without entering `ControlFlow::Poll`.
     #[cfg(not(target_arch = "wasm32"))]
     LayerPending,
+    /// Session-lock command queued via `AppHandle::lock_session` / `unlock_session`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    SessionLock,
     /// Windows/macOS: the OS reported a display configuration change; re-query and notify `App::on_displays`.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
@@ -83,6 +88,15 @@ pub(crate) enum WakeEvent {
     /// `El::system_material` native vs fallback state.
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     MaterialPolicyChanged,
+    /// Desktop dev restart handoff: run `App::dev_state` save hooks on the UI thread and write
+    /// the snapshot off-thread, acknowledging on the optional channel once flushed.
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
+    SaveDevState(Option<std::sync::mpsc::Sender<bool>>),
+    /// Desktop dev restart handoff (Unix `SIGTERM`): flush `App::dev_state` off-thread if not
+    /// already saved for restart, then exit the event loop cleanly.
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
+    #[cfg_attr(not(unix), allow(dead_code))]
+    SaveDevStateAndExit,
 }
 
 /// What `Windows` needs of a host, whatever its state type: an app window or an overlay.
@@ -96,6 +110,14 @@ pub(crate) trait AnyHost {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent);
     /// Raw relative mouse motion from the OS device while pointer lock may be active.
     fn pointer_motion(&mut self, _dx: f64, _dy: f64) {}
+    /// Desktop pixel coordinates when this host owns an active in-app drag and `pos` lies outside it.
+    fn app_drag_outside_screen(&self, _pos: winit::dpi::PhysicalPosition<f64>) -> Option<(i32, i32)> { None }
+    /// Last desktop pixel coordinates when this host owns an active in-app drag outside its bounds.
+    fn app_drag_last_outside_screen(&self) -> Option<(i32, i32)> { None }
+    /// Delivers a cross-window in-app drag move or release at desktop pixels `(sx, sy)`.
+    fn deliver_cross_window_app_drag(&mut self, _sx: i32, _sy: i32, _release: bool) -> bool { false }
+    /// Requests a redraw if this host has pending cross-window in-app drag outcomes or stale hover.
+    fn wake_if_app_drag_pending(&mut self) {}
     /// Draws what has no redraw event (a layer surface); true while it needs more frames.
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) -> bool { false }
     /// Whether this host owns a live Wayland layer-shell surface sharing winit's `wl_display`.
@@ -114,10 +136,19 @@ pub(crate) trait AnyHost {
     /// The turn ends: the next frame it wants is asked for, or a paint put off runs (`redraw`).
     fn turn_ends(&mut self, _event_loop: &ActiveEventLoop, _now: Instant) {}
     fn finished(&self) -> bool { false }
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
+    fn has_dev_state(&self) -> bool { false }
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
+    fn save_dev_state(&mut self) -> Option<Vec<u8>> { None }
     /// Whether overlays were queued through this host's `AppHandle::overlay`.
     fn has_pending_overlays(&self) -> bool { false }
     /// Builds and returns any overlays queued through this host's `AppHandle::overlay`.
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> { Vec::new() }
+    /// Whether secondary shared windows were queued through `Tx::open_shared_window` or
+    /// `AppHandle::open_shared_window` on this host.
+    fn has_pending_shared_windows(&self) -> bool { false }
+    /// Promotes this host to shared state if needed and returns queued shared secondary windows.
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { Vec::new() }
     /// Whether this host has ever created a native window.
     fn has_shown(&self) -> bool { false }
     /// The error that finished this host when its first window couldn't be created.

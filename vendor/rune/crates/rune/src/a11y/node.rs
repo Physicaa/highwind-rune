@@ -129,11 +129,19 @@ impl RuntimeCore {
         }).flatten();
         if let Some(t) = n.text.as_deref() {
             if !secure {
-                match long_key {
-                    Some(k) => (k, t.content.len()).hash(&mut h),
-                    None => {
-                        t.content.hash(&mut h);
-                        if t.source.is_some() { t.source_text().hash(&mut h); }
+                if let Some(pt) = t.positioned() {
+                    (
+                        pt.id(),
+                        pt.view_box_size().map(|[w, h]| [w.to_bits(), h.to_bits()]),
+                        n.inset.map(f32::to_bits),
+                    ).hash(&mut h);
+                } else {
+                    match long_key {
+                        Some(k) => (k, t.content.len()).hash(&mut h),
+                        None => {
+                            t.content.hash(&mut h);
+                            if t.source.is_some() { t.source_text().hash(&mut h); }
+                        }
                     }
                 }
             }
@@ -149,6 +157,10 @@ impl RuntimeCore {
             for l in &t.cold.links { (l.start, l.end, &l.id, &l.href, l.role, &l.label).hash(&mut h); }
             for p in &t.cold.pills {
                 if let Some(b) = p.bare.as_deref().filter(|b| b.label.is_some()) { (p.start, p.end, b.replace.is_some(), &b.label, &b.help).hash(&mut h); }
+            }
+            if !secure {
+                t.cold.blocks.hash(&mut h);
+                t.cold.soft_breaks.hash(&mut h);
             }
         }
         // A text's lines come from its layout and where it scrolled; a long field's drawn lines
@@ -172,6 +184,8 @@ impl RuntimeCore {
                     }
                 }
                 (e.anchor, e.focus, e.preedit().map(|p| (p.0.len(), p.1))).hash(&mut h);
+                if e.has_concealed() { e.concealed().hash(&mut h); }
+                if e.has_replacements() { e.replacements().hash(&mut h); }
                 if !long_field {
                     self.edit.input_scroll.get(&n.path).map(|v| v.to_bits()).hash(&mut h);
                 }
@@ -180,7 +194,7 @@ impl RuntimeCore {
         }
         let handlers = n.handlers.get();
         (handlers.is_some_and(|h| h.on_press.is_some()), handlers.is_some_and(|h| h.on_secondary_press.is_some()),
-            handlers.is_some_and(|h| h.modal.is_some()), handlers.is_some_and(|h| h.has_primary())).hash(&mut h);
+            handlers.is_some_and(|h| h.modal.is_some()), self.is_scoped_modal(i), handlers.is_some_and(|h| h.has_primary())).hash(&mut h);
         if let Some(actions) = handlers.and_then(|h| h.custom_a11y_actions.as_deref()) {
             actions.len().hash(&mut h);
             for action in actions {
@@ -422,7 +436,7 @@ impl RuntimeCore {
         // Per WAI-ARIA 1.2 and Chromium Blink (`AXObject::IsModal`), only `dialog` and
         // `alertdialog` carry the modal state; popup widgets (`menu`, `listbox`, `tree`,
         // `grid`, `treegrid`) do not.
-        if modal && matches!(role, Role::Dialog | Role::AlertDialog) { node.set_modal(); }
+        if modal && !self.is_scoped_modal(i) && matches!(role, Role::Dialog | Role::AlertDialog) { node.set_modal(); }
         if !enabled { node.set_disabled(); }
         // Bounds: a scroll viewport's own box sits in the space its offset moves.
         let mut shift = w.shift;
@@ -546,12 +560,15 @@ impl RuntimeCore {
     /// (`menu`, `listbox`, `tree`, `grid`, `treegrid`) also keep their anchor trigger subtree
     /// and any enclosing outer modal readable (inert to actions).
     pub(crate) fn a11y_modal_mask(&self) -> Option<A11yModalMask> {
-        let active = self.active_modal()?;
+        let modals = self.active_modals();
+        if modals.is_empty() { return None; }
         let n_nodes = self.tree.nodes.len();
         let mut included = (0..n_nodes).map(|i| self.modal_member(i)).collect::<Vec<_>>();
         let mut outer_modal = vec![false; n_nodes];
-        if self.is_anchored_popup_modal(active) {
-            let mut queue = vec![active];
+        let mut queue: Vec<usize> = modals.into_iter()
+            .filter(|&i| self.is_anchored_popup_modal(i))
+            .collect();
+        if !queue.is_empty() {
             let mut followed = vec![false; n_nodes];
             let mut steps = 0usize;
             while let Some(overlay) = queue.pop() {

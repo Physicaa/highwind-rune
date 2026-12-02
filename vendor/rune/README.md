@@ -1,18 +1,33 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`8a40d595204b5cdf53dff8306b263856ecee5237` (MIT, see `LICENSE`). Its `Cargo.toml`
+`a3a375c81847042d1310409d5a563c3176d23728` (MIT, see `LICENSE`). Its `Cargo.toml`
 expands inherited package fields and dependencies, pins internal dependencies
 to that revision, and drops the standalone crate's workspace lint reference.
 All other Rune crates and the nine upstream registry patches come from the
 same git revision.
 
 Rex Rune enables `accessibility`, `dbus`, `metal-backend`, `ogg-audio`, `svg`,
-and `tooling`. It does not use Hunspell or Rune's default embedded faces.
+`tooling` and `x11`. It does not use Hunspell or Rune's default embedded faces.
 The app supplies the OpenCode theme's fonts; this also keeps `rune-text`
 from expecting sibling Rune assets in Nix's flat vendor tree. `tooling` keeps `--snap`,
 `--script`, and `--tree` available in release builds. Hunspell is opt-in on
-both Linux and wasm at this revision.
+both Linux and wasm at this revision. `x11` is new at this revision and on by
+default upstream; Rex names its features one by one, so without it there would
+be no X11 windows, X11 window menu or X11 drag-out, and the clipboard would
+need a compositor with data control.
+
+To refresh the copy: replace `crates/rune` with upstream's at the new revision,
+expand `workspace = true` in its `Cargo.toml` from upstream's workspace table
+(internal crates become git dependencies at that revision), drop its `[lints]`
+table, then re-apply the patches below. The patched tests run in an upstream
+checkout with this `src/` copied over it: `cargo test -p rune --lib` filtered to
+`window::present`, `present_mode`, `titlebar`, `ime_purpose`,
+`platform::preferences`, `caret_blink` and `text_scale`. Run them without the
+desktop's session bus (`env -u DBUS_SESSION_BUS_ADDRESS`): upstream's
+`the_desktops_layout_is_kept_and_a_new_one_is_reported` expects the default
+button layout. At this revision it failed with a session bus in reach, holding
+a Close-only layout, and passed without one.
 
 ## Local patches
 
@@ -58,6 +73,9 @@ both Linux and wasm at this revision.
   No retries or changes to the Settings portal or notification workers. Files:
   `src/platform/preferences.rs` and its safety comments in `src/platform/text_scale.rs`
   and `src/platform/caret_blink.rs`.
+  Upstream's `leave_preferences_to_app()`, new at this revision, skips these reads
+  altogether, but with them the desktop's appearance, contrast, text scale and
+  blink rate that Rex follows, so Rex does not call it and the guard stays.
 - **Native titlebar interactions (partly upstream):** top-level mouse moves
   handled by Rune outside macOS still wait for travel of more than 3 pt on
   either axis. The patched test in `src/window/host/draw_tests.rs` checks

@@ -3,7 +3,7 @@ use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use wayland_client::{Connection, Proxy};
 use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
@@ -61,10 +61,10 @@ impl WireLog {
     }
 
     fn wait_for(&self, pred: impl Fn(&[WireEvent]) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = crate::time::now() + Duration::from_secs(2);
         let mut events = self.events.lock().unwrap();
         while !pred(&events) {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let Some(remaining) = deadline.checked_duration_since(crate::time::now()) else {
                 panic!("timed out waiting for wire event; recorded: {:?}", *events);
             };
             let (next, _) = self.notify.wait_timeout(events, remaining).unwrap();
@@ -214,7 +214,7 @@ fn inhibitor_created_before_first_commit_and_destroyed_before_role_and_surface()
         .expect("layer surface");
     assert!(layer.supports_idle_inhibit());
     let surface_id = layer.surface.id().protocol_id();
-    let layer_id = layer.layer.id().protocol_id();
+    let layer_id = layer.layer().id().protocol_id();
     let inhibitor_weak = Arc::downgrade(
         layer
             .state
@@ -290,7 +290,7 @@ fn set_inhibit_idle_toggles_without_commit_and_re_inhibits_across_hide_and_show(
     let first_sid = first.surface.id().protocol_id();
     // Reading support must not bind the manager.
     assert!(first.supports_idle_inhibit());
-    log.wait_for(|ev| ev.iter().any(|e| *e == WireEvent::SurfaceCommit { surface_id: first_sid }));
+    log.wait_for(|ev| ev.contains(&WireEvent::SurfaceCommit { surface_id: first_sid }));
     assert!(
         !log.snapshot().iter().any(|e| matches!(e, WireEvent::BindManager { .. })),
         "reading capability must not bind manager"
@@ -451,7 +451,7 @@ fn manager_withdrawal_keeps_existing_inhibitor_blocks_new_ones_and_recovers_on_r
     // Releasing destroys the pre-withdrawal inhibitor once; asking again while withdrawn creates none.
     assert!(!layer.set_inhibit_idle(false));
     assert!(layer.state.idle_inhibitor.is_none());
-    log.wait_for(|ev| ev.iter().any(|e| *e == WireEvent::DestroyInhibitor { inhibitor_id: first_inhibitor_id }));
+    log.wait_for(|ev| ev.contains(&WireEvent::DestroyInhibitor { inhibitor_id: first_inhibitor_id }));
     assert!(!layer.set_inhibit_idle(true), "no inhibitor created while manager withdrawn");
     assert!(layer.state.idle_inhibitor.is_none());
 
@@ -505,7 +505,7 @@ fn ordering_of_ask_let_go_configure_closed_and_withdrawal_destroys_at_most_once(
 
         let mut layer = LayerSurface::new(display, "order-1", placement(), false, &opts, None, false)
             .expect("unconfigured layer");
-        let layer_id = layer.layer.id().protocol_id();
+        let layer_id = layer.layer().id().protocol_id();
         assert!(!layer.is_configured());
         assert!(layer.set_inhibit_idle(true), "ask before configure");
 
@@ -556,7 +556,7 @@ fn ordering_of_ask_let_go_configure_closed_and_withdrawal_destroys_at_most_once(
 
         let mut layer = LayerSurface::new(display, "order-2", placement(), false, &opts, None, false)
             .expect("unconfigured awake layer");
-        let layer_id = layer.layer.id().protocol_id();
+        let layer_id = layer.layer().id().protocol_id();
         let reg_id = layer.globals.registry_id().protocol_id();
 
         // Withdraw manager and close surface before configure ever arrives.

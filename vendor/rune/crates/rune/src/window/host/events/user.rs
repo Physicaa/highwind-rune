@@ -26,13 +26,14 @@ impl Host {
                     WakeEvent::Focus(_) => self.focus(event_loop),
                     WakeEvent::Position(_, position) => self.set_position(event_loop, position),
                     WakeEvent::LogicalPosition(_, position) => self.set_logical_position(event_loop, position),
-                    WakeEvent::Place(_, place) => self.place(event_loop, place),
+                    WakeEvent::Place(_, place) => self.place(event_loop, *place),
                     WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
                     WakeEvent::ExcludeFromCapture(_, exclude) => self.set_exclude_from_capture(exclude),
                     WakeEvent::ColorScheme(_, scheme) => self.set_color_scheme(scheme),
                     WakeEvent::ResizeAnchor(_, anchor) => self.set_resize_anchor(anchor),
                     WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
                     WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
+                    WakeEvent::KeepAwake(_, keep_awake) => self.set_keep_awake(keep_awake),
 
                     _ => {}
                 },
@@ -46,6 +47,7 @@ impl Host {
         match event {
             WakeEvent::App(_) => {
                 self.app_woken.clear();
+                super::super::render::poll_subtree_captures(self);
                 self.drain(event_loop, true);
             }
             WakeEvent::DisplayTick(_) => {
@@ -76,7 +78,7 @@ impl Host {
             WakeEvent::Focus(_) => self.focus(event_loop),
             WakeEvent::Position(_, position) => self.set_position(event_loop, position),
             WakeEvent::LogicalPosition(_, position) => self.set_logical_position(event_loop, position),
-            WakeEvent::Place(_, place) => self.place(event_loop, place),
+            WakeEvent::Place(_, place) => self.place(event_loop, *place),
             WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
             WakeEvent::ExcludeFromCapture(_, exclude) => self.set_exclude_from_capture(exclude),
             WakeEvent::ColorScheme(_, scheme) => self.set_color_scheme(scheme),
@@ -84,6 +86,7 @@ impl Host {
             WakeEvent::ResizeAnchor(_, anchor) => self.set_resize_anchor(anchor),
             WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
             WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
+            WakeEvent::KeepAwake(_, keep_awake) => self.set_keep_awake(keep_awake),
 
             WakeEvent::Frame(_, mut request) => {
                 let rt = self.app.rt_mut();
@@ -117,7 +120,9 @@ impl Host {
             WakeEvent::ResizeSync(_) => {}
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             WakeEvent::MaterialPolicyChanged => {}
-            WakeEvent::Reopen | WakeEvent::Turn | WakeEvent::Quit(_) | WakeEvent::QuitRequest | WakeEvent::FileDrop | WakeEvent::LayerPending | WakeEvent::AppColorScheme | WakeEvent::DisplaysChanged | WakeEvent::Power(_) => {}
+            #[cfg(all(debug_assertions, not(target_os = "android")))]
+            WakeEvent::SaveDevState(_) | WakeEvent::SaveDevStateAndExit => {}
+            WakeEvent::Reopen | WakeEvent::Turn | WakeEvent::Quit(_) | WakeEvent::QuitRequest | WakeEvent::FileDrop | WakeEvent::LayerPending | WakeEvent::SessionLock | WakeEvent::AppColorScheme | WakeEvent::DisplaysChanged | WakeEvent::Power(_) => {}
         }
     }
 }

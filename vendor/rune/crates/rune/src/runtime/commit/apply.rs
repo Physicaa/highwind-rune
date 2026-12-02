@@ -60,7 +60,7 @@ impl RuntimeCore {
             });
         }
         for v in self.commit.virtuals.values_mut() {
-            v.shown = v.keys[v.range.clone()].iter().cloned().collect();
+            v.shown = v.mounted_indices().map(|i| v.keys[i].clone()).collect();
             v.mounted = v.indexed.then(|| crate::el::virtual_list::Mounted::of(v));
         }
         self.commit.virtual_items.commit_staged();
@@ -240,9 +240,8 @@ impl RuntimeCore {
             } else {
                 None
             };
-            if let Some(v) = parent_virtual {
-                scene_rect.y -= v.before;
-            }
+            let (has_parent_virtual, parent_uses_growth) = (parent_virtual.is_some(), parent_virtual.is_none_or(crate::el::virtual_list::VirtualList::uses_growth_rows));
+            if let Some(v) = parent_virtual && v.uses_growth_rows() { scene_rect.y -= v.before; }
             if !live_by_id.is_empty() && let Some(&row) = live_by_id.get(&id) { live_row = Some((i, row)); }
             let shift = live_row.and_then(|(_, row)| row.shift);
             let riding = live_row.is_some_and(|(_, row)| row.ink && row.shift.is_some()) && !nodes[i].instant_changes;
@@ -267,7 +266,7 @@ impl RuntimeCore {
             // Text leads its background so theme crossfades never dip through zero contrast; a
             // colour change asked to land at once lands at once on text too.
             let spring_tc = if spring_c == Spring::NONE { spring_c } else { Spring::new((spring_c.duration * 0.5).max(0.1), spring_c.bounce) };
-            let row_like = nodes[i].in_row == RowLayout::Snaps || nodes[i].parent.is_some_and(|p| nodes[p].growth.is_some());
+            let row_like = nodes[i].in_row == RowLayout::Snaps || nodes[i].parent.is_some_and(|p| nodes[p].growth.is_some()) || has_parent_virtual;
             // An `El::instant_changes` element lands its changes, and those of what it holds;
             // its own entrance and exit, and colours, stay with the commit, as do the entrances of
             // an `El::animated_changes` subtree inside it. `El::enter_in_instant` lets a new
@@ -357,7 +356,8 @@ impl RuntimeCore {
                         None => self.scene.clear_transition_motion(id),
                     }
                 }
-                let stack_row = nodes[i].parent.is_some_and(|p| nodes[p].growth.is_some()) || is_virtual
+                let stack_row = (nodes[i].parent.is_some_and(|p| nodes[p].growth.is_some()) && parent_uses_growth)
+                    || (is_virtual && self.commit.virtuals.get(&nodes[i].path).is_none_or(crate::el::virtual_list::VirtualList::uses_growth_rows))
                     || (nodes[i].in_row == RowLayout::Horizontal && (self.tree.aspect_snap.is_empty() || !self.tree.aspect_snap.contains(&id)));
                 // A window's own resize step moves content at rest with the window; motion
                 // already running retargets on its spring.
@@ -461,10 +461,22 @@ impl RuntimeCore {
                     // Springing to a new place, it slides from where it was drawn: a flight
                     // under it, headed for its target, lands or re-aims.
                     let was = self.scene.store().target(id, prop::FRAME).or_else(|| self.scene.get(id, prop::FRAME));
+                    // An anchored overlay's drawn (x, y) comes from its anchor in `anchored_inh_at`,
+                    // never from `prop::FRAME`. When size (w, h) is unchanged and not already
+                    // animating, land immediately so a commit after scroll neither starts a phantom
+                    // frame spring (marking descendants `ANCESTOR_ANIMATED`) nor sets `slid[i]`.
+                    let frame_anim = if nodes[i].above.is_some()
+                        && !self.scene.store().is_animating(id, prop::FRAME)
+                        && was.is_some_and(|r| r.w == scene_rect.w && r.h == scene_rect.h)
+                    {
+                        LayoutAnim::INSTANT
+                    } else {
+                        layout_anim
+                    };
                     let ry = if fit_ride != 0.0 && (i == 0 || rides_i) { fit_ride } else { 0.0 };
                     if was.is_some_and(|r| {
-                        (layout_anim.x != Anim::INSTANT && r.x != scene_rect.x)
-                            || (layout_anim.y != Anim::INSTANT && if ry == 0.0 {
+                        (frame_anim.x != Anim::INSTANT && r.x != scene_rect.x)
+                            || (frame_anim.y != Anim::INSTANT && if ry == 0.0 {
                                 r.y != scene_rect.y
                             } else {
                                 ((r.y + r.h * ry) - (scene_rect.y + scene_rect.h * ry)).abs() > 1e-4
@@ -477,7 +489,7 @@ impl RuntimeCore {
                         if parent_dh.is_empty() { parent_dh.resize(nodes.len(), 0.0); }
                         parent_dh[i] = scene_rect.h - prev.h;
                     }
-                    self.scene.set_frame(id, scene_rect, layout_anim);
+                    self.scene.set_frame(id, scene_rect, frame_anim);
                 }
                 let quiet = (lands && !riding) || out_of_sight;
                 let joins = live_row.is_some_and(|(_, row)| row.joins) && !nodes[i].instant_changes;

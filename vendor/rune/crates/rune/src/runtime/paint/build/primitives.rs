@@ -44,7 +44,9 @@ pub(super) struct NodePaint<'a> {
     pub(super) skip_paint: bool,
     pub(super) loop_vis: bool,
     pub(super) gliding: bool,
+    pub(super) un_snapped_offset: bool,
     pub(super) turn_index: u32,
+    pub(super) direct_shape_turn: Option<(f32, [f32; 2])>,
     pub(super) caret: Option<[f32; 4]>,
     pub(super) video_clock: crate::video::Clock,
     pub(super) sel_ranges: &'a [(usize, usize, usize)],
@@ -61,7 +63,7 @@ impl RuntimeCore {
             radii, w, h, sc, o, effective_opacity, base_opacity, draw, m, clip, fade, fade_origin,
             vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion,
             snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
-            loop_vis, gliding, turn_index, caret, video_clock, sel_ranges, mark_ranges,
+            loop_vis, gliding, un_snapped_offset, turn_index, direct_shape_turn, caret, video_clock, sel_ranges, mark_ranges,
             video_signature, glyph_count,
         } = node;
         let turned = turn_index != 0;
@@ -199,8 +201,12 @@ impl RuntimeCore {
             k_px, scale: s, opacity: o, srgb, clip, fade, hole: native_material.or(wayland_blur_hole).or(windows_blur_hole).or(blur_hole).or(dim_hole), opaque,
         };
         for (k, sh) in n.vis.shadows.iter().chain(stuck_shadows.1).enumerate() {
-            let c = if k >= n.vis.shadows.len() { sh.color.alpha(sh.color.a * stuck_shadows.0) }
+            let mut c = if k >= n.vis.shadows.len() { sh.color.alpha(sh.color.a * stuck_shadows.0) }
                 else if k < P_SHADOWS.len() { self.color(n.id, P_SHADOWS[k], sh.color) } else { sh.color };
+            if k < n.vis.shadows.len() {
+                let la = self.shadow_loop_alpha(n.id, k);
+                if la != 1.0 { c = c.alpha(c.a * la); }
+            }
             if c.a <= 0.0 || sh.inset || (focus_flat && k < n.vis.shadows.len()) {
                 continue;
             }
@@ -452,8 +458,12 @@ impl RuntimeCore {
                 if !sh.inset || (focus_flat && k < n.vis.shadows.len()) {
                     continue;
                 }
-                let c = if k >= n.vis.shadows.len() { sh.color.alpha(sh.color.a * stuck_shadows.0) }
+                let mut c = if k >= n.vis.shadows.len() { sh.color.alpha(sh.color.a * stuck_shadows.0) }
                     else if k < P_SHADOWS.len() { self.color(n.id, P_SHADOWS[k], sh.color) } else { sh.color };
+                if k < n.vis.shadows.len() {
+                    let la = self.shadow_loop_alpha(n.id, k);
+                    if la != 1.0 { c = c.alpha(c.a * la); }
+                }
                 if c.a <= 0.0 {
                     continue;
                 }
@@ -525,10 +535,10 @@ impl RuntimeCore {
                 r_exact,
                 // Its exact resting place against its snapped one, inside its containment's
                 // own rounding (`LeafBox::exact_off`).
-                // Under an offset (`El::offset`, a translation as CSS transforms are) it moves
-                // with its box, as it did before this: a glide toward a moving offset keeps
-                // the text on its card, and lands as a card that never moved draws.
-                exact_off: if pinh.snap_shifted() || n.vis.offset != [0.0; 2] { [0.0; 2] } else {
+                // Under an un-snapped offset (press offset, or offset in a scaled/rotated/opted-out
+                // subtree), zero `exact_off` so text moves with its box. Unscaled pixel-snapped
+                // `El::offset` targets sit on whole device pixels, keeping `exact_off` invariant.
+                exact_off: if pinh.snap_shifted() || un_snapped_offset { [0.0; 2] } else {
                     let o = snap_rest.map_or([0.0; 2], |p| p.exact_off(pcold.snap_steady.map(|v| v * s)));
                     let c = pcold.snap_contain.map(|v| v * s);
                     [o[0] + (c[0] + 0.5).floor() - c[0], o[1] + (c[1] + 0.5).floor() - c[1]]
@@ -536,6 +546,7 @@ impl RuntimeCore {
                 raw_size: [raw_edges[2] - raw_edges[0], raw_edges[3] - raw_edges[1]],
                 origin_pt,
                 shape_size,
+                direct_turn: direct_shape_turn,
                 rigid: [pinh.rigid[0] * s, pinh.rigid[1] * s + pcold.snap_phase],
                 snaps,
                 radii,

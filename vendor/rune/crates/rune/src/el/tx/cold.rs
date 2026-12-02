@@ -1,9 +1,33 @@
 //! [`TxCold`]: the requests few handlers make, kept out of `Tx` until one is asked for so
 //! a handler's `Tx` stays small and allocates nothing for them.
 
-use crate::el::{ClipboardRead, CopyImageCallback, PickRead};
+use std::cell::Cell;
+use std::rc::Rc;
 
-use super::{FocusAsk, FullScreenRequest, SelectRequest, Shell};
+use crate::el::{ClipboardFormatRead, ClipboardFormatsRead, ClipboardRead, CopyImageCallback, PickRead, PrimarySelectionRead};
+
+use super::{FocusAsk, FullScreenRequest, SelectRequest, Shell, SubtreeCaptureRequest};
+
+/// Type-erased `SharedWindowSpec<S>` + `WindowHandle` queued by `Tx::open_shared_window`.
+#[derive(Clone)]
+pub(crate) struct SharedWindowRequest(Rc<Cell<Option<Box<dyn std::any::Any>>>>);
+
+impl SharedWindowRequest {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn new<S: 'static>(spec: crate::SharedWindowSpec<S>, handle: crate::WindowHandle) -> Self {
+        Self(Rc::new(Cell::new(Some(Box::new((spec, handle))))))
+    }
+
+    pub(crate) fn take(&self) -> Option<Box<dyn std::any::Any>> {
+        self.0.take()
+    }
+}
+
+impl std::fmt::Debug for SharedWindowRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedWindowRequest")
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TraceCalls {
@@ -44,6 +68,10 @@ pub(crate) struct TxCold {
     pub(crate) srgb_blend: Option<bool>,
     /// `Tx::set_font_smoothing`.
     pub(crate) font_smoothing: Option<crate::text::FontSmoothing>,
+    /// `Tx::set_wheel_glide`.
+    pub(crate) wheel_glide: Option<bool>,
+    /// `Tx::set_wheel_curve`.
+    pub(crate) wheel_curve: Option<crate::WheelCurve>,
     /// `Tx::set_drop_operation`: `Some(op)` overrides the hovered target's drop operation.
     pub(crate) drop_op_set: Option<Option<crate::DragOperation>>,
     /// `Tx::set_drop_description`: `Some(desc)` overrides the hovered target's drop description.
@@ -56,7 +84,14 @@ pub(crate) struct TxCold {
     /// `Tx::offer_primary_selection`.
     pub(crate) primary_selection: Option<crate::clipboard::tx::PrimaryProvider>,
     pub(crate) clipboard_reads: Vec<ClipboardRead>,
+    pub(crate) primary_selection_reads: Vec<PrimarySelectionRead>,
+    pub(crate) clipboard_formats_reads: Vec<ClipboardFormatsRead>,
+    pub(crate) clipboard_format_reads: Vec<(String, ClipboardFormatRead)>,
+    pub(crate) primary_format_reads: Vec<(String, ClipboardFormatRead)>,
+    pub(crate) frame_captures: Vec<crate::frame::capture::CaptureRequest>,
     pub(crate) pick_reads: Vec<PickRead>,
+    /// `Tx::capture_subtree`: isolated subtree pixel captures to run after the next painted frame.
+    pub(crate) subtree_captures: Vec<SubtreeCaptureRequest>,
     pub(crate) clear_secret: bool,
     /// `Tx::request_urgent_frame`: arms one-shot urgent frame admission on macOS.
     pub(crate) urgent_frame: bool,
@@ -82,6 +117,8 @@ pub(crate) struct TxCold {
     pub(crate) window_size_limits: Option<crate::window::spec::WindowSizeLimits>,
     /// `Tx::set_window_aspect_ratio`: `Some(Some((w, h)))` sets, `Some(None)` clears.
     pub(crate) window_aspect_ratio: Option<Option<(f32, f32)>>,
+    /// `Tx::set_keep_awake`: requests keeping the display awake while this window is shown.
+    pub(crate) keep_awake: Option<bool>,
 
     /// `Tx::set_represented_file`: `Some(Some(path))` sets, `Some(None)` clears.
     pub(crate) represented_file: Option<Option<std::path::PathBuf>>,
@@ -114,10 +151,16 @@ pub(crate) struct TxCold {
     pub(crate) font_families: Option<(String, String)>,
     /// `Tx::set_emoji_family`: `Some(Some(name))` sets, `Some(None)` clears to system fallback.
     pub(crate) emoji_family: Option<Option<String>>,
+    /// `Tx::set_script_fallback`: pending `(script, Option<family>)` updates in order.
+    pub(crate) script_fallback_updates: Vec<(crate::ScriptTag, Option<String>)>,
+    /// `Tx::set_script_fallbacks`: full replacement of the per-script fallback map.
+    pub(crate) script_fallbacks: Option<crate::text::ScriptFallbackMap>,
     /// `Tx::add_font`: new font bytes were registered during this handler.
     pub(crate) fonts_added: bool,
     /// `Tx::cancel_pointer`.
     pub(crate) cancel_pointer: bool,
+    /// `Tx::recover_panic`: clears this window's panic-recovery fallback state.
+    pub(crate) recover_panic: bool,
     /// `Tx::focus` and `Tx::return_focus`: the key, whether its ring shows, and which asked.
     pub(crate) focus_to: Option<(String, bool, FocusAsk)>,
     /// `Tx::select_text`, `Tx::select_all_text` and `Tx::clear_text_selection`; the last wins.
@@ -129,6 +172,8 @@ pub(crate) struct TxCold {
     pub(crate) playground: Vec<crate::playground::Request>,
     /// `Tx::invalidate_memos_by_prefix`.
     pub(crate) evict_memos: Vec<String>,
+    /// Secondary windows sharing this runtime's `S` queued by [`Tx::open_shared_window`].
+    pub(crate) shared_windows: Vec<SharedWindowRequest>,
 }
 
 impl TxCold {
@@ -177,12 +222,20 @@ impl TxCold {
         self.unclipped_flights |= one.unclipped_flights;
         self.srgb_blend = one.srgb_blend.or(self.srgb_blend);
         self.font_smoothing = one.font_smoothing.or(self.font_smoothing);
+        self.wheel_glide = one.wheel_glide.or(self.wheel_glide);
+        self.wheel_curve = one.wheel_curve.or(self.wheel_curve);
         for (stack, ink) in one.live_growth { self.grow_live(stack, ink); }
         self.tail_rooms.extend(one.tail_rooms);
         self.pick_reads.extend(one.pick_reads);
+        self.subtree_captures.extend(one.subtree_captures);
         self.paste |= one.paste;
         if one.primary_selection.is_some() { self.primary_selection = one.primary_selection; }
         self.clipboard_reads.extend(one.clipboard_reads);
+        self.primary_selection_reads.extend(one.primary_selection_reads);
+        self.clipboard_formats_reads.extend(one.clipboard_formats_reads);
+        self.clipboard_format_reads.extend(one.clipboard_format_reads);
+        self.primary_format_reads.extend(one.primary_format_reads);
+        self.frame_captures.extend(one.frame_captures);
         if let Some(one) = one.trace {
             let trace = self.trace.get_or_insert_with(Default::default);
             trace.events.extend(one.events);
@@ -212,6 +265,7 @@ impl TxCold {
         self.clear_secret |= one.clear_secret;
         self.superseded_copy_images.extend(one.superseded_copy_images);
         if one.copy.is_some() {
+            if let Some(old_copy) = self.copy.take() { old_copy.fire_lost(); }
             if let Some(old) = self.copy_image_callback.take() { self.superseded_copy_images.push(old); }
             self.copy = one.copy;
             self.copy_image_callback = one.copy_image_callback;
@@ -228,6 +282,7 @@ impl TxCold {
         if one.resize_anchor.is_some() { self.resize_anchor = one.resize_anchor; }
         if one.window_size_limits.is_some() { self.window_size_limits = one.window_size_limits; }
         if one.window_aspect_ratio.is_some() { self.window_aspect_ratio = one.window_aspect_ratio; }
+        if one.keep_awake.is_some() { self.keep_awake = one.keep_awake; }
 
         if one.represented_file.is_some() { self.represented_file = one.represented_file; }
         if one.document_edited.is_some() { self.document_edited = one.document_edited; }
@@ -240,12 +295,19 @@ impl TxCold {
         self.fonts_added |= one.fonts_added;
         if one.font_families.is_some() { self.font_families = one.font_families; }
         if one.emoji_family.is_some() { self.emoji_family = one.emoji_family; }
+        if one.script_fallbacks.is_some() {
+            self.script_fallbacks = one.script_fallbacks;
+            self.script_fallback_updates.clear();
+        }
+        self.script_fallback_updates.extend(one.script_fallback_updates);
         if one.rewind.is_some() { self.rewind = one.rewind; }
         self.cancel_pointer |= one.cancel_pointer;
+        self.recover_panic |= one.recover_panic;
         if one.focus_to.is_some() { self.focus_to = one.focus_to; }
         if one.select.is_some() {
             self.select = one.select;
             self.select_from_change = one.select_from_change;
         }
+        self.shared_windows.extend(one.shared_windows);
     }
 }

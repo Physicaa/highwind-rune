@@ -16,7 +16,7 @@ impl OverlayFrame<'_> {
             return false;
         };
         let ok = crate::window::reblend_core(&live.surface, gpu, &mut live.config, renderer, &mut live.alpha, self.app.rt_mut());
-        live.damage.reset();
+        live.reset_damage();
         #[cfg(target_os = "windows")]
         live.slot.reconfigured(ok);
         #[cfg(target_os = "macos")]
@@ -88,18 +88,30 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
             }
             return Gate::Skip;
         }
-        for input in changes.input { overlay.core.surface_input(overlay.app, input); }
+        for input in changes.input {
+            if overlay.core.surface.live().is_none() { break; }
+            overlay.core.surface_input(overlay.app, input);
+        }
+        if overlay.core.surface.live().is_none() { return Gate::Skip; }
         if let Some((w, h)) = changes.size {
-            let scale = changes.scale.map_or_else(|| layer_resize_scale(overlay.app.rt()), |s| s as f32);
+            let layer_scale = changes.scale.unwrap_or_else(|| {
+                match overlay.core.surface.live().map(|l| &l.backing) {
+                    Some(Backing::Layer(layer)) => layer.current_scale(),
+                    _ => crate::platform::layer_shell_machine::scale::SurfaceScale::from_monitor(
+                        f64::from(layer_resize_scale(overlay.app.rt())),
+                        false,
+                    ),
+                }
+            });
             let live_px = overlay.core.surface.live().map(|l| (l.config.width, l.config.height));
             let max_dim = crate::window::max_surface_dim(overlay.core.gpu.as_deref());
-            if let Some(configured) = super::sizing::apply_wayland_configure(
+            if let Some(configured) = super::sizing::apply_wayland_configure_with_scale(
                 &mut overlay.core.wayland_resize,
                 (w, h),
                 overlay.core.at.size,
                 overlay.app.rt().window_viewport(),
                 live_px,
-                scale,
+                layer_scale,
                 max_dim,
             ) {
                 overlay.core.at.size = configured.size;
@@ -113,9 +125,11 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
             }
         }
         if let Some(scale) = changes.scale {
-            if let Some(Live { backing: Backing::Layer(layer), .. }) = overlay.core.surface.live_mut() { layer.set_buffer_scale(scale); }
+            if let Some(Live { backing: Backing::Layer(layer), .. }) = overlay.core.surface.live_mut() {
+                layer.apply_scale_and_size(overlay.core.at.size, scale);
+            }
             if let Some(gpu) = overlay.core.gpu.clone() {
-                overlay.core.rescale(overlay.app, &gpu, scale as f32);
+                overlay.core.rescale(overlay.app, &gpu, scale.as_f32());
             }
         }
         if overlay.core.surface.live().is_some_and(|l| l.scale == 0.0) && let Some(gpu) = overlay.core.gpu.clone() {
@@ -126,7 +140,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     overlay.core.poll_wayland_backdrop(overlay.app.rt_mut());
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(x11)]
     if let Some(Live { backing: Backing::Xwayland(surface), .. }) = overlay.core.surface.live_mut() {
         let input = surface.dispatch();
         for input in input { overlay.core.surface_input(overlay.app, input); }
@@ -319,6 +333,12 @@ fn acquire(overlay: &mut OverlayFrame<'_>) -> Acquire<wgpu::SurfaceTexture> {
     let (Some(live), Some(gpu)) = (overlay.core.surface.live(), overlay.core.gpu.as_ref()) else {
         return Acquire::Missed(crate::window::Missed::Unconfigured);
     };
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if let Backing::Layer(layer) = &live.backing
+        && !layer.can_present()
+    {
+        return Acquire::Missed(crate::window::Missed::Unconfigured);
+    }
     if !overlay.prewarm
         && let Some(window) = live.backing.window()
     {

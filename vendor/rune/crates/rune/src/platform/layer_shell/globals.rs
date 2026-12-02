@@ -13,27 +13,18 @@
 //! `PendingActivationToken`, and overlay holders on that display and tearing them down cleanly
 //! once the last holder drops.
 
-use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use wayland_backend::client::{Backend, WaylandError};
-use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::wl_compositor::WlCompositor;
-use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_region::WlRegion;
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum};
-use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::{
-    self, ExtBackgroundEffectManagerV1,
-};
+use wayland_client::{Connection, Dispatch, Proxy};
+use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1;
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
-use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
-use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
@@ -42,256 +33,22 @@ use winit::raw_window_handle::WaylandDisplayHandle;
 use super::super::layer_shell_machine::connection;
 use super::super::layer_shell_machine::globals_pool::{DisplayPool, DrainTracker};
 use super::dead::{classify_turn_error, format_wayland_error};
-use super::State;
-use crate::platform::wayland::backdrop::policy::{
-    CompositorProtocol, choose_protocol, ext_capabilities_has_blur,
-};
+use crate::platform::wayland::backdrop::policy::{CompositorProtocol, choose_protocol};
 use crate::platform::wayland::drop::watch::destroy_globals;
+
+mod protocols;
+mod state;
+
+pub(super) use state::{OutsidePixelSource, OutputGlobal, ReleasedOutputs};
+use state::{
+    GlobalsInner, GlobalsState, destroy_shell, drain_queue, release_output,
+    release_pointer_gestures, release_shm,
+};
 
 static POOL: OnceLock<DisplayPool<SharedGlobals>> = OnceLock::new();
 
 fn pool() -> &'static DisplayPool<SharedGlobals> {
     POOL.get_or_init(DisplayPool::new)
-}
-
-const MAX_RELEASED_OUTPUTS: usize = 16;
-
-/// Bounded `(wl_output protocol_id, global_name)` history for outputs released on `GlobalRemove`
-/// while a peer surface's queue still holds `wl_surface.enter` / `wl_surface.leave`.
-#[derive(Default)]
-pub(super) struct ReleasedOutputs(Mutex<VecDeque<(u32, u32)>>);
-
-impl ReleasedOutputs {
-    fn note(&self, proto_id: u32, name: u32) {
-        let mut ring = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        ring.retain(|&(id, _)| id != proto_id);
-        if ring.len() >= MAX_RELEASED_OUTPUTS {
-            ring.pop_front();
-        }
-        ring.push_back((proto_id, name));
-    }
-
-    pub(super) fn lookup(&self, proto_id: u32) -> Option<u32> {
-        let ring = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        ring.iter().rev().find_map(|&(id, name)| (id == proto_id).then_some(name))
-    }
-}
-
-/// User data tag on `WlOutput` proxies bound by `SharedGlobals` so any `LayerSurface` can
-/// identify an output's registry global name from `wl_surface.enter` / `wl_surface.leave`
-/// without locking `SharedGlobals` or colliding with winit's own `WlOutput` proxies.
-pub(super) struct OutputGlobal(pub(super) u32);
-
-#[derive(Default)]
-struct GlobalsState {
-    outputs: HashMap<u32, WlOutput>,
-    /// Current `wl_output.mode` refresh rate in millihertz per bound `wl_output` global name.
-    output_refresh_mhz: HashMap<u32, u32>,
-    released_outputs: Arc<ReleasedOutputs>,
-    /// Set once a surface created with no explicit output asks to follow `wl_surface.enter` /
-    /// `wl_surface.leave`, so hot-plugged `wl_output` globals are bound automatically.
-    bind_all_outputs: bool,
-    shell: Option<(u32, ZwlrLayerShellV1)>,
-    cursor_shapes: Option<(u32, WpCursorShapeManagerV1)>,
-    idle_inhibit_manager: Option<(u32, ZwpIdleInhibitManagerV1)>,
-    text_input_manager: Option<(u32, ZwpTextInputManagerV3)>,
-    activation: Option<(u32, XdgActivationV1)>,
-    blur_initialized: bool,
-    ext_blur: Option<(u32, ExtBackgroundEffectManagerV1)>,
-    ext_blur_capable: bool,
-    kde_blur: Option<(u32, OrgKdeKwinBlurManager)>,
-    blur_capability_gen: u64,
-}
-
-impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
-    fn event(
-        state: &mut Self,
-        registry: &WlRegistry,
-        event: wl_registry::Event,
-        _: &GlobalListContents,
-        conn: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        match event {
-            wl_registry::Event::Global { name, interface, version }
-                if interface == "wl_output" && state.bind_all_outputs =>
-            {
-                state.outputs.entry(name).or_insert_with(|| {
-                    registry.bind::<WlOutput, _, _>(name, version.min(4), qh, OutputGlobal(name))
-                });
-            }
-            wl_registry::Event::GlobalRemove { name } => {
-                state.output_refresh_mhz.remove(&name);
-                if let Some(output) = state.outputs.remove(&name) {
-                    state.released_outputs.note(output.id().protocol_id(), name);
-                    release_output(conn, output);
-                }
-                if state.shell.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, shell)) = state.shell.take()
-                {
-                    destroy_shell(conn, shell);
-                }
-                if state.cursor_shapes.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, shapes)) = state.cursor_shapes.take()
-                {
-                    shapes.destroy();
-                }
-                if state.idle_inhibit_manager.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, mgr)) = state.idle_inhibit_manager.take()
-                {
-                    mgr.destroy();
-                }
-                if state.text_input_manager.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, tim)) = state.text_input_manager.take()
-                {
-                    tim.destroy();
-                }
-                if state.activation.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, act)) = state.activation.take()
-                {
-                    act.destroy();
-                }
-                if state.ext_blur.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, ext)) = state.ext_blur.take()
-                {
-                    ext.destroy();
-                    if state.ext_blur_capable {
-                        state.ext_blur_capable = false;
-                        state.blur_capability_gen = state.blur_capability_gen.wrapping_add(1);
-                    }
-                }
-                if state.kde_blur.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, kde)) = state.kde_blur.take()
-                {
-                    conn.backend().destroy_object(&kde.id()).ok();
-                    state.blur_capability_gen = state.blur_capability_gen.wrapping_add(1);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<WlCompositor, ()> for GlobalsState {
-    fn event(_: &mut Self, _: &WlCompositor, _: <WlCompositor as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<WlRegion, ()> for GlobalsState {
-    fn event(_: &mut Self, _: &WlRegion, _: <WlRegion as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<ZwlrLayerShellV1, ()> for GlobalsState {
-    fn event(_: &mut Self, _: &ZwlrLayerShellV1, _: <ZwlrLayerShellV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<WpCursorShapeManagerV1, ()> for GlobalsState {
-    fn event(_: &mut Self, _: &WpCursorShapeManagerV1, _: <WpCursorShapeManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<ZwpIdleInhibitManagerV1, ()> for GlobalsState {
-    fn event(_: &mut Self, _: &ZwpIdleInhibitManagerV1, _: <ZwpIdleInhibitManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<ZwpTextInputManagerV3, ()> for GlobalsState {
-    fn event(_: &mut Self, _: &ZwpTextInputManagerV3, _: <ZwpTextInputManagerV3 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<XdgActivationV1, ()> for GlobalsState {
-    fn event(_: &mut Self, _: &XdgActivationV1, _: <XdgActivationV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<ExtBackgroundEffectManagerV1, ()> for GlobalsState {
-    fn event(
-        state: &mut Self,
-        _: &ExtBackgroundEffectManagerV1,
-        event: ext_background_effect_manager_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let ext_background_effect_manager_v1::Event::Capabilities { flags } = event {
-            let raw_bits = match flags {
-                WEnum::Value(caps) => caps.bits(),
-                WEnum::Unknown(raw) => raw,
-            };
-            let next = ext_capabilities_has_blur(raw_bits);
-            if state.ext_blur_capable != next {
-                state.ext_blur_capable = next;
-                state.blur_capability_gen = state.blur_capability_gen.wrapping_add(1);
-            }
-        }
-    }
-}
-
-impl Dispatch<ExtBackgroundEffectSurfaceV1, ()> for GlobalsState {
-    fn event(_: &mut Self, _: &ExtBackgroundEffectSurfaceV1, _: <ExtBackgroundEffectSurfaceV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<OrgKdeKwinBlurManager, ()> for GlobalsState {
-    fn event(_: &mut Self, _: &OrgKdeKwinBlurManager, _: <OrgKdeKwinBlurManager as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<OrgKdeKwinBlur, ()> for GlobalsState {
-    fn event(_: &mut Self, _: &OrgKdeKwinBlur, _: <OrgKdeKwinBlur as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<WlOutput, OutputGlobal> for GlobalsState {
-    fn event(
-        state: &mut Self,
-        _: &WlOutput,
-        event: wl_output::Event,
-        &OutputGlobal(name): &OutputGlobal,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let wl_output::Event::Mode { flags, refresh, .. } = event {
-            let is_current = match flags {
-                WEnum::Value(bits) => bits.contains(wl_output::Mode::Current),
-                WEnum::Unknown(raw) => (raw & wl_output::Mode::Current.bits()) != 0,
-            };
-            if is_current && refresh > 0 {
-                state.output_refresh_mhz.insert(name, refresh as u32);
-            }
-        }
-    }
-}
-
-fn release_output(conn: &Connection, output: WlOutput) {
-    if output.version() >= 3 {
-        output.release();
-    } else {
-        conn.backend().destroy_object(&output.id()).ok();
-    }
-}
-
-fn destroy_shell(conn: &Connection, shell: ZwlrLayerShellV1) {
-    if shell.version() >= 3 {
-        shell.destroy();
-    } else {
-        conn.backend().destroy_object(&shell.id()).ok();
-    }
-}
-
-struct DrainResult {
-    any: bool,
-    fatal: bool,
-}
-
-fn drain_queue(queue: &mut EventQueue<GlobalsState>, state: &mut GlobalsState) -> DrainResult {
-    let mut any = false;
-    loop {
-        match queue.dispatch_pending(state) {
-            Ok(0) => return DrainResult { any, fatal: false },
-            Ok(_) | Err(DispatchError::BadMessage { .. }) => any = true,
-            Err(_) => return DrainResult { any, fatal: true },
-        }
-    }
-}
-
-struct GlobalsInner {
-    globals: Option<GlobalList>,
-    queue: EventQueue<GlobalsState>,
-    state: GlobalsState,
 }
 
 /// Shared per-display Wayland registry, `wl_compositor`, optional layer-shell and blur
@@ -305,6 +62,7 @@ pub(crate) struct SharedGlobals {
     globals_dirty: AtomicBool,
     fatal: AtomicBool,
     released_outputs: Arc<ReleasedOutputs>,
+    session_lock: Arc<crate::platform::session_lock::SharedSessionLock>,
     inner: Mutex<GlobalsInner>,
 }
 
@@ -382,8 +140,10 @@ impl SharedGlobals {
             return None;
         };
         let released_outputs = Arc::new(ReleasedOutputs::default());
+        let session_lock = Arc::new(crate::platform::session_lock::SharedSessionLock::default());
         let state = GlobalsState {
             released_outputs: released_outputs.clone(),
+            session_lock: session_lock.clone(),
             ..GlobalsState::default()
         };
         Some(Self {
@@ -394,6 +154,7 @@ impl SharedGlobals {
             globals_dirty: AtomicBool::new(true),
             fatal: AtomicBool::new(false),
             released_outputs,
+            session_lock,
             inner: Mutex::new(GlobalsInner {
                 globals: Some(globals),
                 queue,
@@ -434,11 +195,29 @@ impl SharedGlobals {
         })
     }
 
-    pub(super) fn inner_drain_gen(&self) -> u64 {
+    pub(crate) fn session_lock(&self) -> &Arc<crate::platform::session_lock::SharedSessionLock> {
+        &self.session_lock
+    }
+
+    pub(crate) fn has_session_lock_manager(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.drain_globals_queue(&mut inner);
+        inner.globals.as_ref().is_some_and(|globals| {
+            globals.contents().with_list(|list| {
+                list.iter().any(|g| g.interface == "ext_session_lock_manager_v1" && g.version >= 1)
+            })
+        })
+    }
+
+    pub(crate) fn session_lock_manager(&self) -> Option<ExtSessionLockManagerV1> {
+        self.bind_singleton("ext_session_lock_manager_v1", 1, |s| &mut s.session_lock_manager)
+    }
+
+    pub(crate) fn inner_drain_gen(&self) -> u64 {
         self.drain_tracker.generation()
     }
 
-    pub(super) fn has_pending_events(&self, seen_gen: u64, c_queue_pending: bool) -> bool {
+    pub(crate) fn has_pending_events(&self, seen_gen: u64, c_queue_pending: bool) -> bool {
         self.drain_tracker.has_pending(seen_gen, c_queue_pending)
     }
 
@@ -472,7 +251,7 @@ impl SharedGlobals {
     /// `EventQueue`s and bumps the drain generation without running `GlobalsState` destructors
     /// yet, so a surface's own `wl_surface.enter` / `wl_surface.leave` events from the same read
     /// dispatch while bound `WlOutput` `ObjectData` is still live.
-    pub(super) fn move_inner_queue(&self) -> Result<usize, WaylandError> {
+    pub(crate) fn move_inner_queue(&self) -> Result<usize, WaylandError> {
         let moved = self.conn.backend().dispatch_inner_queue()?;
         if moved > 0 {
             self.globals_dirty.store(true, Ordering::Release);
@@ -495,7 +274,7 @@ impl SharedGlobals {
     /// Drains any pending registry, `wl_output`, or blur-capability events on the shared globals
     /// queue and flushes any binds or releases they queued. Fast-paths with one atomic load when
     /// no inner-queue events have moved since the last globals drain.
-    pub(super) fn flush_globals_queue(&self) {
+    pub(crate) fn flush_globals_queue(&self) {
         if !self.globals_dirty.load(Ordering::Acquire) {
             return;
         }
@@ -673,162 +452,6 @@ impl SharedGlobals {
             self.mark_blur_dead(&mut inner.state);
         }
     }
-
-    /// Returns the shared `wp_cursor_shape_manager_v1`, binding it at most once while advertised.
-    pub(super) fn cursor_shape_manager(&self) -> Option<WpCursorShapeManagerV1> {
-        self.bind_singleton("wp_cursor_shape_manager_v1", 1, |s| &mut s.cursor_shapes)
-    }
-
-    /// True while `zwp_idle_inhibit_manager_v1` (version >= 1) is advertised in the shared
-    /// registry. Reads the registry without binding the manager.
-    pub(super) fn has_idle_inhibit_manager(&self) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.drain_globals_queue(&mut inner);
-        inner.globals.as_ref().is_some_and(|globals| {
-            globals.contents().with_list(|list| {
-                list.iter().any(|g| g.interface == "zwp_idle_inhibit_manager_v1" && g.version >= 1)
-            })
-        })
-    }
-
-    /// Returns the shared `zwp_idle_inhibit_manager_v1`, binding it at most once while advertised.
-    pub(super) fn idle_inhibit_manager(&self) -> Option<ZwpIdleInhibitManagerV1> {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.drain_globals_queue(&mut inner);
-        if let Some((_, manager)) = &inner.state.idle_inhibit_manager {
-            return Some(manager.clone());
-        }
-        let globals = inner.globals.as_ref()?;
-        let found = globals.contents().with_list(|list| {
-            list.iter()
-                .find(|g| g.interface == "zwp_idle_inhibit_manager_v1" && g.version >= 1)
-                .map(|g| (g.name, g.version.min(1)))
-        })?;
-        let bound = globals
-            .registry()
-            .bind::<ZwpIdleInhibitManagerV1, _, _>(found.0, found.1, &inner.queue.handle(), ());
-        inner.state.idle_inhibit_manager = Some((found.0, bound.clone()));
-        Some(bound)
-    }
-
-    /// Returns the shared `zwp_text_input_manager_v3`, binding it at most once while advertised.
-    pub(super) fn text_input_manager(&self) -> Option<ZwpTextInputManagerV3> {
-        self.bind_singleton("zwp_text_input_manager_v3", 1, |s| &mut s.text_input_manager)
-    }
-
-    /// Returns the shared `xdg_activation_v1`, binding it at most once while advertised.
-    pub(super) fn activation(&self) -> Option<XdgActivationV1> {
-        self.bind_singleton("xdg_activation_v1", 1, |s| &mut s.activation)
-    }
-
-    /// Returns the shared `wl_output` proxy for global name `id`, binding it at most once while
-    /// advertised and returning `None` if the output was removed.
-    pub(super) fn output(&self, id: u32) -> Option<WlOutput> {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.drain_globals_queue(&mut inner);
-        let version = inner.globals.as_ref()?.contents().with_list(|list| {
-            list.iter()
-                .find(|g| g.name == id && g.interface == "wl_output")
-                .map(|g| g.version.min(4))
-        });
-        let Some(version) = version else {
-            if let Some(stale) = inner.state.outputs.remove(&id) {
-                inner.state.released_outputs.note(stale.id().protocol_id(), id);
-                release_output(&self.conn, stale);
-                inner.queue.flush().ok();
-            }
-            return None;
-        };
-        if let Some(existing) = inner.state.outputs.get(&id) {
-            return Some(existing.clone());
-        }
-        let globals = inner.globals.as_ref()?;
-        let bound = globals
-            .registry()
-            .bind::<WlOutput, _, _>(id, version, &inner.queue.handle(), OutputGlobal(id));
-        inner.state.outputs.insert(id, bound.clone());
-        Some(bound)
-    }
-
-    /// Binds every currently advertised `wl_output` global (and any announced later) so surfaces
-    /// created without an explicit output can identify outputs from `wl_surface.enter` / `leave`.
-    pub(super) fn bind_all_outputs(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let inner = &mut *guard;
-        self.drain_globals_queue(inner);
-        inner.state.bind_all_outputs = true;
-        let Some(globals) = inner.globals.as_ref() else { return };
-        let missing: Vec<(u32, u32)> = globals.contents().with_list(|list| {
-            list.iter()
-                .filter(|g| g.interface == "wl_output" && !inner.state.outputs.contains_key(&g.name))
-                .map(|g| (g.name, g.version.min(4)))
-                .collect()
-        });
-        let qh = inner.queue.handle();
-        let mut bound_any = false;
-        for (name, version) in missing {
-            let bound = globals.registry().bind::<WlOutput, _, _>(name, version, &qh, OutputGlobal(name));
-            inner.state.outputs.insert(name, bound);
-            bound_any = true;
-        }
-        if bound_any {
-            inner.queue.flush().ok();
-        }
-    }
-
-    /// Binds a per-surface `wl_seat` on the caller's `EventQueue` (released on surface drop).
-    pub(super) fn bind_seat(&self, qh: &QueueHandle<State>) -> Option<WlSeat> {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.drain_globals_queue(&mut inner);
-        let globals = inner.globals.as_ref()?;
-        globals.contents().with_list(|list| {
-            list.iter()
-                .find(|g| g.interface == "wl_seat")
-                .map(|g| globals.registry().bind::<WlSeat, _, _>(g.name, g.version.min(8), qh, ()))
-        })
-    }
-
-    #[cfg(test)]
-    pub(super) fn registry_id(&self) -> wayland_backend::client::ObjectId {
-        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.globals.as_ref().expect("live globals").registry().id()
-    }
-
-    #[cfg(test)]
-    pub(super) fn registry_object_data(&self) -> Option<std::sync::Weak<dyn wayland_backend::client::ObjectData>> {
-        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.globals.as_ref()?.registry().object_data().map(Arc::downgrade)
-    }
-
-    #[cfg(test)]
-    pub(super) fn optional_object_data(&self) -> Vec<(&'static str, std::sync::Weak<dyn wayland_backend::client::ObjectData>)> {
-        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut out = Vec::new();
-        if let Some((_, p)) = &inner.state.cursor_shapes && let Some(d) = p.object_data() {
-            out.push(("cursor_shape_manager", Arc::downgrade(d)));
-        }
-        if let Some((_, p)) = &inner.state.idle_inhibit_manager && let Some(d) = p.object_data() {
-            out.push(("idle_inhibit_manager", Arc::downgrade(d)));
-        }
-        if let Some((_, p)) = &inner.state.text_input_manager && let Some(d) = p.object_data() {
-            out.push(("text_input_manager", Arc::downgrade(d)));
-        }
-        if let Some((_, p)) = &inner.state.activation && let Some(d) = p.object_data() {
-            out.push(("xdg_activation", Arc::downgrade(d)));
-        }
-        if let Some((_, p)) = &inner.state.ext_blur && let Some(d) = p.object_data() {
-            out.push(("ext_background_effect_manager_v1", Arc::downgrade(d)));
-        }
-        if let Some((_, p)) = &inner.state.kde_blur && let Some(d) = p.object_data() {
-            out.push(("org_kde_kwin_blur_manager", Arc::downgrade(d)));
-        }
-        for output in inner.state.outputs.values() {
-            if let Some(d) = output.object_data() {
-                out.push(("wl_output", Arc::downgrade(d)));
-            }
-        }
-        out
-    }
 }
 
 impl Drop for SharedGlobals {
@@ -850,11 +473,29 @@ impl Drop for SharedGlobals {
         if let Some((_, shapes)) = inner.state.cursor_shapes.take() {
             shapes.destroy();
         }
+        if let Some((_, pg)) = inner.state.pointer_gestures.take() {
+            release_pointer_gestures(&self.conn, pg);
+        }
+        if let Some((_, mgr)) = inner.state.fractional_scale_manager.take() {
+            mgr.destroy();
+        }
+        if let Some((_, vp)) = inner.state.viewporter.take() {
+            vp.destroy();
+        }
+        if let Some((_, mgr)) = inner.state.single_pixel_buffer_manager.take() {
+            mgr.destroy();
+        }
+        if let Some((_, shm)) = inner.state.shm.take() {
+            release_shm(&self.conn, shm);
+        }
         if let Some((_, mgr)) = inner.state.idle_inhibit_manager.take() {
             mgr.destroy();
         }
         if let Some((_, act)) = inner.state.activation.take() {
             act.destroy();
+        }
+        if let Some((_, mgr)) = inner.state.session_lock_manager.take() {
+            mgr.destroy();
         }
         for (_, output) in inner.state.outputs.drain() {
             release_output(&self.conn, output);

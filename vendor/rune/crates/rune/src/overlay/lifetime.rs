@@ -30,11 +30,14 @@ pub(super) enum WaylandOutputTarget {
 /// Resolves a Wayland display target against the currently connected monitors. A targeted display
 /// (`DisplayTarget::Id` or `DisplayTarget::Native(NativeDisplayId::Wayland(_))`) that is no longer
 /// connected returns `WaylandOutputTarget::Gone` instead of falling back to `Any`.
+/// `DisplayTarget::UnderPointer` uses `under_pointer` (tracked pointer output -> focused window
+/// output -> primary) when connected, else `Any`.
 #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 pub(super) fn resolve_wayland_output(
     target: &DisplayTarget,
     find_id: impl FnOnce(&crate::DisplayId) -> Option<u32>,
-    has_wayland_id: impl FnOnce(u32) -> bool,
+    has_wayland_id: impl Fn(u32) -> bool,
+    under_pointer: Option<u32>,
 ) -> WaylandOutputTarget {
     match target {
         DisplayTarget::Id(id) => match find_id(id) {
@@ -48,9 +51,11 @@ pub(super) fn resolve_wayland_output(
                 WaylandOutputTarget::Gone
             }
         }
-        DisplayTarget::Primary | DisplayTarget::UnderPointer | DisplayTarget::Native(_) => {
-            WaylandOutputTarget::Any
-        }
+        DisplayTarget::UnderPointer => match under_pointer {
+            Some(id) if has_wayland_id(id) => WaylandOutputTarget::Output(id),
+            _ => WaylandOutputTarget::Any,
+        },
+        DisplayTarget::Primary | DisplayTarget::Native(_) => WaylandOutputTarget::Any,
     }
 }
 
@@ -85,9 +90,7 @@ impl OverlayCore {
         self.refresh_preferences_for_show(app.rt_mut());
         if !self.presence.fading() { self.fit_for_show_in(app, Some(event_loop)); }
         #[cfg(target_os = "windows")]
-        if self.uses_cpu_layered(app) && self.show_cpu(app, event_loop, fade) {
-            return;
-        }
+        if self.wayland_surface != crate::WaylandSurface::SessionLock && self.uses_cpu_layered(app) && self.show_cpu(app, event_loop, fade) { return; }
         // Shown again mid fade-out: the window is still up with current pixels, and its motion
         // carries on rather than settling.
         let fading = self.presence.fading();
@@ -109,6 +112,8 @@ impl OverlayCore {
             self.carry_out(app, effects);
             self.after_hidden_shown(app);
             self.publish_screen_transform(app.rt());
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            self.sync_layer_outside();
             self.hidden_pace.reset();
             self.backoff_step(crate::window::BackoffEvent::Revealed);
             if !self.retained() { self.dirty = true; }
@@ -139,7 +144,7 @@ impl OverlayCore {
                 frame::record_presented(false);
             }
         }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if matches!(self.surface.live().map(|l| &l.backing), Some(Backing::Xwayland(_))) {
             if was_live && size == self.at.size {
                 self.place_xwayland(app, Some(event_loop));
@@ -151,6 +156,8 @@ impl OverlayCore {
         }
         let effects = self.presence.step(presence::Event::Show, self.release);
         self.carry_out(app, effects);
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.sync_layer_outside();
         self.after_hidden_shown(app);
         self.publish_screen_transform(app.rt());
         self.hidden_pace.reset();
@@ -174,18 +181,19 @@ impl OverlayCore {
     /// wait for the show.
     pub(super) fn prepare(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop, showing: bool) {
         if self.poll_terminal_gpu_loss(app) { return; }
+        if self.surface.live().is_some() || self.has_pending_layer() { return; }
+        let wayland = crate::window::is_wayland(event_loop);
+        if self.wayland_surface == crate::WaylandSurface::SessionLock && !wayland { self.fail(app, "session lock overlays require Wayland".into()); return; }
         #[cfg(target_os = "windows")]
         if self.uses_cpu_layered(app) {
             self.prepare_cpu(app, event_loop, showing);
             return;
         }
-        if self.surface.live().is_some() || self.has_pending_layer() { return; }
         let surface = showing || !self.defers_gpu();
-        let wayland = crate::window::is_wayland(event_loop);
         // Only an X11 window waits parked for its surface. A Wayland overlay's window is its
         // surface, and a Windows or macOS one that gives its GPU back is made for each show
         // (`park`): both wait.
-        let parks = cfg!(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))) && !wayland;
+        let parks = cfg!(x11) && !wayland;
         if !surface && !parks { return; }
         self.fit_for_show_in(app, Some(event_loop));
         self.resolve_size(event_loop);
@@ -200,6 +208,8 @@ impl OverlayCore {
                     self.finish_prepare(app, showing, PrepareOutcome::OutputGone);
                     return;
                 }
+                super::layer_configure::StartLayer::Failed(reason) => { self.fail(app, reason.into()); return; }
+                super::layer_configure::StartLayer::Fallback if self.wayland_surface == crate::WaylandSurface::SessionLock => { self.fail(app, "session lock surface is unavailable".into()); return; }
                 super::layer_configure::StartLayer::Fallback => {}
             }
         }
@@ -340,7 +350,7 @@ impl OverlayCore {
     // hidden publications reach that first visible frame, without waking hidden hosts.
     pub(super) fn resume_live(&mut self, app: &mut dyn OverlayApp) {
         app.set_live_visible(true);
-        if app.rt().live_pending() { self.dirty = true; }
+        if app.rt().live_pending() || app.rt().text.async_fallbacks_ready() { self.dirty = true; }
     }
 
     pub(super) fn settle_before_reveal(&mut self, rt: &mut RuntimeCore) {
@@ -417,7 +427,7 @@ impl OverlayCore {
     fn stop_drawing(&mut self, app: &mut dyn OverlayApp) {
         if let Some(live) = self.surface.live_mut() {
             live.presented_once = false;
-            live.damage.reset();
+            live.reset_damage();
             #[cfg(target_os = "macos")]
             if let Some(pacing) = &mut live.pacing { pacing.stop(); }
         }
@@ -490,6 +500,7 @@ impl OverlayCore {
         self.drop_injected_pointers();
         self.publish_screen_transform(app.rt());
         app.popup_cancel(&mut self.popup);
+        app.driver(|rt, app| rt.cancel_frame_captures(app, crate::CaptureError::WindowClosed));
         app.rt_mut().cancel_pointer();
         self.apply_cursor(app.rt());
         self.hidden_input(app);
@@ -521,7 +532,7 @@ impl OverlayCore {
                     crate::platform::ime::cancel(window);
                     window.set_ime_allowed(false);
                 }
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                #[cfg(x11)]
                 if let Some(x11) = &self.x11 { x11.hide(); }
                 #[cfg(target_os = "windows")]
                 {
@@ -541,6 +552,7 @@ impl OverlayCore {
                 // Wayland can't hide a toplevel: it goes with the hide, as a layer surface does.
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                 if super::toplevel::is_toplevel(window) {
+                    crate::platform::wayland::pointer::clear_window_focus(window);
                     self.surface.take_live();
                     let rt = app.rt_mut();
                     rt.clear_wayland_backdrop();
@@ -549,14 +561,21 @@ impl OverlayCore {
                 }
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            Backing::Layer(_) | Backing::Xwayland(_) => {
-                let is_layer = matches!(live.backing, Backing::Layer(_));
+            Backing::Layer(_) => {
                 self.wayland_resize.step(super::sizing::WaylandResizeEvent::Reset);
                 self.surface.take_live();
                 let rt = app.rt_mut();
                 rt.clear_wayland_backdrop();
                 self.drop_hidden_images(app);
-                surface_destroyed = is_layer;
+                surface_destroyed = true;
+            }
+            #[cfg(x11)]
+            Backing::Xwayland(_) => {
+                self.wayland_resize.step(super::sizing::WaylandResizeEvent::Reset);
+                self.surface.take_live();
+                let rt = app.rt_mut();
+                rt.clear_wayland_backdrop();
+                self.drop_hidden_images(app);
             }
         }
         surface_destroyed
@@ -595,7 +614,7 @@ impl OverlayCore {
         if let Some(p) = position(event_loop, self.at, &self.options) {
             attrs = attrs.with_position(p);
         }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         {
             use winit::platform::x11::{WindowAttributesExtX11, WindowType};
             attrs = attrs.with_override_redirect(true).with_x11_window_type(vec![WindowType::Notification]);
@@ -655,7 +674,7 @@ impl OverlayCore {
         #[cfg(not(target_os = "macos"))]
         {
             window.set_cursor_hittest(self.options.input.resolved(self.interactive) == OverlayInput::All).ok();
-            #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+            #[cfg(x11)]
             {
                 let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
                 self.x11 = crate::platform::x11::overlay::InputWindow::new(&window, wake, self.options.input.resolved(self.interactive), self.options.follow_pointer, self.options.keys);

@@ -11,6 +11,16 @@ use crate::el::{Outline, RadialGradient, Shadow};
 use crate::shape::Shape;
 use crate::text::Icon;
 
+/// Paint-time pixel-snapping containment mode (`El::paint_contained` / `El::paint_contained_self`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PaintContain {
+    /// Snap children against an explicit window-point origin (`El::paint_contained`).
+    Origin([f32; 2]),
+    /// Snap this element and its subtree rigidly against its own window-point origin
+    /// (`El::paint_contained_self`).
+    SelfOrigin,
+}
+
 /// Paint-time [`Shape`] builder (`El::shape_with`, `canvas_with`), cached per `(size, scale)`
 /// so scrolling or unrelated repaints do not re-invoke the closure while size and scale hold.
 pub(crate) struct ShapeBuilder {
@@ -82,6 +92,10 @@ pub struct VisualCold {
     pub(crate) icon_one_color: bool,
     /// Per-element SVG `stroke-width` multiplier (`El::icon_stroke_scale`); default `1.0`.
     pub(crate) icon_stroke_scale: f32,
+    /// Per-element animated SVG icon sampling rate (`El::icon_anim_fps`); default `30.0` Hz.
+    pub(crate) icon_anim_rate: crate::AnimRate,
+    /// Per-element animated SVG icon playback control (`El::icon_playback`); default `AUTO`.
+    pub(crate) icon_playback: crate::AnimPlayback,
     /// Vertical linear gradient (top, bottom) painted over the fill, under hover/press overlays.
     pub gradient: Option<Box<[Color; 2]>>,
     /// Radial or angled linear gradient painted over the fill, under hover/press overlays.
@@ -112,6 +126,8 @@ pub struct VisualCold {
     pub(crate) image_menu: Option<Rc<crate::ImageMenu>>,
     /// An effect slot (`El::effect`).
     pub(crate) effect: Option<crate::el::effect::EffectSlot>,
+    /// A custom per-element WGSL fragment shader (`El::shader`).
+    pub(crate) shader: Option<Rc<crate::el::ElementShader>>,
     /// Backdrop blur standard deviation in points (`El::backdrop_blur`); 0 is off.
     pub(crate) backdrop_blur: f32,
     /// The hover track's enter and exit curves (default: snappy spring both ways).
@@ -179,8 +195,16 @@ pub struct VisualCold {
     pub(crate) hover_border: Option<Color>,
     /// `El::press_border`: replacement border colour while pressed.
     pub(crate) press_border: Option<Color>,
-    /// `El::paint_contained`: the origin (window points) its children snap against.
-    pub(crate) paint_contain: Option<[f32; 2]>,
+    /// `El::brightness`: sRGB brightness multiplier for this element and its subtree (default `1.0`).
+    pub(crate) brightness: f32,
+    /// `El::hover_brightness`: target brightness multiplier while hovered.
+    pub(crate) hover_brightness: Option<f32>,
+    /// `El::press_brightness`: target brightness multiplier while pressed.
+    pub(crate) press_brightness: Option<f32>,
+    /// `El::brightness_motion`: curve override for `El::brightness` changes.
+    pub(crate) brightness_motion: Option<Box<Anim>>,
+    /// `El::paint_contained` / `El::paint_contained_self`: pixel-snapping containment mode.
+    pub(crate) paint_contain: Option<PaintContain>,
     /// `El::motion_snaps`: while it moves, it and its subtree snap every frame.
     pub(crate) motion_snaps: bool,
     /// `El::hairline`: scales its thin axis by half around its midpoint at paint time, matching
@@ -222,6 +246,8 @@ impl Empty for VisualCold {
         icon_inked: false,
         icon_one_color: false,
         icon_stroke_scale: 1.0,
+        icon_anim_rate: crate::AnimRate::ICON_DEFAULT,
+        icon_playback: crate::AnimPlayback::AUTO,
         gradient: None,
         radial: None,
         outline: None,
@@ -236,6 +262,7 @@ impl Empty for VisualCold {
         image_filter: crate::ImageFilter::Linear,
         image_menu: None,
         effect: None,
+        shader: None,
         backdrop_blur: 0.0,
         hover_motion: None,
         hover_motion_default: false,
@@ -268,6 +295,10 @@ impl Empty for VisualCold {
         press_fill: None,
         hover_border: None,
         press_border: None,
+        brightness: 1.0,
+        hover_brightness: None,
+        press_brightness: None,
+        brightness_motion: None,
         paint_contain: None,
         motion_snaps: false,
         hairline: false,
@@ -475,18 +506,19 @@ impl VisualFlags {
 }
 
 impl Visual {
-    /// Whether hover on this element paints a fill or border state of its own
-    /// (`El::hover`, `El::hover_fill`, or `El::hover_border`).
+    /// Whether hover on this element paints a fill, border or brightness state of its own
+    /// (`El::hover`, `El::hover_fill`, `El::hover_border`, or `El::hover_brightness`).
     #[inline]
     pub(crate) fn tracks_hover_paint(&self) -> bool {
         self.hover().a > 0.0
-            || self.cold.get().is_some_and(|c| c.hover_fill.is_some() || c.hover_border.is_some())
+            || self.cold.get().is_some_and(|c| c.hover_fill.is_some() || c.hover_border.is_some() || c.hover_brightness.is_some())
     }
 
-    /// Whether a press on it shows (`El::press`, `El::press_color`, `El::press_fill`, or `El::press_border`).
+    /// Whether a press on it shows (`El::press`, `El::press_color`, `El::press_fill`,
+    /// `El::press_border`, or `El::press_brightness`).
     #[inline]
     pub(crate) fn tracks_press(&self) -> bool {
         self.press().a > 0.0
-            || self.cold.get().is_some_and(|c| c.press_color.is_some() || c.press_fill.is_some() || c.press_border.is_some())
+            || self.cold.get().is_some_and(|c| c.press_color.is_some() || c.press_fill.is_some() || c.press_border.is_some() || c.press_brightness.is_some())
     }
 }

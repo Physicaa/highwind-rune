@@ -47,6 +47,8 @@ mod backdrop;
 mod chrome;
 mod color_scheme;
 mod cpu_first;
+#[cfg(all(any(debug_assertions, test), not(target_arch = "wasm32"), not(target_os = "android")))]
+pub(crate) mod dev_state;
 pub(crate) mod display_queue;
 pub(crate) mod displays;
 #[cfg(not(target_arch = "wasm32"))]
@@ -74,6 +76,8 @@ mod resize_sync;
 pub(crate) mod present;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod retire;
+#[cfg(not(target_arch = "wasm32"))]
+mod session_lock;
 pub mod spec;
 mod startup;
 mod state;
@@ -109,6 +113,7 @@ pub(crate) use keyboard_dispatch::step_immediate_input_core;
 pub use pointer_dispatch::PointerDispatch;
 pub use resize_sync::ResizeSync;
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(unused_imports))]
 pub use event_loop::run;
 #[cfg(test)]
 pub(crate) use event_loop::finish_run;
@@ -143,7 +148,7 @@ pub(crate) use surface::{
     timer_deadline_core, timer_wants_frame_core,
 };
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(target_os = "macos", allow(unused_imports))]
+#[cfg_attr(any(target_os = "macos", target_os = "ios", target_os = "android"), allow(unused_imports))]
 pub(crate) use surface::{pacing_for_present_mode, poll_pace};
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub(crate) use surface::surface_config;
@@ -217,7 +222,7 @@ pub(in crate::window) use startup::Factory;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) use startup::{Windows, start_all};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use startup::{Start, start};
+pub(crate) use startup::{Start, start, start_shared};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use wake::AnyHost;
 pub(crate) use wake::{WakeEvent, WakeGate};

@@ -18,6 +18,7 @@ mod composite;
 pub(crate) mod displays;
 #[cfg(test)]
 mod fit_anchor_tests;
+mod shared;
 #[cfg(test)]
 mod tests;
 mod window;
@@ -180,9 +181,20 @@ impl Desk {
     /// Hosts any windows queued through `rune::open_window`, rejecting empty or already-open
     /// keys just like windowed mode. Updates `selected` when a newly opened window matches
     /// `--window KEY`.
+    fn has_pending_opens(&self) -> bool {
+        crate::windows::has_opened()
+            || self.members.iter().any(|m| !m.finished() && m.has_pending_shared_windows())
+    }
+
     fn drain_opened(&mut self, args: &Args, desktop: &VirtualDesktop, selected: &mut Option<usize>, startup: bool) {
-        while crate::windows::has_opened() {
-            let specs = crate::windows::flatten(crate::windows::take_opened());
+        while self.has_pending_opens() {
+            let mut raw = crate::windows::take_opened();
+            for m in &mut self.members {
+                if !m.finished() && m.has_pending_shared_windows() {
+                    raw.extend(m.take_pending_shared_windows());
+                }
+            }
+            let specs = crate::windows::flatten(raw);
             if specs.is_empty() { break; }
             for spec in specs {
                 if spec.key().is_empty() {
@@ -227,7 +239,7 @@ impl Desk {
                 i += 1;
             }
             self.settle_key();
-            if !crate::windows::has_opened() && !self.members.iter().any(|m| m.pending()) { return; }
+            if !self.has_pending_opens() && !self.members.iter().any(|m| m.pending()) { return; }
         }
         eprintln!("rune: windows still made requests of each other after {PASSES} passes at t = {t:.3}; the rest wait a frame");
     }
@@ -413,13 +425,27 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     let t0 = crate::time::now();
     let features = desk.members.iter().fold(wgpu::Features::empty(), |f, m| f | m.features());
     let need_overlay = args.keys.is_some() || args.pointer;
-    let (gpu, overlay_renderer) = Gpu::for_headless_setup(features, |gpu| {
-        let mut renderer = Renderer::try_new_classified(&gpu.device, OFFSCREEN_FORMAT_LINEAR)
-            .map_err(crate::render::SurfaceSetupError::from_shader)?;
-        renderer.set_srgb_blend(false);
-        Ok(need_overlay.then_some(renderer))
-    })
-    .map_err(|e| e.message)?;
+    let initial_gpu = selected.and_then(|i| desk.members[i].take_initial_gpu())
+        .or_else(|| desk.members.iter_mut().find_map(|m| m.take_initial_gpu()));
+    let (gpu, overlay_renderer) = match initial_gpu {
+        Some(gpu) => {
+            if gpu.is_lost() {
+                return Err("the provided GPU device was lost before virtual desktop rendering started".into());
+            }
+            let mut renderer = Renderer::try_new_classified(&gpu.device, OFFSCREEN_FORMAT_LINEAR).map_err(|e| e.message)?;
+            renderer.set_srgb_blend(false);
+            (gpu, need_overlay.then_some(renderer))
+        }
+        None => {
+            let (gpu, overlay_renderer) = Gpu::for_headless_setup(features, |gpu| {
+                let mut renderer = Renderer::try_new_classified(&gpu.device, OFFSCREEN_FORMAT_LINEAR)
+                    .map_err(crate::render::SurfaceSetupError::from_shader)?;
+                renderer.set_srgb_blend(false);
+                Ok(need_overlay.then_some(renderer))
+            }).map_err(|e| e.message)?;
+            (Arc::new(gpu), overlay_renderer)
+        }
+    };
     let max = gpu.device.limits().max_texture_dimension_2d;
     let (wp, hp) = pixels(size, scale, max).unwrap_or_else(|| die(&format!(
         "--desktop: the output, {}x{} points at --scale {scale}, must be 1 to {max} pixels a side", size.0, size.1)));
@@ -554,7 +580,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                     desk.members[i].resolve_file_dialog_files(Some(paths.clone())).unwrap_or_else(|e| die(&format!("script file dialog: {e}")));
                 }
                 // While another app is active, as after a click on the backdrop, keys go to it.
-                Kind::Key(..) | Kind::KeyUp(_) | Kind::Physical(_) | Kind::PhysicalKey(..) | Kind::Paste(_) | Kind::Ime(_) | Kind::PointerMotion(..) => {
+                Kind::Key(..) | Kind::KeyUp(_) | Kind::Physical(_) | Kind::PhysicalKey(..) | Kind::Paste(_) | Kind::Ime(_) | Kind::PointerMotion(..) | Kind::FocusKey { .. } => {
                     if let Some(i) = desk.focus.focused() { desk.members[i].input(&e.kind, (x, y)); }
                 }
                 Kind::Files(step) => desk.file_input(step, (x, y)),
@@ -638,6 +664,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
             let ort = ov.frame(real_t, step, app_dark);
             if !ort.instances.is_empty() {
                 ui.set_fade_stops(ort.fade_stops());
+                ui.set_element_shaders(ort.element_shaders());
                 ui.prepare_ui(&gpu.device, &gpu.queue, &mut ort.text.atlas, &ort.instances, (wp, hp));
                 ui.draw_over(&mut enc, &target.view);
             }

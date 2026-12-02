@@ -97,6 +97,39 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Registers a per-script fallback font family (or comma-separated CSS family list) for ISO
+    /// 15924 `script` (such as `*b"Hebr"`, `*b"Arab"`, `*b"Deva"`, `*b"Hani"`, `*b"Grek"`, or
+    /// `*b"Zmth"`).
+    ///
+    /// Registered script fallback families are tried **after** a run's own families and **before**
+    /// monospace-script, symbol, math, and OS system fallbacks, so Latin/body text stays on the
+    /// primary font. Repeated calls for the same script append deduplicated families in order.
+    pub fn script_fallback(mut self, script: impl Into<crate::ScriptTag>, family: impl AsRef<str>) -> Self {
+        let key = script.into().as_bytes();
+        let names = crate::text::parse_script_families(family.as_ref());
+        if !names.is_empty() {
+            let slot = self.runtime.script_fallbacks.entry(key).or_default();
+            for name in names {
+                if !slot.contains(&name) {
+                    slot.push(name);
+                }
+            }
+        }
+        self
+    }
+
+    /// Registers multiple `(script, family)` fallback entries (see [`Self::script_fallback`]).
+    pub fn script_fallbacks<T, F>(mut self, entries: impl IntoIterator<Item = (T, F)>) -> Self
+    where
+        T: Into<crate::ScriptTag>,
+        F: AsRef<str>,
+    {
+        for (script, family) in entries {
+            self = self.script_fallback(script, family);
+        }
+        self
+    }
+
     /// Configure this window's frame. Overlays retain their own native behaviour.
     pub fn chrome(mut self, chrome: crate::Chrome) -> Self {
         self.chrome = chrome;
@@ -215,7 +248,10 @@ impl<S: 'static> App<S> {
 
     /// Send modifier keys pressed and released on their own (`Key::Modifier`, with the side)
     /// to `on_key` and the focused input's key handler, for hold-to-talk on Fn or Right Option,
-    /// or a Shift tap. Off by default, since handlers written without it may act on any key.
+    /// or a Shift or Alt tap. [`Tx::key_inferred`](crate::Tx::key_inferred) marks releases
+    /// inferred from a modifier-state change or focus loss rather than a physical key-up, so
+    /// tap handlers can ignore them. Off by default, since handlers written without it may act
+    /// on any key.
     pub fn modifier_keys(mut self) -> Self {
         self.runtime.modifier_keys = true;
         self
@@ -293,6 +329,8 @@ impl<S: 'static> App<S> {
         self.window_options = options.options; self.placement.override_from_options(&self.window_options);
         self.macos_window = options.native;
         self.windows_window = options.windows;
+        if let Some(edges) = options.resize_edges { self.resize_edges = edges; }
+        self.transient.merge_from(options.transient);
         self
     }
 
@@ -334,6 +372,29 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn exclude_from_capture(mut self, exclude: bool) -> Self {
         self.exclude_from_capture = Some(exclude);
+        self
+    }
+
+    /// Requests that the platform keep the display awake while this window is shown (default
+    /// `false`). Toggle at runtime with [`Tx::set_keep_awake`](crate::Tx::set_keep_awake) or
+    /// [`WindowHandle::set_keep_awake`](crate::WindowHandle::set_keep_awake).
+    ///
+    /// Held while the window is shown and released cleanly on disable, hide, close, or drop:
+    /// macOS uses `IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep)`,
+    /// Windows uses refcounted `SetThreadExecutionState`, Linux Wayland binds
+    /// `zwp_idle_inhibit_manager_v1` on the window's `wl_surface`, Linux X11 uses D-Bus
+    /// `org.freedesktop.ScreenSaver` when `dbus` is enabled, and web uses the Screen Wake Lock
+    /// API (`navigator.wakeLock`). Fails soft if the platform manager is unavailable.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Wall", (1280.0, 720.0), || (), |_, _| el()))
+    ///     .keep_awake(true)
+    ///     .run();
+    /// ```
+    pub fn keep_awake(mut self, keep_awake: bool) -> Self {
+        self.keep_awake = keep_awake;
         self
     }
 
@@ -644,6 +705,19 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Render on an app-owned [`Gpu`](crate::Gpu) (built via [`Gpu::try_from_wgpu`](crate::Gpu::try_from_wgpu))
+    /// instead of opening a new wgpu device, so textures rendered by the app can be drawn live in
+    /// a [`Compositor`](crate::Compositor) without CPU copies.
+    ///
+    /// Skips CPU-first startup and prewarmed-device takeover for this window. When opening a
+    /// native or web surface, Rune verifies `adapter.is_surface_supported(&surface)` and returns a
+    /// clear startup error if the provided adapter cannot present to that surface. Also applies to
+    /// headless runs (`--snap`, `--tree`, `--script`, `--desktop`).
+    pub fn with_gpu(mut self, gpu: crate::render::Gpu) -> Self {
+        self.gpu = Some(gpu);
+        self
+    }
+
     /// Draw every frame of the app's window (and headless renders) through `compositor`
     /// instead of Rune's default pass (see `compose`).
     pub fn compositor(mut self, compositor: impl crate::compose::Compositor<S>) -> Self {
@@ -673,6 +747,26 @@ impl<S: 'static> App<S> {
         }
         self.playground = Some(playground);
         self.attach_playground = Some(crate::playground::attach::<S>);
+        self
+    }
+
+    /// Controls whether [`crate::single_instance`] claims the app's id on the Linux session D-Bus
+    /// and serves `org.freedesktop.Application` (default `true`).
+    ///
+    /// Set this to `false` when the app registers its own session-bus name or additional D-Bus
+    /// interfaces (such as `org.freedesktop.FileManager1` or `org.gtk.Application`) so Rune does
+    /// not claim the bus name first. Socket-based single-instance locking and argument handoff
+    /// ([`App::on_open_args`], [`App::on_open_url`], [`App::on_open_files`], [`App::on_reopen`])
+    /// remain active either way. No-op outside Linux with the `dbus` feature enabled.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// let spec = AppSpec::new("Files", (720.0, 480.0), || (), |_, _| el());
+    /// let _app = App::new(spec).single_instance_dbus(false);
+    /// ```
+    pub fn single_instance_dbus(mut self, enabled: bool) -> Self {
+        self.single_instance_dbus = enabled;
         self
     }
 }

@@ -51,6 +51,7 @@ impl OverlayCore {
                 let mhz = match backing {
                     Backing::Window(w) => crate::window::poll_pace::window_refresh_mhz(w),
                     Backing::Layer(layer) => layer.refresh_rate_millihertz(),
+                    #[cfg(x11)]
                     Backing::Xwayland(_) => None,
                 };
                 crate::window::poll_pace::monitor_grid(mhz, previous, polled)
@@ -145,6 +146,7 @@ impl OverlayCore {
             rt.frame.set_record_events(false);
         }
         self.clipboard.connect(wake.clone());
+        self.frame_capture.connect(wake.clone());
         self.popup.connect(wake.clone());
         self.gpu_pool = gpu;
         {
@@ -192,6 +194,7 @@ impl OverlayCore {
         self.cancel_after_hidden(app);
         self.drop_injected_pointers();
         app.popup_cancel(&mut self.popup);
+        app.driver(|rt, app| rt.cancel_frame_captures(app, crate::CaptureError::WindowClosed));
         self.hide(app);
         self.release();
         self.set_availability(Availability::Unavailable);
@@ -415,7 +418,7 @@ impl AnyHost for OverlayHost {
             core.sync_live_origin(app.rt_mut());
         }
         if !core.presence.shown() { return; }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. })
             && let Some(x11) = &core.x11 { x11.update_geometry(); }
         #[cfg(target_os = "windows")]
@@ -423,7 +426,7 @@ impl AnyHost for OverlayHost {
             && let Some(native) = &core.native { native.update_geometry(); }
         // A click gives an overlay that may take keys the focus, as it does the macOS panel; the
         // window manager gives an override-redirect window none.
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if let WindowEvent::MouseInput { state: winit::event::ElementState::Pressed, .. } = event
             && !core.pointer_owner.captured_by_injected()
             && let Some(x11) = &core.x11 { x11.request_keys(); }
@@ -497,7 +500,17 @@ impl AnyHost for OverlayHost {
                 core.dirty = true;
                 core.release_frame_hold();
             }
+            WindowEvent::CursorEntered { .. } if input_enabled => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if let Some(window) = core.live_window() {
+                    crate::platform::wayland::pointer::note_window_enter(window);
+                }
+            }
             WindowEvent::CursorMoved { position, .. } if input_enabled => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if let Some(window) = core.live_window() {
+                    crate::platform::wayland::pointer::note_window_motion(window, position.x, position.y);
+                }
                 let input_scale = app.rt().input_scale();
                 let (x, y) = (position.x as f32 / input_scale, position.y as f32 / input_scale);
                 #[cfg(target_os = "macos")]
@@ -529,6 +542,12 @@ impl AnyHost for OverlayHost {
                 }
             }
             WindowEvent::Touch(touch) if input_enabled => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if matches!(touch.phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved)
+                    && let Some(window) = core.live_window()
+                {
+                    crate::platform::wayland::pointer::note_window_motion(window, touch.location.x, touch.location.y);
+                }
                 let is_edge = matches!(
                     touch.phase,
                     winit::event::TouchPhase::Started
@@ -551,7 +570,13 @@ impl AnyHost for OverlayHost {
                     core.release_frame_hold();
                 }
             }
-            WindowEvent::Focused(_) => {
+            WindowEvent::Focused(focused) => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if let Some(window) = core.live_window() {
+                    crate::platform::wayland::pointer::note_window_focus(window, focused);
+                }
+                #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+                let _ = focused;
                 host_events::refresh_focus_preferences(app.rt_mut(), None);
                 core.dirty = true;
                 core.release_frame_hold();
@@ -671,7 +696,7 @@ impl AnyHost for OverlayHost {
             core.poll_after_hidden(app);
             return core.a11y_turn(app.rt_mut()) || more;
         }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if let Some(live) = core.surface.live() && let Some(x11) = &core.x11 && let Some((point, desktop)) = x11.take_pointer(live.scale) {
             core.observe_pointer(app, point.0, point.1);
             core.follow_pointer(app, _event_loop, desktop);
@@ -742,10 +767,9 @@ impl AnyHost for OverlayHost {
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     fn primary_text_wanted(&mut self, source: u64) -> bool {
-        // Built as a clipboard reply is delivered: now when hidden, else on the next frame.
         #[cfg(target_os = "linux")]
         if self.app.rt_mut().primary_text_wanted(source) {
-            self.core.clipboard_due(self.app.as_mut());
+            self.core.primary_due(self.app.as_mut());
             return true;
         }
         #[cfg(not(target_os = "linux"))]
@@ -773,6 +797,9 @@ impl PendingOverlay for OverlayHost {
     fn inherit_wheel_glide(&mut self, on: bool) {
         OverlayHost::inherit_wheel_glide(self, on);
     }
+    fn inherit_wheel_curve(&mut self, curve: crate::WheelCurve) {
+        OverlayHost::inherit_wheel_curve(self, curve);
+    }
     fn inherit_wheel_line(&mut self, points: Option<f32>) {
         OverlayHost::inherit_wheel_line(self, points);
     }
@@ -789,6 +816,10 @@ impl PendingOverlay for OverlayHost {
     #[cfg(test)]
     fn wheel_glide(&self) -> bool {
         self.app.rt().wheel_glide()
+    }
+    #[cfg(test)]
+    fn wheel_curve(&self) -> crate::WheelCurve {
+        self.app.rt().wheel_curve()
     }
     #[cfg(test)]
     fn wheel_line(&self) -> Option<f32> {

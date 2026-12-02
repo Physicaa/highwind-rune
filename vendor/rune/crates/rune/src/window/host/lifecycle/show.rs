@@ -106,6 +106,7 @@ impl Host {
                     self.life.show();
                     self.app.set_live_visible(live);
                     self.placement_watch.mark_dirty();
+                    self.sync_keep_awake();
                 }
                 RevealEffect::CancelTimerFrame => self.app.rt_mut().cancel_timer_frame(),
                 RevealEffect::Number => if let Some(w) = &self.win {
@@ -143,7 +144,9 @@ impl Host {
         if is_wayland(event_loop) {
             self.wayland_activate(token);
             return;
-        } else if let Some(token) = token.as_deref()
+        }
+        #[cfg(x11)]
+        if let Some(token) = token.as_deref()
             && let Some(w) = self.win.as_ref()
             && crate::platform::x11::activation::activate(&w.window, token)
         {

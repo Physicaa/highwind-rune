@@ -64,6 +64,12 @@ impl AnyHost for Host {
         false
     }
     fn finished(&self) -> bool { self.life.finished() }
+    #[cfg(all(debug_assertions, not(target_os = "android")))]
+    fn has_dev_state(&self) -> bool { self.app.has_dev_state() }
+    #[cfg(all(debug_assertions, not(target_os = "android")))]
+    fn save_dev_state(&mut self) -> Option<Vec<u8>> {
+        self.in_turn(|h| h.app.save_dev_state())
+    }
     fn has_pending_overlays(&self) -> bool { self.shared.has_overlays() }
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> {
         self.shared
@@ -71,6 +77,10 @@ impl AnyHost for Host {
             .into_iter()
             .filter_map(|build| build(&self.overlay_defaults))
             .collect()
+    }
+    fn has_pending_shared_windows(&self) -> bool { self.app.has_pending_shared_windows() }
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
+        self.app.take_pending_shared_windows()
     }
     fn has_shown(&self) -> bool { self.shown }
     fn take_startup_error(&mut self) -> Option<String> { self.startup_error.take() }
@@ -153,6 +163,7 @@ impl AnyHost for Host {
     }
     fn quit_hook(&mut self) { self.in_turn(Self::quit_hook_in_turn) }
     fn vanish(&mut self) {
+        self.idle_inhibit.release();
         if let Some(w) = self.shown_win() { w.hide(); }
     }
     fn release_window_hook(&mut self) { self.notify_window_released(); }
@@ -162,6 +173,7 @@ impl AnyHost for Host {
         // protocol order while leaving `self.gpu` and `self.app` untouched for fast exit.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
+            self.idle_inhibit.release();
             self.flush_wayland_external_links(None);
             self.notify_window_released();
             self.win = None;
@@ -195,6 +207,10 @@ impl AnyHost for Host {
         if !self.app.rt().wants_raw_pointer_motion() { return; }
         self.in_turn(|h| h.pointer_motion_in_turn(dx, dy));
     }
+    fn app_drag_outside_screen(&self, pos: winit::dpi::PhysicalPosition<f64>) -> Option<(i32, i32)> { self.host_app_drag_outside_screen(pos) }
+    fn app_drag_last_outside_screen(&self) -> Option<(i32, i32)> { self.host_app_drag_last_outside_screen() }
+    fn deliver_cross_window_app_drag(&mut self, sx: i32, sy: i32, release: bool) -> bool { self.host_deliver_cross_window_app_drag(sx, sy, release) }
+    fn wake_if_app_drag_pending(&mut self) { self.host_wake_if_app_drag_pending() }
 }
 
 /// Whether a host's turn is inside its app's turn scope now.
@@ -358,8 +374,10 @@ impl Host {
     }
 
     fn terminate_in_turn(&mut self) {
+        self.idle_inhibit.release();
         self.reset_frame_hold();
         self.shared.close_overlays();
+        self.app.close_shared_windows();
         // Once: a window that already closed ran its hook then.
         if !self.closes() { return; }
         self.life.finish();
@@ -568,8 +586,9 @@ impl Host {
             self.poll_wayland_activation(event_loop, crate::time::now());
         }
         self.drain_frame_presented();
-        // Another window switched the font families (`Tx::set_font_families`).
-        if self.app.rt_mut().follow_font_families() && let Some(w) = &mut self.win {
+        // Another window switched the font families (`Tx::set_font_families`) or mutated shared state.
+        if (self.app.rt_mut().follow_font_families() || self.app.sync_shared_state()) && let Some(w) = &mut self.win {
+            w.timer_frame.no_longer_quiet();
             w.loop_frame.touched();
             w.request_redraw();
         }

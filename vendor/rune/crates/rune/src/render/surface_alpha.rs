@@ -5,7 +5,6 @@ pub(crate) const WGSL: &str = super::uber_wgsl::SURFACE_ALPHA;
 
 /// Render targets of `*Srgb` formats hold sRGB-encoded premultiplied linear colour. PNG uses
 /// straight sRGB colour, so un-premultiply in linear light, not in the encoded byte domain.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn straight_alpha(pixels: &mut [u8]) {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = f32::from(pixel[3]) / 255.0;
@@ -14,6 +13,35 @@ pub(crate) fn straight_alpha(pixels: &mut [u8]) {
         } else if alpha < 1.0 {
             for c in &mut pixel[..3] {
                 *c = (crate::color::srgb_encode((crate::color::srgb_decode(f32::from(*c) / 255.0) / alpha).clamp(0.0, 1.0)) * 255.0).round() as u8;
+            }
+        }
+    }
+}
+
+/// Converts premultiplied RGBA8/BGRA8 target pixels in place into straight-alpha sRGB RGBA8
+/// pixels suitable for [`Pixels::set`](crate::Pixels::set).
+///
+/// On `*Srgb` targets (`srgb_target == true`), the bytes hold `srgb_encode(linear_rgb * a)` and
+/// are un-premultiplied in linear light. On non-sRGB targets (`srgb_blend == true` and
+/// `CpuPainter`), the bytes hold `srgb_encode(linear_rgb) * a` and divide directly in the encoded
+/// domain.
+pub(crate) fn premul_to_straight_rgba(pixels: &mut [u8], bgra: bool, srgb_target: bool) {
+    if bgra {
+        for p in pixels.as_chunks_mut::<4>().0 {
+            p.swap(0, 2);
+        }
+    }
+    if srgb_target {
+        straight_alpha(pixels);
+    } else {
+        for p in pixels.as_chunks_mut::<4>().0 {
+            let a = p[3];
+            if a == 0 {
+                p[..3].fill(0);
+            } else if a != 255 {
+                for c in &mut p[..3] {
+                    *c = ((*c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
+                }
             }
         }
     }
@@ -94,6 +122,8 @@ impl AlphaSurface {
         if (self.texture.width(), self.texture.height()) == (size.0.max(1), size.1.max(1)) { return; }
         (self.texture, self.view, self.bind) = Self::target(device, &self.layout, self.format, size);
     }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn texture(&self) -> &wgpu::Texture { &self.texture }
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("straight alpha"),

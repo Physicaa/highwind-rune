@@ -45,10 +45,18 @@ pub(crate) struct HostState {
     #[cfg(target_os = "windows")]
     pub(in crate::runtime) languages_setting_gen: u64,
     pub(crate) native_overlay: bool,
+    /// True on non-activating overlays (`KeyPolicy::None`) that intentionally never take OS
+    /// keyboard focus: a shown overlay with a focused field (or caret-browsing text) still shows
+    /// and blinks its caret even while `window_focused` stays `None` or `Some(false)`.
+    pub(crate) nonactivating_overlay: bool,
     /// The window or overlay surface's frame counts, published by its host.
     pub(crate) surface_stats: Option<std::sync::Arc<std::sync::Mutex<crate::SurfaceStats>>>,
     /// `App::dev_stats`.
     pub(crate) app_stats: Option<fn() -> String>,
+    /// Validated HTML attribute name for `El::test_id` (`App::test_id_attribute`; `None` means `"data-testid"`).
+    pub(crate) test_id_attribute: Option<String>,
+    /// Opt-in web automation mode (`App::web_automation` / `globalThis.RUNE_AUTOMATION`).
+    pub(crate) web_automation: bool,
     /// The window's content top-left in global screen points, as its host last saw it.
     window_origin: (f32, f32),
     /// The window's content top-left in desktop pixels, as its host last saw it (`Drag::screen_point`).
@@ -75,6 +83,11 @@ pub(crate) struct HostState {
     pub(crate) window_size_limits: Option<crate::window::spec::WindowSizeLimits>,
     /// Per-window content aspect ratio requested via `Tx::set_window_aspect_ratio`, taken by the host.
     pub(crate) window_aspect_ratio: Option<Option<(f32, f32)>>,
+    /// Active keep-awake request for this window (`App::keep_awake`, `Tx::set_keep_awake`,
+    /// `WindowHandle::set_keep_awake`), reported by [`Cx::keep_awake`].
+    pub(crate) keep_awake: bool,
+    /// Per-window keep-awake update requested via `Tx::set_keep_awake`, taken by the host.
+    pub(crate) window_keep_awake: Option<bool>,
 
     /// macOS document path (`MacWindowOptions::represented_file`, `Tx::set_represented_file`).
     pub(crate) represented_file: Latched<Option<std::path::PathBuf>>,
@@ -146,6 +159,10 @@ pub(crate) struct HostState {
     /// File dialog callbacks, by id, until their answer runs.
     pub(in crate::runtime) file_dialog_answers: Vec<(u64, crate::file_dialog::AnswerFn)>,
     pub(in crate::runtime) next_file_dialog: u64,
+    /// Pending frame capture requests and callbacks (`Tx::capture_frame`).
+    pub(crate) frame_captures: crate::frame::capture::CaptureQueue,
+    /// `Tx::capture_subtree` pending requests and callbacks.
+    pub(crate) subtree_captures: crate::runtime::subtree_capture::SubtreeCaptures,
     /// `Tx::announce`'s last words, for the accessibility tree's live region.
     pub(crate) announcement: crate::a11y::Announcement,
     /// `Tx::haptic` requests waiting for `Runtime::take_haptics`.
@@ -178,6 +195,9 @@ pub(crate) struct HostState {
     /// smaller than the layout viewport (e.g. an on-screen keyboard under `resizes-visual`), or
     /// `None` when the full layout viewport is visible.
     pub(in crate::runtime) visual_viewport_y: Option<(f32, f32)>,
+    /// Shared secondary windows queued via [`Tx::open_shared_window`] waiting for the host to
+    /// promote state and launch them.
+    pub(crate) pending_shared_windows: Vec<crate::el::SharedWindowRequest>,
 }
 
 impl HostState {
@@ -209,8 +229,11 @@ impl HostState {
             #[cfg(target_os = "windows")]
             languages_setting_gen: 0,
             native_overlay: false,
+            nonactivating_overlay: false,
             surface_stats: None,
             app_stats: None,
+            test_id_attribute: None,
+            web_automation: false,
             window_origin: (0.0, 0.0),
             window_pixels: None,
             window_focused: None,
@@ -224,6 +247,8 @@ impl HostState {
             committed_resize_anchor: crate::ResizeAnchor::TopLeft,
             window_size_limits: None,
             window_aspect_ratio: None,
+            keep_awake: false,
+            window_keep_awake: None,
 
             represented_file: Default::default(),
             document_edited: Default::default(),
@@ -256,6 +281,8 @@ impl HostState {
             file_dialog: Default::default(),
             file_dialog_answers: Vec::new(),
             next_file_dialog: 0,
+            frame_captures: Default::default(),
+            subtree_captures: Default::default(),
             announcement: Default::default(),
             haptics: Default::default(),
             a11y: None,
@@ -271,6 +298,7 @@ impl HostState {
             safe_area: None,
             keyboard_inset: 0.0,
             visual_viewport_y: None,
+            pending_shared_windows: Vec::new(),
         }
     }
 

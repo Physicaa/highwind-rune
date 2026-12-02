@@ -35,6 +35,34 @@ pub(crate) enum FullScreenRequest {
 }
 
 impl Tx {
+    /// Clears this window's panicked state after [`App::recover_panics`](crate::App::recover_panics),
+    /// [`App::recover_panics_with`](crate::App::recover_panics_with), or
+    /// [`App::on_panic`](crate::App::on_panic) caught a panic, so the next commit rebuilds the
+    /// app's normal view from a fresh memo cache.
+    ///
+    /// Has no effect when the window is not currently in panic recovery.
+    pub fn recover_panic(&mut self) {
+        self.cold_mut().recover_panic = true;
+    }
+
+    /// Opens a secondary native window sharing this window's app state `S`, with its own
+    /// view function, retained tree, focus, clocks, and accessibility tree.
+    ///
+    /// The window starts at the end of the turn. Mutating `S` in either window automatically
+    /// marks the other dirty and wakes it for the next frame. Closing the secondary window drops
+    /// only that window without dropping `S` or closing the primary window, so the same key can
+    /// be opened again later. Its key must differ from every currently open window's key.
+    ///
+    /// On `wasm32` (single-canvas web), returns a handle without opening a window.
+    pub fn open_shared_window<S: 'static>(&mut self, spec: crate::SharedWindowSpec<S>) -> crate::WindowHandle {
+        let handle = crate::WindowHandle::new(&spec.key);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.cold_mut().shared_windows.push(crate::el::SharedWindowRequest::new(spec, handle.clone()));
+        #[cfg(target_arch = "wasm32")]
+        let _ = spec;
+        handle
+    }
+
     /// Close the window after this handler (`App::on_close` runs; bypasses
     /// `App::on_close_request` so an approved close completes without re-asking).
     pub fn close_window(&mut self) {
@@ -303,6 +331,23 @@ impl Tx {
     /// ```
     pub fn set_window_aspect_ratio(&mut self, ratio: Option<(f32, f32)>) {
         self.cold_mut().window_aspect_ratio = Some(crate::window::spec::sanitize_aspect_ratio(ratio));
+    }
+
+    /// Requests (`true`) or releases (`false`) display idle inhibition while this window is
+    /// shown (last call in a turn wins; retained across native window recreation).
+    ///
+    /// See [`App::keep_awake`](crate::App::keep_awake) for platform backends; read the current
+    /// requested state with [`crate::Cx::keep_awake`] or
+    /// [`WindowHandle::keeps_awake`](crate::WindowHandle::keeps_awake).
+    ///
+    /// ```no_run
+    /// use rune::{El, el};
+    ///
+    /// let button: El = el().on_press_tx(|_: &mut (), tx| tx.set_keep_awake(true));
+    /// let _ = button;
+    /// ```
+    pub fn set_keep_awake(&mut self, keep_awake: bool) {
+        self.cold_mut().keep_awake = Some(keep_awake);
     }
 
     /// Resize this window's content to `size` points, as an onboarding window changes height

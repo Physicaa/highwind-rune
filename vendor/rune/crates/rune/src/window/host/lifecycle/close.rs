@@ -79,6 +79,7 @@ impl Host {
             { w.native.prime.stop(); }
         }
         self.secure_input.set(false);
+        self.idle_inhibit.release();
         if !self.closes() { return; }
         #[cfg(target_os = "windows")]
         self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
@@ -107,6 +108,7 @@ impl Host {
                     native.materials.teardown(native.mode.handover_mut());
                 }
                 w.native.drop_target = None;
+                self.menus.detach_window();
                 crate::platform::win32::destroy_window_now(&w.window);
                 crate::marks::mark("window.destroyed");
             }
@@ -126,10 +128,14 @@ impl Host {
         if !self.keep_running {
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
+            self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
             self.app.rt_mut().cancel_pointer();
             self.files = FileDrop::default();
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             {
+                if let Some(w) = &self.win {
+                    crate::platform::wayland::pointer::clear_window_focus(&w.window);
+                }
                 self.cancel_wayland_activation();
                 self.flush_wayland_external_links(None);
                 self.wayland_drop_closed();
@@ -177,6 +183,7 @@ impl Host {
             self.win = None;
             self.native_handle.native.ready.store(false, Ordering::Release);
             self.native_handle.native.number.store(0, Ordering::Release);
+            self.native_handle.set_transient_outcome(None);
             let rt = self.app.rt_mut();
             rt.set_window_backdrop(crate::WindowBackdrop::None);
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -207,6 +214,7 @@ impl Host {
     /// whose surface can't be replaced does the same before `wind_down`
     /// (`Host::replace_lost_surface`).
     pub(in crate::window) fn stop_showing(&mut self) {
+        self.idle_inhibit.release();
         self.life.hide(crate::platform::reopen::stamp);
         self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
         self.land_frame();
@@ -226,6 +234,9 @@ impl Host {
     pub(in crate::window) fn wind_down(&mut self) {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
+            if let Some(w) = &self.win {
+                crate::platform::wayland::pointer::clear_window_focus(&w.window);
+            }
             self.cancel_wayland_activation();
             self.flush_wayland_external_links(None);
         }
@@ -247,6 +258,7 @@ impl Host {
         self.app.rt_mut().cancel_timer_frame();
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
+        self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
         self.app.rt_mut().cancel_pointer();
         self.files = FileDrop::default();
         if let Some(w) = &mut self.win { w.apply_pointer_lock_core(self.app.rt_mut(), false); w.apply_cursor_core(self.app.rt(), false); }
@@ -258,6 +270,7 @@ impl Host {
     /// that releases its GPU when closed. The next `open` makes a window, a device and a surface
     /// (an app that sees `AppHandle::window_error` and the window gone can ask for one).
     pub(in crate::window) fn release(&mut self) {
+        self.idle_inhibit.release();
         self.reset_frame_hold();
         self.assert_no_live_frame_texture();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -274,11 +287,14 @@ impl Host {
             native.materials.teardown(native.mode.handover_mut());
         }
         self.reset_frame_presented();
+        #[cfg(target_os = "windows")]
+        self.menus.detach_window();
         self.win = None;
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
         self.native_handle.native.ready.store(false, Ordering::Release);
         self.native_handle.native.number.store(0, Ordering::Release);
+        self.native_handle.set_transient_outcome(None);
         match self.gpu.take() {
             Some((gpu, renderer)) => {
                 drop(renderer);

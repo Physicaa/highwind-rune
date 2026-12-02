@@ -42,10 +42,18 @@ pub fn global_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.recording().is_some() {
         return super::recorder::key(s, ev, tx);
     }
+    if unnamed_chord(tx) {
+        return take_unnamed_chord(s, ev, tx);
+    }
     dispatch(s, ev, tx, true)
 }
 
 fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) -> bool {
+    // No shortcut is a lock or layout-switch key's, and none waiting for its next key ends
+    // on one. A focused field gets here through `global_key`, without `on_key`.
+    if keyboard_state_key(&ev.key) {
+        return false;
+    }
     let input = Input {
         event: ev,
         code: tx.physical_key(),
@@ -407,7 +415,46 @@ pub(super) fn cancel_rearrange_escape(s: &mut Workspace, ev: &KeyEvent, tx: &mut
     true
 }
 
+/// Caps Lock, Num Lock and the keys that switch the keyboard's layout. Rune reports them as
+/// keys of their own; they change what the keyboard types, and are no shortcut's or
+/// terminal's key. Named after the physical key, a swapped Escape and Caps Lock would type
+/// Escape whenever Caps Lock is switched.
+pub(super) fn keyboard_state_key(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::CapsLock | Key::NumLock | Key::ModeChange | Key::GroupNext
+    )
+}
+
+/// A key held with Hyper, or with a Meta the keyboard's layout keeps apart from Alt and
+/// Super (XKB layouts only). Rune leaves both out of `Mods`, so Hyper+K arrives as a bare K.
+/// Rex has no name for such a chord: it is not the bare key's shortcut and not its text.
+pub(super) fn unnamed_chord(tx: &Tx) -> bool {
+    let held = tx.key_modifier_state();
+    held.hyper() || held.xkb_meta()
+}
+
+/// Take a key of an [`unnamed_chord`]: no shortcut matches it and no terminal gets it. Its
+/// repeats and release stay here too, even once the modifier is let go. A key whose press
+/// was forwarded before the modifier went down keeps its release (`on_key_up`).
+fn take_unnamed_chord(s: &mut Workspace, ev: &KeyEvent, tx: &Tx) -> bool {
+    if !tx.key_repeat() {
+        let identity = Input {
+            event: ev,
+            code: tx.physical_key(),
+            base: tx.key_base(),
+            repeat: false,
+        }
+        .identity();
+        s.bindings.consumed.insert(identity, true);
+    }
+    true
+}
+
 pub fn on_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if keyboard_state_key(&ev.key) {
+        return false;
+    }
     if cancel_rearrange_escape(s, ev, tx) {
         return true;
     }
@@ -417,6 +464,11 @@ pub fn on_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape && s.layer_drag.is_some() {
         s.cancel_layer_drag();
         return true;
+    }
+    // Before popups, shortcuts, copy mode and the terminal: none of them is given a bare key
+    // that was not pressed bare.
+    if unnamed_chord(tx) {
+        return take_unnamed_chord(s, ev, tx);
     }
     use super::platform::keys::{WindowMenuKey, window_menu_key};
     let window_key = window_menu_key(&ev.key, ev.mods);
@@ -529,6 +581,9 @@ fn forward(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, prefix: Vec<String>) -
 /// A release reaches the PTY only when its press did: keys a shortcut, popup or field took
 /// keep their releases local, even when the popup closed in between.
 pub fn on_key_up(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if keyboard_state_key(&ev.key) {
+        return false;
+    }
     let code = tx.physical_key();
     let base = tx.key_base();
     let identity = Input {

@@ -194,15 +194,6 @@ pub(crate) fn current() -> Option<CaretBlinkTiming> {
 }
 
 #[cfg(all(target_os = "linux", not(feature = "dbus")))]
-static CACHED_LINUX_BLINK: super::preferences::CachedPref<LinuxBlinkRaw> =
-    super::preferences::CachedPref::new(LinuxBlinkRaw { enabled: None, cycle_ms: None });
-
-#[cfg(all(target_os = "linux", not(feature = "dbus")))]
-pub(crate) fn linux_fallback_late_changed() -> bool {
-    CACHED_LINUX_BLINK.late_changed()
-}
-
-#[cfg(all(target_os = "linux", not(feature = "dbus")))]
 pub(crate) fn current() -> Option<CaretBlinkTiming> {
     let raw = CACHED_LINUX_BLINK.get_or_init_with(
         "rune-caret-blink",
@@ -213,11 +204,28 @@ pub(crate) fn current() -> Option<CaretBlinkTiming> {
     linux_caret_blink(raw.enabled, raw.cycle_ms)
 }
 
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+pub(crate) fn current() -> Option<CaretBlinkTiming> {
+    Some(CaretBlinkTiming::DEFAULT)
+}
+
+#[cfg(all(target_os = "linux", not(feature = "dbus")))]
+static CACHED_LINUX_BLINK: super::preferences::CachedPref<LinuxBlinkRaw> =
+    super::preferences::CachedPref::new(LinuxBlinkRaw { enabled: None, cycle_ms: None });
+
+#[cfg(all(target_os = "linux", not(feature = "dbus")))]
+pub(crate) fn linux_fallback_late_changed() -> bool {
+    CACHED_LINUX_BLINK.late_changed()
+}
+
 /// Off-UI-thread Linux fallback read for caret blink settings when the XDG Settings portal does not
 /// answer `org.gnome.desktop.interface` `cursor-blink` / `cursor-blink-time`, or when `dbus`
 /// is disabled.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_linux_fallback() -> LinuxBlinkRaw {
+    if super::preferences::left_to_app() {
+        return LinuxBlinkRaw::default();
+    }
     if super::preferences::is_kde_desktop()
         && let Some(ms) = super::preferences::read_kdeglobals().as_deref().and_then(parse_kdeglobals_cursor_blink_ms)
     {
@@ -236,14 +244,14 @@ pub(crate) fn read_linux_fallback() -> LinuxBlinkRaw {
 #[cfg(target_os = "linux")]
 unsafe fn gnome_cursor_blink() -> LinuxBlinkRaw {
     use std::ffi::{c_char, c_void};
-    // SAFETY: `g_settings_get_boolean` and `g_settings_get_int` match GIO's C ABI and `settings`
-    // is valid for each closure.
+    // SAFETY: `g_settings_get_boolean` matches GIO's C ABI and `settings` is valid for the closure.
     let enabled = unsafe {
         super::preferences::with_gsettings(c"org.gnome.desktop.interface", c"cursor-blink", |gio, settings, key| {
             let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(b"g_settings_get_boolean\0").ok()?;
             Some(get(settings, key) != 0)
         })
     };
+    // SAFETY: `g_settings_get_int` matches GIO's C ABI and `settings` is valid for the closure.
     let cycle_ms = unsafe {
         super::preferences::with_gsettings(c"org.gnome.desktop.interface", c"cursor-blink-time", |gio, settings, key| {
             let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(b"g_settings_get_int\0").ok()?;
@@ -252,11 +260,6 @@ unsafe fn gnome_cursor_blink() -> LinuxBlinkRaw {
         })
     };
     LinuxBlinkRaw { enabled, cycle_ms }
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-pub(crate) fn current() -> Option<CaretBlinkTiming> {
-    Some(CaretBlinkTiming::DEFAULT)
 }
 
 

@@ -13,6 +13,7 @@ use rune_motion::{Anim, Spring};
 use crate::el::*;
 
 mod appearance;
+mod capture;
 mod cold;
 mod commit;
 mod elements;
@@ -25,7 +26,8 @@ mod rects;
 mod scroll;
 mod window;
 
-pub(crate) use cold::{TraceCalls, TxCold};
+pub(crate) use capture::{SubtreeCaptureFn, SubtreeCaptureRequest};
+pub(crate) use cold::{SharedWindowRequest, TraceCalls, TxCold};
 pub(crate) use commit::{Commit, MotionSource};
 pub(crate) use focus::{FocusAsk, SelectRequest};
 pub(crate) use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
@@ -47,6 +49,8 @@ mod tests;
 pub struct Tx {
     pub(crate) system_dark: Option<bool>,
     pub(crate) key_repeat: bool,
+    /// `Tx::key_inferred`.
+    pub(crate) key_inferred: bool,
     /// `Tx::key_direction`.
     pub(crate) key_rtl: bool,
     /// `Tx::drag_repeat`.
@@ -90,6 +94,8 @@ pub struct Tx {
     /// `Tx::request_poll`: asks for another `poll` round in this frame (or a wake on the next
     /// turn when called outside a frame, such as from `AppHandle::update`).
     pub(crate) request_poll: bool,
+    /// `Tx::drag_id`.
+    pub(crate) drag_id: Option<FileDragId>,
     /// `Tx::drop_point`.
     pub(crate) drop_point: Option<PointerEvent>,
     /// `Tx::drag_paths`.
@@ -111,6 +117,8 @@ pub struct Tx {
     pub(crate) link_rect: Option<[f32; 4]>,
     /// Modifier keys held as the handler runs.
     pub(crate) mods: crate::Mods,
+    /// Extended lock and modifier state as the handler runs (`Tx::key_modifier_state`).
+    pub(crate) key_modifier_state: crate::KeyModifierState,
     pub(crate) blur: bool,
     /// `Tx::focus_visible`.
     pub(crate) focus_visible: bool,
@@ -177,7 +185,7 @@ impl Tx {
         self.cold().is_some_and(|cold| {
             !cold.scroll_to.is_empty() || !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty()
                 || !cold.scroll_stops.is_empty() || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
-                || !cold.pick_reads.is_empty() || !cold.haptics.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some()
+                || !cold.pick_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || cold.recover_panic
         })
     }
 
