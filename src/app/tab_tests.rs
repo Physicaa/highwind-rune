@@ -707,6 +707,42 @@ fn the_rename_form_opens_with_the_tabs_whole_name_selected() {
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
+/// Run by itself with REX_TEST_SNAP_DIR to see the form as it opens; REX_M28_MINIMUM=1
+/// selects 640×480 instead of 1024×700.
+#[test]
+fn rename_tab_selected_draw() {
+    let Some(mut camera) = super::pane_verb_tests::Camera::new() else {
+        return;
+    };
+    let fonts = crate::app::fonts::load("IBM Plex Mono", &[]);
+    let _families = rune::text::with_families("Inter", "IBM Plex Mono");
+    let (ws, _rx) = three_tabs("b");
+    let size = if std::env::var_os("REX_M28_MINIMUM").is_some() {
+        (640., 480.)
+    } else {
+        (1024., 700.)
+    };
+    let mut rt = Runtime::with_text(
+        ws,
+        view,
+        size,
+        Env::new(true, 1.),
+        rune::text::TextSystem::new(fonts.files, fonts.families),
+    );
+    rt.on_key = Some(crate::app::input::on_key);
+    for _ in 0..8 {
+        rt.frame(1. / 60.);
+    }
+    // The tab on screen, as Commands and a double-click open it: at 640 pt its pill can be
+    // scrolled out of the strip.
+    rt.update(|s, tx| s.perform(Intent::RenameWindow("b".into()), tx));
+    for _ in 0..60 {
+        rt.frame(1. / 60.);
+    }
+    camera.snap(&mut rt, "rename-tab-selected");
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
 #[test]
 fn sidebar_tab_rows_open_the_same_menu_for_their_own_session() {
     let (ws, rx) = sidebar_tabs_workspace();

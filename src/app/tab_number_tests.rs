@@ -186,6 +186,16 @@ fn a_tabs_number_is_the_index_go_to_tab_takes_past_nine_and_in_both_places() {
                 .unwrap_or_else(|| panic!("Go to tab {index} asked for nothing"));
             assert_eq!(&asked, id, "sidebar={sidebar}: number {index}");
         }
+        // Every digit fits the room a number is given, in the column and in a fill floor.
+        for (position, id) in ids.iter().enumerate() {
+            let digits = if position < 9 { 1 } else { 2 };
+            let drawn = rect(&rt, &keys(sidebar, id)[1])[2];
+            assert!(
+                drawn <= crate::app::tabs::number_width(digits),
+                "{}: {drawn} pt",
+                position + 1
+            );
+        }
         if sidebar {
             // One column: every number ends at the same x, so 9 and 10 leave their
             // icons and names on one line.
