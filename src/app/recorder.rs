@@ -602,6 +602,11 @@ pub fn key(s: &mut Workspace, event: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.key_repeat() || recorder.composing {
         return true;
     }
+    // Hyper and a separate Meta are not in `Mods`: the key would be recorded as if bare.
+    if super::input::unnamed_chord(tx) {
+        recorder.refused = Some("That key has no name a shortcut can use.");
+        return true;
+    }
     let m = event.mods;
     let bare = !(m.ctrl || m.cmd || m.alt || m.shift || m.logo);
     match event.key {

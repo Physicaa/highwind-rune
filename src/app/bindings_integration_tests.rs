@@ -1085,3 +1085,96 @@ fn lock_and_layout_switch_keys_stay_with_the_keyboard() {
         assert!(keys.iter().all(|key| key["key"] == name), "{keys:?}");
     }
 }
+
+#[test]
+fn caps_lock_in_a_focused_field_runs_no_shortcut_and_keeps_a_pending_sequence() {
+    let mut ws = workspace();
+    overrides(
+        &mut ws,
+        json!([
+            {"keys":"ctrl+b>j","action":"client.zoom.in"},
+            {"keys":"[CapsLock]","action":"client.zoom.out"}
+        ]),
+    );
+    ws.picker(false);
+    ws.panel.as_mut().unwrap().inputs[0] = rune::TextEdit::new("keep");
+    let mut rt = runtime(ws);
+    click(&mut rt, "popup-search");
+    assert!(
+        focused(&rt).is_some_and(|path| path.contains("popup-search")),
+        "the Commands field takes the keys: {:?}",
+        focused(&rt)
+    );
+    let caps = KeyEvent {
+        key: Key::CapsLock,
+        mods: Mods::default(),
+    };
+    // A field hands its keys to the global shortcuts itself. Caps Lock is bound here, and
+    // still runs nothing.
+    key(&mut rt, Code::CapsLock, caps.clone(), true, false);
+    key(&mut rt, Code::CapsLock, caps.clone(), false, false);
+    assert_eq!(rt.state.settings.ui_scale, 1.0);
+    // Switched between the two keys of a sequence, it leaves the sequence waiting.
+    key(&mut rt, Code::KeyB, ctrl(Key::Command('b')), true, false);
+    key(&mut rt, Code::KeyB, ctrl(Key::Command('b')), false, false);
+    assert_eq!(rt.state.bindings.sequence.depth, 1);
+    key(&mut rt, Code::CapsLock, caps.clone(), true, false);
+    key(&mut rt, Code::CapsLock, caps, false, false);
+    assert_eq!(rt.state.bindings.sequence.depth, 1);
+    let j = KeyEvent {
+        key: Key::Text("J".into()),
+        mods: Mods::default(),
+    };
+    key(&mut rt, Code::KeyJ, j, true, false);
+    assert_eq!(rt.state.settings.ui_scale, 1.1);
+    assert_eq!(rt.state.panel.as_ref().unwrap().inputs[0].text, "keep");
+}
+
+#[test]
+fn a_key_held_with_hyper_or_a_separate_meta_is_not_the_bare_key() {
+    let none = rune::KeyModifierState::default();
+    for held in [none.with_hyper(true), none.with_xkb_meta(true)] {
+        let (mut ws, _rx) = tabbed_workspace("single");
+        overrides(&mut ws, json!([{"keys":"x","action":"client.settings"}]));
+        let (sender, sent) = flume::unbounded();
+        live_terminal(&mut ws, "block:a", &sender);
+        let mut rt = runtime(ws);
+        let bare = |c: &str| KeyEvent {
+            key: Key::Text(c.into()),
+            mods: Mods::default(),
+        };
+        // Rune leaves Hyper and a Meta of its own out of `Mods`: the key arrives looking bare.
+        // A bare binding does not run for it, held or after the modifier is let go.
+        rt.set_key_modifier_state(held);
+        key(&mut rt, Code::KeyX, bare("x"), true, false);
+        key(&mut rt, Code::KeyX, bare("x"), true, true);
+        rt.set_key_modifier_state(none);
+        key(&mut rt, Code::KeyX, bare("x"), true, true);
+        key(&mut rt, Code::KeyX, bare("x"), false, false);
+        assert!(rt.state.panel.is_none(), "{held:?}");
+        assert_eq!(sent.try_iter().count(), 0, "{held:?}");
+        // An unbound key is not typed into the terminal, and sends no release either.
+        rt.set_key_modifier_state(held);
+        for (pressed, repeat) in [(true, false), (true, true), (false, false)] {
+            key(&mut rt, Code::KeyK, bare("k"), pressed, repeat);
+        }
+        assert_eq!(sent.try_iter().count(), 0, "{held:?}");
+        assert!(rt.state.forwarded.is_empty(), "{held:?}");
+        // A key that went to the terminal before the modifier went down still gets its
+        // release there, and none of its repeats in between.
+        rt.set_key_modifier_state(none);
+        key(&mut rt, Code::KeyK, bare("k"), true, false);
+        rt.set_key_modifier_state(held);
+        key(&mut rt, Code::KeyK, bare("k"), true, true);
+        key(&mut rt, Code::KeyK, bare("k"), false, false);
+        let actions: Vec<_> = sent_keys(&sent)
+            .into_iter()
+            .map(|key| key["action"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(actions, ["press", "release"], "{held:?}");
+        // Pressed bare, the binding runs as it always did.
+        rt.set_key_modifier_state(none);
+        key(&mut rt, Code::KeyX, bare("x"), true, false);
+        assert!(rt.state.panel.is_some(), "{held:?}");
+    }
+}
