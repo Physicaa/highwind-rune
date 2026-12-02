@@ -704,7 +704,6 @@ fn the_rename_form_opens_with_the_tabs_whole_name_selected() {
         sent[0].2,
         json!({"session_id":"s","window_id":"b","label":"x"})
     );
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 /// Run by itself with REX_TEST_SNAP_DIR to see the form as it opens; REX_M28_MINIMUM=1
@@ -740,7 +739,6 @@ fn rename_tab_selected_draw() {
         rt.frame(1. / 60.);
     }
     camera.snap(&mut rt, "rename-tab-selected");
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 #[test]

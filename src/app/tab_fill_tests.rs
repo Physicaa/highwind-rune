@@ -572,5 +572,4 @@ fn tab_numbers_show_only_when_enabled_and_precede_the_name() {
     settle(&mut rt);
     assert!(has(&rt, "tab-number:extra-0"));
     assert!(element(&rt, "tab-number:extra-0").rect[0] < element(&rt, "tab-name:extra-0").rect[0]);
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }

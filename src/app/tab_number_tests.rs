@@ -135,7 +135,6 @@ fn numbers_are_off_by_default_and_move_nothing_but_the_tabs_own_content() {
             numbers(&mut rt, false);
             assert_eq!(pills(&rt), resting, "off restores every tab exactly");
             assert_eq!(geometry(&rt), still);
-            std::fs::remove_file(&rt.state.settings_path).ok();
         }
     }
 }
@@ -228,7 +227,6 @@ fn a_tabs_number_is_the_index_go_to_tab_takes_past_nine_and_in_both_places() {
         settle(&mut rt);
         assert_eq!(shown(&rt, &ids[11]), 1);
         assert_eq!(shown(&rt, &ids[0]), 12);
-        std::fs::remove_file(&rt.state.settings_path).ok();
     }
 }
 
@@ -275,7 +273,6 @@ fn fill_mode_floors_keep_a_whole_number_and_the_names_forty_points() {
 
         numbers(&mut rt, false);
         assert_eq!(rect(&rt, "tab:tab-12")[2], 96.);
-        std::fs::remove_file(&rt.state.settings_path).ok();
     }
 }
 
@@ -330,7 +327,6 @@ fn the_number_tabs_switch_is_searchable_saved_only_when_on_and_local_at_both_siz
         }
         assert!(relaunch(&rt.state).settings.interface.tab_numbers);
         assert!(host.is_empty() && rt.state.claimed.is_empty());
-        std::fs::remove_file(&rt.state.settings_path).ok();
     }
 }
 
@@ -399,5 +395,4 @@ fn tab_numbers_draw() {
     });
     settle(&mut rt);
     camera.snap(&mut rt, "numbers-settings");
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
