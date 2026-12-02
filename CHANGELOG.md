@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.16.0 - 2026-12-02
+
+`rex open` opens web links (#231), Linux window buttons follow the desktop's button layout (#229), tabs can show their numbers (#227), sessions reorder from the switcher (#228), Rename tab selects the name (#222), Rune moves to `8a40d595`, and held keys repeat in terminals on KDE Plasma Wayland (#219).
+
 ### Added
 
 - **Open web links with `rex open` (#231):** Hosts that already have Remote control on can now open web links. `rex open` uses the client's default browser on Linux, BSD, and macOS and accepts HTTP and HTTPS only. File opening is unsupported.
