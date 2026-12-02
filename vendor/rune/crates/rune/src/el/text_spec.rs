@@ -102,6 +102,8 @@ impl TextFlags {
     /// [`El::link_menu`](crate::El::link_menu)`(false)`: suppress Rune's default Open Link / Copy Link
     /// context menu on inline [`Link`] spans.
     pub(crate) const NO_LINK_MENU: u8 = 1 << 2;
+    /// [`El::caret_blink`](crate::El::caret_blink)`(false)`: keep the caret steady instead of blinking.
+    pub(crate) const NO_CARET_BLINK: u8 = 1 << 3;
 
     #[inline(always)]
     pub(crate) const fn has(self, bit: u8) -> bool { self.0 & bit != 0 }
@@ -142,6 +144,14 @@ pub(crate) struct InlineAnchor {
     /// True when `at == placeholder.len()` on a non-empty placeholder so trailing chips stay at
     /// the end as live text grows or shrinks.
     pub(crate) trailing: bool,
+}
+
+/// Trailing child placed on a text element's last line when it fits, or on a new trailing-aligned
+/// line below otherwise (`El::trailing_on_last_line`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TrailingLastLine {
+    pub(crate) gap: f32,
+    pub(crate) child: u32,
 }
 
 /// What few texts set: written through `TextSpec::cold`, which allocates it on the first write.
@@ -187,11 +197,15 @@ pub(crate) struct TextCold {
     pub(crate) overlines: Vec<(u32, u32, Option<Color>)>,
     /// Padded inline boxes over `content` (`El::span_box`), sorted and non-overlapping.
     pub(crate) span_boxes: Vec<crate::text::SpanBoxRun>,
+    /// Unbreakable byte ranges over `content` (`El::no_wrap_range`), sorted and non-overlapping.
+    pub(crate) no_wrap_ranges: Vec<(u32, u32)>,
     /// In-flow inline element slots over `content` (`El::inline`), keeping room for child elements.
     pub(crate) inline_boxes: Vec<crate::text::InlineBoxRun>,
     /// Authored byte anchors for `inline_boxes`, kept in lockstep so `El::live_text` updates
     /// remap offsets cleanly across length, UTF-8, and `El::text_case` changes.
     pub(crate) inline_anchors: Vec<InlineAnchor>,
+    /// Trailing element placed on the last line when it fits, or on a new line below (`El::trailing_on_last_line`).
+    pub(crate) trailing_last_line: Option<TrailingLastLine>,
     /// Paint-only highlight byte ranges of `content`.
     pub(crate) highlights: Vec<crate::text::TextHighlight>,
     /// Display-only full-width line fills and left bars over `content` (see [`El::line_fills`](crate::El::line_fills)).
@@ -235,8 +249,10 @@ impl Empty for TextCold {
         strikes: Vec::new(),
         overlines: Vec::new(),
         span_boxes: Vec::new(),
+        no_wrap_ranges: Vec::new(),
         inline_boxes: Vec::new(),
         inline_anchors: Vec::new(),
+        trailing_last_line: None,
         highlights: Vec::new(),
         line_fills: Vec::new(),
         blocks: Vec::new(),
@@ -319,6 +335,7 @@ impl TextSpec {
             pills: &self.cold.pills,
             span_boxes: &self.cold.span_boxes,
             inline_boxes: &self.cold.inline_boxes,
+            no_wrap_ranges: &self.cold.no_wrap_ranges,
             text_indent: self.cold.text_indent,
             style: self.style,
             shape_key: self.shape_key(scale),
@@ -412,6 +429,7 @@ impl TextSpec {
         let key = crate::text::shape_key(&self.content, &self.spans, self.style, scale, self.wrap_anywhere, &self.cold.pills);
         let key = crate::text::mix_span_boxes(key, &self.cold.span_boxes);
         let key = crate::text::mix_inline_boxes(key, &self.cold.inline_boxes);
+        let key = crate::text::mix_no_wrap_ranges(key, &self.cold.no_wrap_ranges);
         crate::text::directed(key, self.base())
     }
 
@@ -437,6 +455,7 @@ impl TextSpec {
         (input || self.by_line) && self.wrap && !self.redacted && !self.truncate && !self.truncate_fade
             && self.max_lines == 0 && self.cold.live.is_none() && self.cold.advance_in.is_none()
             && self.cold.inline_boxes.is_empty()
+            && self.cold.trailing_last_line.is_none()
             && (self.by_line || matches!(self.dir, TextDir::Plaintext(_)) || self.content.contains('\n'))
     }
 
@@ -583,6 +602,7 @@ impl TextSpec {
             cold.strikes.clear();
             cold.overlines.clear();
             cold.span_boxes.clear();
+            cold.no_wrap_ranges.clear();
             cold.inline_boxes.clear();
             cold.inline_anchors.clear();
             cold.line_fills.clear();
@@ -644,6 +664,9 @@ impl TextSpec {
             for b in &mut cold.span_boxes {
                 (b.start, b.end) = (source.shown(b.start, false), source.shown(b.end, true));
             }
+            for r in &mut cold.no_wrap_ranges {
+                *r = (source.shown(r.0, false), source.shown(r.1, true));
+            }
             for b in &mut cold.inline_boxes {
                 b.at = source.shown(b.at, false);
             }
@@ -652,6 +675,10 @@ impl TextSpec {
             }
             for f in &mut cold.line_fills {
                 (f.start, f.end) = (source.shown(f.start, false), source.shown(f.end, true));
+            }
+            // Flatten moves pills onto their marked content before case changes byte lengths.
+            for p in &mut cold.pills {
+                (p.start, p.end) = (source.shown(p.start, false), source.shown(p.end, true));
             }
         }
         self.content = shown;
@@ -740,10 +767,10 @@ impl crate::El {
     /// a real address opens Rune's default Open Link / Copy Link context menu (`true` by default).
     ///
     /// The default menu appears only for non-redacted `role("link")` spans that carry an explicit
-    /// [`Link::href`] or an `id` passing [`crate::open_url::check`] (`http:`, `https:`,
-    /// `mailto:`), and yields to [`El::on_link_secondary`] and any element or ancestor
-    /// [`El::on_secondary_press`]. Pass `false` to opt out while keeping plain selectable-text
-    /// Copy.
+    /// [`Link::href`] or an `id` passing `open_url::check` (`http:`, `https:`, `mailto:`), and
+    /// yields to [`El::on_link_secondary`](crate::El::on_link_secondary) and any element or
+    /// ancestor [`El::on_secondary_press`](crate::El::on_secondary_press). Pass `false` to opt out
+    /// while keeping plain selectable-text Copy.
     ///
     /// ```
     /// use rune::{Link, text};

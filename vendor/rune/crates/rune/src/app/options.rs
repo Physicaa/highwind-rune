@@ -112,8 +112,11 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Native options for this app's window (size limits, resizability, ...). `WindowSpec::from_app`
-    /// starts from them, and `WindowSpec::options` replaces them.
+    /// Options for this app's window (transparency, size limits, resizability, ...).
+    /// `WindowSpec::from_app` starts from them, and `WindowSpec::options` replaces them. On web
+    /// and Android, [`WindowOptions::transparent`](crate::WindowOptions::transparent) makes the
+    /// canvas or `RuneView` surface transparent so content behind it shows through; desktop-only
+    /// fields (size limits, resizability, placement) are ignored.
     pub fn window_options(mut self, options: crate::WindowOptions) -> Self {
         self.window_options = options; self.placement.override_from_options(&self.window_options);
         self
@@ -134,10 +137,14 @@ impl<S: 'static> App<S> {
     /// clear at runtime with [`Tx::set_window_aspect_ratio`](crate::Tx::set_window_aspect_ratio)
     /// or [`WindowHandle::set_aspect_ratio`](crate::WindowHandle::set_aspect_ratio).
     ///
-    /// Enforced on macOS (`NSWindow.contentAspectRatio`), Windows (`WM_SIZING` content-area
-    /// adjustment), and X11 (`WM_NORMAL_HINTS` `PAspect`). Ignored on Wayland (which exposes no
-    /// toplevel aspect-ratio protocol), iOS, Android, and the web. Non-positive or non-finite
-    /// values clear the constraint.
+    /// Enforced during user resizes on macOS (`NSWindow.contentAspectRatio`), Windows
+    /// (`WM_SIZING` content-area adjustment), and X11 (`WM_NORMAL_HINTS` `PAspect`); Wayland
+    /// exposes no toplevel aspect-ratio protocol for user drags. Programmatic resizes
+    /// ([`Tx::resize_window`](crate::Tx::resize_window),
+    /// [`WindowHandle::resize`](crate::WindowHandle::resize)) that overflow the screen's usable
+    /// area (or `max_size`) also scale their content area down proportionally at this ratio
+    /// without shrinking below `min_size`. Ignored on iOS, Android, and the web. Non-positive
+    /// or non-finite values clear the constraint.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, el};
@@ -245,9 +252,39 @@ impl<S: 'static> App<S> {
 
     /// Tab and Shift-Tab visit every focusable control, buttons included, whatever the system's
     /// keyboard navigation setting. Off (the default), Tab follows macOS: with Keyboard
-    /// navigation off it visits only text fields and lists.
+    /// navigation off it visits only text fields and lists (and Option-Tab every control, with
+    /// [`Cx::option_tab`](crate::Cx::option_tab)).
     pub fn tab_visits_controls(mut self, on: bool) -> Self {
         self.runtime.tab_visits_controls = on;
+        self
+    }
+
+    /// A window-wide keymap: hears every key going down before anything that has focus does (a
+    /// field, a control's `El::on_key`, focus navigation, a modal's Escape), as a web page's
+    /// capture-phase `keydown` on `window` or AppKit's key equivalents. Return true to take
+    /// the key; a key it leaves goes on as it would without it (the "Key routing" order in the
+    /// README). Keys mid-composition stay the input method's; repeats arrive as they do for
+    /// `on_key` (`Tx::key_repeat`). [`Tx::text_focused`] says when a text
+    /// field has focus, so its typing and editing keys stay its own, and [`Tx::focused`] and
+    /// [`Tx::focus_within`] where focus is, for bindings that belong to one region.
+    ///
+    /// ```
+    /// # use rune::{AppSpec, Key, KeyEvent, Tx, el};
+    /// # struct App { palette: bool }
+    /// # let spec = AppSpec::new("App", (640.0, 480.0), || App { palette: false }, |_, _| el());
+    /// # let app = rune::App::new(spec);
+    /// # let _ =
+    /// app.on_key_capture(|s: &mut App, ev: &KeyEvent, _: &mut Tx| {
+    ///     if ev.key == Key::Escape && s.palette {
+    ///         s.palette = false;
+    ///         return true;
+    ///     }
+    ///     false
+    /// })
+    /// # ;
+    /// ```
+    pub fn on_key_capture(mut self, f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) -> Self {
+        self.runtime.on_key_capture = Some(f);
         self
     }
 

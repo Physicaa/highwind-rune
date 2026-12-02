@@ -288,31 +288,29 @@ pub(super) fn prepare_window_render(
             Some("alpha")
         } else if images_changed {
             Some("image")
-        } else if host.app.compositor_draws_own() {
+        } else if host.app.compositor_draws_own() && !host.app.compositor_partial_frames() {
             Some("compositor")
         } else {
             None
         };
+        // A compositor that opted in to partial frames: its `draw_with` takes what's armed, and
+        // its effect slots, unchanged (`Frame::effects_unchanged`), don't stop the arming.
+        renderer.arm_for_compositor(whole.is_none() && host.app.compositor_partial_frames());
         // A new swap chain (`rebind_alpha`, a replaced surface, any configure: a resize, a blend
         // switch, `acquire` retrying an outdated surface) draws its first frame whole, through
         // `plan`, even when only a loop asked for it (the step has run; the frame draws it whole).
         let swap = l.surface.as_ref().map_or(0, crate::window::surface::configure::generation);
         let atlas = damage::GlyphAtlas::of(&rt.text.atlas);
-        #[cfg(target_os = "windows")]
-        let armed = {
-            let loop_ok = looped.is_none_or(|p| match l.damage.can_patch_loop(&rt.instances, p, size, rt.clear_color(), swap, atlas) {
-                Ok(()) => true,
-                Err(why) => { profile.set_loop_why(why); false }
-            });
-            looped.map(Vec::as_slice).filter(|_| whole.is_none() && loop_ok).and_then(|p| {
-                match renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color(), size, l.config.format, copy_dst) {
-                    Ok(rects) => Some((p, rects)),
-                    Err(why) => { profile.set_loop_why(why); None }
-                }
-            })
-        };
-        #[cfg(not(target_os = "windows"))]
-        let armed: Option<(&[u32], Vec<[i32; 4]>)> = None;
+        let loop_ok = looped.is_none_or(|p| match l.damage.can_patch_loop(&rt.instances, p, size, rt.clear_color(), swap, atlas) {
+            Ok(()) => true,
+            Err(why) => { profile.set_loop_why(why); false }
+        });
+        let armed = looped.map(Vec::as_slice).filter(|_| whole.is_none() && loop_ok).and_then(|p| {
+            match renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color(), size, l.config.format, copy_dst) {
+                Ok(rects) => Some((p, rects)),
+                Err(why) => { profile.set_loop_why(why); None }
+            }
+        });
         if let Some((p, present)) = armed {
             l.damage.patched(&rt.instances, p);
             Some(present)
@@ -388,6 +386,7 @@ pub(super) fn render_window_frame(
 }
 
 #[allow(unsafe_code)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn submit_and_present_window(
     host: &mut Host,
     prepared: PreparedWindowFrame,

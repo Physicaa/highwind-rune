@@ -45,8 +45,10 @@ the desktop entry and icons, and `nix develop` gives a shell with the toolchain
 and libraries. See [Nix packaging](nix.md).
 
 Known desktop limits: physical Wayland pointer gestures (move, edge resize,
-double-click, window menu), multi-seat Wayland desktops and input methods beyond
-dead-key composition still need hands-on validation. On X11, winit has no
+double-click, window menu), multi-seat Wayland desktops, input methods beyond
+dead-key composition and Plasma Keyboard's reaction to the terminal input
+purpose (#219; the protocol itself is checked on headless sway) still need
+hands-on validation. On X11, winit has no
 window-menu request, so right-clicking the drag region does nothing there.
 
 [`Cargo.lock`](../Cargo.lock) pins the dependency graph. Server connections use
@@ -271,9 +273,10 @@ starts its own private server. Every script that launches the client honours
 check. X11 checks use an isolated display, and those that select text by pointer
 pin the pane padding in their private `workspace.json`, so pointer positions come
 from the layout they set rather than the app's default. Of the Wayland scripts,
-`mouse-check.py`, `readme-screenshot.py` and `demo-record.py` start a private
-headless compositor; `wayland-seat-smoke.py` opens its window on the compositor
-`WAYLAND_DISPLAY` names, so point it at a disposable one.
+`mouse-check.py`, `readme-screenshot.py`, `demo-record.py` and
+`wayland-input-purpose-private.py` start a private headless compositor;
+`wayland-seat-smoke.py` opens its window on the compositor `WAYLAND_DISPLAY`
+names, so point it at a disposable one.
 
 - `connection-only-smoke.py`: a missing or stale socket must never execute the Rex
   CLI.
@@ -358,6 +361,9 @@ headless compositor; `wayland-seat-smoke.py` opens its window on the compositor
   compositor. Requires `REX_SERVER` (disposable) and uses `REX_BIN`.
 - `mouse-check.py`: terminal mouse reporting with real pointer input on a private
   headless Wayland display.
+- `wayland-input-purpose-private.py`: the `zwp_text_input_v3` content type a
+  terminal advertises (#219) on private headless sway with fcitx5 and `tools/vptr`:
+  terminal at the prompt, normal in the find field, terminal again after Escape.
 - `readme-gallery.py`: regenerates the README hero and Settings gallery on private
   X11 with real fonts and a fictional workspace. See
   [capture provenance and rerun steps](readme-captures.md).
@@ -377,10 +383,11 @@ Three dependencies are vendored with small, documented patches and wired in
 through `[patch]` in [`Cargo.toml`](../Cargo.toml):
 
 - [`vendor/rune/`](../vendor/rune/README.md): just the `rune` crate from
-  `anomalyco/rune` at `bf546c9688c9d2cdcdb2663c3b6bb258b8419bbe` (MIT).
+  `anomalyco/rune` at `8a40d595204b5cdf53dff8306b263856ecee5237` (MIT).
   Upstream chooses Mailbox for frame-callback-paced Wayland surfaces. Rex keeps
-  its top-level presentation override, `Tx::system_dark`, GSettings bus handling
-  and 3 pt native titlebar drag threshold. The other Rune crates and eight
+  its top-level presentation override, `Tx::system_dark`, GSettings bus handling,
+  3 pt native titlebar drag threshold and a read-only `Runtime::ime_purpose` for
+  its tests. The other Rune crates and nine
   upstream registry patches use the same revision.
 - [`vendor/rexrs/`](../vendor/rexrs/REX-RUNE.md): `a10y/rexrs` at `780be3f` (MIT
   OR Apache-2.0), plus revision-27 generated types, explicit API-revision range

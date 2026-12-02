@@ -90,36 +90,60 @@ impl RuntimeCore {
         if ev.phase == GesturePhase::Ended { self.wheel_ended(); }
     }
 
-    /// Dismisses an active modal opted into [`crate::El::modal_wheel_outside`] on an outside,
-    /// non-momentum wheel and queues [`Action::WheelRepost`] so the delta routes to what lies
-    /// beneath once the dismissal commits and rebuilds hit-testing.
+    /// Dismisses an active modal ([`crate::El::modal_wheel_outside`]) or non-modal scrim
+    /// ([`crate::El::wheel_dismiss_below`]) on an outside non-momentum wheel and queues
+    /// [`Action::WheelRepost`] so the delta routes beneath once the dismissal commits.
     pub(super) fn dismiss_modal_on_wheel(&mut self, gesture: Attempt, ev: WheelEvent, phased: bool) -> bool {
         if ev.momentum { return false; }
         let owner_allows = matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked)
             || (!phased && matches!(self.scroll.wheel_owner(), WheelOwner::Vertical | WheelOwner::Horizontal(_)));
         if !owner_allows { return false; }
-        let Some(i) = self.active_modal() else { return false };
-        if self.point_in_modal(i, ev.x, ev.y) { return false; }
-        if !self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.wheel_outside && m.dismiss.is_some()) {
+        let target = if let Some(i) = self.active_modal()
+            && !self.point_in_modal(i, ev.x, ev.y)
+            && self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.wheel_outside && m.dismiss.is_some())
+        {
+            action::WheelRepostTarget::Modal { modal: self.tree.nodes[i].path.clone(), outer: self.outer_modal_path(i) }
+        } else if let Some(i) = self.chain_start(ev.x, ev.y)
+            && self.tree.nodes[i].focus.get().is_some_and(|f| f.wheel_dismiss)
+            && self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_press.is_some())
+            && !self.covered_by_overlay_above(i, ev.x, ev.y)
+        {
+            let outer = self.active_modal().map(|m| self.tree.nodes[m].path.clone());
+            action::WheelRepostTarget::Scrim { scrim: self.tree.nodes[i].path.clone(), outer }
+        } else {
             return false;
-        }
+        };
         if self.scroll.wheel_owner() != &WheelOwner::Unpicked {
             self.scroll.set_wheel_owner(gesture, WheelOwner::Unpicked);
             self.scroll.end_wheel_vertical();
         }
-        let modal = self.tree.nodes[i].path.clone();
-        let outer = self.outer_modal_path(i);
-        if !self.frame.queue.iter().any(|a| matches!(a, Action::Dismiss(p) if *p == modal)) {
-            self.frame.queue.push(Action::Dismiss(modal.clone()));
+        match &target {
+            action::WheelRepostTarget::Modal { modal, .. } => {
+                if !self.frame.queue.iter().any(|a| matches!(a, Action::Dismiss(p) if p == modal)) {
+                    self.frame.queue.push(Action::Dismiss(modal.clone()));
+                }
+            }
+            action::WheelRepostTarget::Scrim { scrim, .. } => {
+                if !self.frame.queue.iter().any(|a| matches!(a, Action::ScrimWheelDismiss(p) if p == scrim)) {
+                    self.frame.queue.push(Action::ScrimWheelDismiss(scrim.clone()));
+                }
+            }
         }
-        self.frame.queue.push(Action::WheelRepost(action::WheelRepost { modal, outer, gesture, ev, phased }));
+        self.frame.queue.push(Action::WheelRepost(action::WheelRepost { target, gesture, ev, phased }));
         true
     }
 
-    /// Same-frame outside-wheel repost: runs after `Action::Dismiss` commits so `ModalScope` and
+    /// Same-frame outside-wheel repost: runs after dismissal commits so `ModalScope` and
     /// hit-testing are freshly rebuilt for the post-dismiss tree.
     pub(super) fn run_wheel_repost(&mut self, app: &mut dyn AppDriver, repost: action::WheelRepost, one: &mut Tx) -> bool {
-        if !self.repost_allowed(&repost.modal, repost.outer.as_deref()) { return false; }
+        let allowed = match &repost.target {
+            action::WheelRepostTarget::Modal { modal, outer } => self.repost_allowed(modal, outer.as_deref()),
+            action::WheelRepostTarget::Scrim { scrim, outer } => {
+                self.tree.find_path(scrim, |i| !self.subtree_exiting(i) && !self.subtree_unmounted(i)).is_none()
+                    && self.active_modal().map(|i| self.tree.nodes[i].path.as_str()) == outer.as_deref()
+            }
+        };
+        if !allowed { return false; }
         if !self.tree.built {
             self.scene.present();
             self.begin_exit_mask();
@@ -597,6 +621,9 @@ impl RuntimeCore {
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
+        if self.record_raw_pointer_button(button, true) {
+            return;
+        }
         let (x, y) = self.locked_point(x, y);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(button);
@@ -632,15 +659,13 @@ impl RuntimeCore {
             return;
         };
         let n = &self.tree.nodes[i];
-        let r = n.target;
-        let [lx, ly] = self.to_local(i, x, y);
-        let d = Drag { phase: Phase::Down, x: lx, y: ly, w: r[2] - r[0], h: r[3] - r[1], start_x: lx, start_y: ly, dx: 0.0, dy: 0.0, data: 0.0, clicks: 1, cancelled: false, rtl: n.flow == crate::el::Flow::Rtl, window: [x, y], screen: self.screen_at(x, y), edge: None };
+        let d = self.down_drag(i, x, y, 1);
         let path = n.path.clone();
         let drag_handler = self.drags_with(i, button).then(|| n.handlers.on_drag.clone()).flatten();
         if drag_handler.is_some() { self.frame.queue.push(Action::Drag(path.clone(), d, button)); }
         self.pointer.clear_press_clicks();
         let now = self.now_clock();
-        self.pointer.press.hold(capture::Held::new(path, d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler));
+        self.pointer.hold_press(capture::Held::new(path, d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler));
     }
 
     /// Element `i` opted in to `button` ([`El::pointer_buttons`]); every element takes the
@@ -663,6 +688,11 @@ impl RuntimeCore {
 
     /// A mouse button came up at (x, y): the release of [`Self::button_down`].
     pub(crate) fn button_up(&mut self, app: &dyn ViewDriver, x: f32, y: f32, button: PointerButton) {
+        if !matches!(button, PointerButton::Primary | PointerButton::Secondary)
+            && self.record_raw_pointer_button(button, false)
+        {
+            return;
+        }
         let (x, y) = self.locked_point(x, y);
         self.pointer.note_button_up(button);
         self.pointer.release_tint(button);
@@ -701,14 +731,16 @@ impl RuntimeCore {
     /// composition, or which focused element should still hear its release if focus moves.
     pub(in crate::runtime) fn note_key_down(&mut self, app: &mut dyn AppDriver, repeat: bool) {
         let composing = self.composing(app);
-        self.kbd.note_key_down(composing, repeat);
+        let kbd = &mut self.kbd;
+        let focus = &kbd.focus;
+        kbd.key_releases.down(composing, repeat, || focus.owned());
     }
 
     /// Suppresses key releases that belong to an IME composition (while preedit is open, or
     /// the release of the key that confirmed or cancelled it).
     pub(in crate::runtime) fn eat_ime_key_up(&mut self, app: &mut dyn AppDriver) -> bool {
         let composing = self.composing(app);
-        self.kbd.eat_ime_key_up(composing)
+        self.kbd.key_releases.eat(composing)
     }
 
     /// A key release goes to the focused element and up through its ancestors, else to every
@@ -718,7 +750,7 @@ impl RuntimeCore {
         if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys { return false; }
         if self.eat_ime_key_up(app) { return false; }
         tx.focused = self.focused_key();
-        let pressed = self.kbd.route_key_release().and_then(|p| self.live_index(&p));
+        let pressed = self.kbd.key_releases.route().and_then(|p| self.live_index(&p));
         let focused = self.kbd.focus.path().and_then(|p| self.live_index(p));
         let secure = [pressed, focused].into_iter().flatten()
             .any(|i| self.tree.nodes[i].input.as_ref().is_some_and(|input| input.edit.is_secure()));

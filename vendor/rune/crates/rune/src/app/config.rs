@@ -40,6 +40,7 @@ pub(crate) fn normalize_wheel_line(points: f32) -> Option<f32> {
 /// together instead of drifting across bootstrap sites.
 pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_key_capture: Option<fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_ime: Option<fn(&mut S, &crate::Ime, &mut Tx) -> bool>,
@@ -77,6 +78,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
     fn clone(&self) -> Self {
         Self {
             on_focus: self.on_focus,
+            on_key_capture: self.on_key_capture,
             on_mods: self.on_mods,
             on_visibility: self.on_visibility,
             on_ime: self.on_ime,
@@ -102,6 +104,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
     fn default() -> Self {
         Self {
             on_focus: None,
+            on_key_capture: None,
             on_mods: None,
             on_visibility: None,
             on_ime: None,
@@ -173,6 +176,7 @@ impl<S: 'static> Runtime<S> {
     pub(crate) fn configure(&mut self, config: RuntimeConfig<S>) {
         let RuntimeConfig {
             on_focus,
+            on_key_capture,
             on_mods,
             on_visibility,
             on_ime,
@@ -193,6 +197,7 @@ impl<S: 'static> Runtime<S> {
         } = config;
         self.core_mut().set_reveal_fps(reveal_fps);
         self.hooks.on_focus = on_focus;
+        self.hooks.on_key_capture = on_key_capture;
         self.hooks.on_mods = on_mods;
         self.hooks.on_visibility = on_visibility;
         self.hooks.on_ime = on_ime;
@@ -351,21 +356,22 @@ impl<S: 'static> crate::App<S> {
         self
     }
 
-    /// Controls whether the swap chain synchronises presents to display scanout on macOS
-    /// (`CAMetalLayer.displaySyncEnabled`, default `true`). Ignored on Windows, Linux, iOS,
-    /// Android, and the web.
+    /// Controls whether the swap chain synchronises presents to display scanout on desktop
+    /// platforms (macOS, Windows, and Linux/BSD; default `true`). Ignored on iOS, Android, and
+    /// the web.
     ///
-    /// When `false` on macOS, the surface configures `PresentMode::AutoNoVsync`
-    /// (`displaySyncEnabled = false`) on both Rune's native Metal backend and `wgpu`'s Metal
-    /// backend while `CVDisplayLink` and its half-refresh admission guard continue to pace
-    /// submissions to the display refresh grid. This avoids Core Animation synced-drawable
-    /// backpressure that can hold continuously redrawing windows around 60–87 fps with multi-frame
-    /// lag on 120 Hz displays. Apple's `displaySyncEnabled = false` API explicitly allows tearing
-    /// (and higher `presentedTime` rates do not establish tear-free scanout), so vsync stays on
-    /// by default.
+    /// When `false` on desktop, the surface configures `PresentMode::AutoNoVsync`, which resolves
+    /// to `Immediate`, then `Mailbox`, then `Fifo` according to the surface's advertised
+    /// capabilities:
+    /// - On macOS, disables `CAMetalLayer.displaySyncEnabled` on both Rune's native Metal backend
+    ///   and `wgpu`'s Metal backend while `CVDisplayLink` and its half-refresh admission guard
+    ///   continue to pace submissions to the display refresh grid.
+    /// - On Windows and Linux, presents without waiting for vblank so games and benchmarks can
+    ///   measure frame cost or cut input latency. Idle windows still draw nothing; animating
+    ///   windows pace themselves through their redraw and wake requests.
     ///
-    /// Applied at surface creation and GPU surface reattach. Ignored on platforms where the swap
-    /// chain's vsync or compositor frame callback paces redraws.
+    /// Tearing is allowed when vsync is disabled, so vsync stays `true` by default. Applied at
+    /// surface creation, Windows CPU-to-GPU handover, and GPU surface reattach.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, el};

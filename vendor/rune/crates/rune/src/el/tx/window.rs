@@ -279,14 +279,19 @@ impl Tx {
         self.cold_mut().window_size_limits = Some(crate::window::spec::WindowSizeLimits::new(min, max));
     }
 
-    /// Constrains this window's content area to `ratio = Some((width, height))` during user
-    /// edge/corner resizes, or clears the constraint with `None` (or any non-positive /
-    /// non-finite ratio). Retained across native window recreation; last call in a turn wins.
+    /// Constrains this window's content area to `ratio = Some((width, height))`, or clears the
+    /// constraint with `None` (or any non-positive / non-finite ratio). Retained across native
+    /// window recreation; last call in a turn wins, and applies before any
+    /// [`Self::resize_window`] or [`Self::resize_window_instant`] queued in the same turn.
     ///
-    /// Enforced on macOS (`NSWindow.contentAspectRatio`), Windows (`WM_SIZING` content-area
-    /// adjustment, composing with `min_size`/`max_size`), and X11 (`WM_NORMAL_HINTS` `PAspect`).
-    /// Ignored on Wayland (which exposes no toplevel aspect-ratio protocol), iOS, Android, web,
-    /// overlays, and headless runs.
+    /// During user edge/corner resizes, enforced on macOS (`NSWindow.contentAspectRatio`),
+    /// Windows (`WM_SIZING` content-area adjustment, composing with `min_size`/`max_size`), and
+    /// X11 (`WM_NORMAL_HINTS` `PAspect`); Wayland exposes no toplevel aspect-ratio protocol for
+    /// user drags. During programmatic resizes ([`Self::resize_window`],
+    /// [`Self::resize_window_instant`], [`WindowHandle::resize`](crate::WindowHandle::resize)),
+    /// any request larger than the screen's usable area (or `max_size`) scales its content area
+    /// down proportionally to preserve `ratio` without shrinking below `min_size`. Ignored on
+    /// iOS, Android, web, overlays, and headless runs without a desktop.
     ///
     /// ```no_run
     /// use rune::{El, el};
@@ -305,7 +310,12 @@ impl Tx {
     /// (default [`ResizeAnchor::TopLeft`](crate::ResizeAnchor::TopLeft)) stays put, and both
     /// the resulting frame size and position are clamped to the usable area of the window's
     /// screen (below the menu bar and above the Dock on macOS, inside the work area on Windows
-    /// and X11) without shrinking below the window's minimum size. The frame moves
+    /// and X11) without shrinking below the window's minimum size. When an aspect ratio is
+    /// active ([`App::aspect_ratio`](crate::App::aspect_ratio), [`Self::set_window_aspect_ratio`],
+    /// or [`WindowHandle::set_aspect_ratio`](crate::WindowHandle::set_aspect_ratio)) and the
+    /// requested frame overflows the usable area (or `max_size`), the content area scales down
+    /// proportionally to fit inside the available content space at that ratio (still never below
+    /// the minimum size) rather than clamping each axis independently. The frame moves
     /// on this change's spring (`Tx::motion`, else `tok::motion::DEFAULT`), so content laid
     /// out against the window's edges follows it frame by frame; `Tx::instant` or reduced
     /// motion jumps. On macOS it animates; Windows and Linux resize at once, and on Wayland
@@ -396,5 +406,71 @@ impl Tx {
     /// ```
     pub fn window_maximized(&self) -> bool {
         self.window_maximized
+    }
+
+    /// Sets this window's programmatic pointer grab and cursor visibility mode
+    /// ([`PointerMode`](crate::PointerMode)).
+    ///
+    /// Callable from `AppSpec::poll`, element handlers, or `Runtime::update`. Calling this with
+    /// the same mode every frame is a no-op (no allocation, no view rebuild, and no OS call). When
+    /// called multiple times in one turn, the last call wins.
+    ///
+    /// - **Focus:** Rune releases any active grab and cursor hide when the window loses focus and
+    ///   automatically re-acquires the requested mode when focus returns.
+    /// - **Escape:** unlike declarative [`El::pointer_lock`](crate::El::pointer_lock), programmatic
+    ///   pointer mode does not consume Escape; key handlers still receive it so app code decides
+    ///   when to release.
+    /// - **Fallbacks & platforms:** on platforms where `PointerGrab::Locked` is unsupported (such
+    ///   as X11), Rune falls back to `PointerGrab::Confined`. On macOS, `PointerGrab::Confined` is
+    ///   unsupported and reports `PointerGrab::None`. On web (where browsers require a user gesture
+    ///   for pointer lock), iOS, Android, native overlays, and headless `Runtime`s, this is a
+    ///   no-op and [`Self::pointer_mode`] / [`crate::Cx::pointer_mode`] stay
+    ///   [`PointerMode::FREE`](crate::PointerMode::FREE).
+    ///
+    /// Read the platform-applied mode back with [`Self::pointer_mode`] or
+    /// [`crate::Cx::pointer_mode`].
+    ///
+    /// ```
+    /// # use rune::{PointerMode, Tx};
+    /// let mut tx = Tx::default();
+    /// tx.set_pointer_mode(PointerMode::locked());
+    /// assert_eq!(tx.pointer_mode(), PointerMode::FREE);
+    /// ```
+    pub fn set_pointer_mode(&mut self, mode: crate::PointerMode) {
+        self.pointer_mode_set = Some(mode);
+    }
+
+    /// The programmatic pointer mode currently applied by the host window
+    /// ([`PointerMode`](crate::PointerMode)), matching
+    /// [`crate::Cx::pointer_mode`](crate::Cx::pointer_mode).
+    ///
+    /// Reports what the platform actually granted (for example `PointerGrab::Confined` when
+    /// `PointerGrab::Locked` fell back on X11), and `PointerMode::FREE` while the window is
+    /// unfocused, unsupported (web, iOS, Android, native overlays), in a headless `Runtime`, or on
+    /// a standalone `Tx::default()`.
+    #[inline]
+    pub fn pointer_mode(&self) -> crate::PointerMode {
+        self.pointer_mode
+    }
+
+    /// Drains the summed raw relative mouse motion `[dx, dy]` in logical points accumulated while
+    /// programmatic pointer mode was grabbed or hidden, resetting the accumulator to `[0.0, 0.0]`.
+    ///
+    /// Returns `[0.0, 0.0]` when no raw motion arrived or when programmatic pointer mode is free.
+    #[inline]
+    pub fn take_raw_pointer_motion(&mut self) -> [f32; 2] {
+        self.raw_pointer.as_ref().map_or([0.0, 0.0], |raw| raw.borrow_mut().take_motion())
+    }
+
+    /// Drains all mouse button press and release events recorded while programmatic pointer mode
+    /// was grabbed or hidden, in arrival order.
+    ///
+    /// Every button change is recorded regardless of what element is under the pointer (including a
+    /// second button pressed during a drag). Under `PointerGrab::Locked`, button events are
+    /// diverted from elements; under `PointerGrab::Confined` or cursor-hidden-only mode, normal
+    /// element hit-testing and handlers continue alongside this stream.
+    #[inline]
+    pub fn take_raw_pointer_buttons(&mut self) -> Vec<crate::PointerButtonEvent> {
+        self.raw_pointer.as_ref().map_or_else(Vec::new, |raw| raw.borrow_mut().take_buttons())
     }
 }

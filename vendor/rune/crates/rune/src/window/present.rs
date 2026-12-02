@@ -147,7 +147,7 @@ fn default_label(mode: wgpu::PresentMode) -> &'static str {
     }
 }
 
-/// Uses the capabilities already queried by `surface_config_with`.
+/// Uses the capabilities already queried by `surface_config_scoped`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn override_mode(
     default: wgpu::PresentMode,

@@ -222,7 +222,7 @@ fn operation(mask: usize) -> usize {
 }
 
 /// What each item of `pb` gives a drop, in order. An item that gives nothing is left out.
-unsafe fn items(pb: &NSPasteboard) -> Vec<(Retained<NSPasteboardItem>, Item)> {
+fn items(pb: &NSPasteboard) -> Vec<(Retained<NSPasteboardItem>, Item)> {
     let promises: Vec<String> = promise_types().iter().map(|t| t.to_string()).collect();
     let Some(list) = pb.pasteboardItems() else { return Vec::new() };
     list.to_vec().into_iter().filter_map(|item| {
@@ -373,43 +373,118 @@ fn drop_step(paths: Vec<PathBuf>, at: (f32, f32)) -> FileStep {
     if paths.is_empty() { FileStep::Leave } else { FileStep::Drop(paths, Some(at)) }
 }
 
+/// A promise drop's `NSFilePromiseReceiver`s, kept until the drop lands and then released on the
+/// main thread rather than on the operation queue's worker.
+struct Receivers {
+    _held: Vec<Retained<AnyObject>>,
+}
+
+// SAFETY: retain counts are atomic, and `Drop` hops onto the main queue whenever `Receivers`
+// drops off the main thread so AppKit `NSFilePromiseReceiver`s never deallocate off main.
+unsafe impl Send for Receivers {}
+
+impl Drop for Receivers {
+    fn drop(&mut self) {
+        if !self._held.is_empty() && objc2::MainThreadMarker::new().is_none() {
+            struct MainDrop(Vec<Retained<AnyObject>>);
+            // SAFETY: moved exclusively onto the main dispatch queue to be dropped on the main thread.
+            unsafe impl Send for MainDrop {}
+            impl MainDrop {
+                fn release(self) {
+                    drop(self.0);
+                }
+            }
+            let held = MainDrop(std::mem::take(&mut self._held));
+            crate::platform::main_queue::on_main(move || held.release());
+        }
+    }
+}
+
 /// Delivers a completed background drop onto the main dispatch queue, waking winit's run loop so
-/// `Host::flush_files` drains it on the next turn.
-fn deliver_on_main(key: usize, token: u64, paths: Vec<PathBuf>, at: (f32, f32)) {
+/// `Host::flush_files` drains it on the next turn, and releases the drop's receivers there.
+fn deliver_on_main(key: usize, token: u64, paths: Vec<PathBuf>, at: (f32, f32), keep: &Mutex<Option<Receivers>>) {
+    let receivers = keep.lock().unwrap_or_else(|e| e.into_inner()).take();
     let step = drop_step(paths, at);
     crate::platform::main_queue::on_main(move || {
         push_for(key, token, step);
+        drop(receivers);
     });
 }
 
+/// Where a `PendingDrop` stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Join {
+    /// Receivers are still being asked for their files, so more pieces may be expected.
+    Registering,
+    /// Every piece is expected: the drop lands when the last one finishes.
+    Waiting,
+    /// The drop was handed on; a later piece changes nothing.
+    Delivered,
+}
+
 /// Joins concurrent asynchronous drop work (a background image-writer task and/or
-/// `NSFilePromiseReceiver` callbacks) into one `FileStep::Drop` preserving item order.
+/// `NSFilePromiseReceiver` callbacks) into one `FileStep::Drop` preserving item order. It hands
+/// the paths on once: a callback after that, or one more than expected, is ignored.
 struct PendingDrop {
-    remaining: usize,
+    join: Join,
+    /// Pieces expected; a piece can finish before `add_expected` counts it, while `Registering`.
+    expected: usize,
+    finished: usize,
     leading: Vec<PathBuf>,
     promised: Vec<PathBuf>,
 }
 
 impl PendingDrop {
+    /// A join waiting on `remaining` pieces.
+    #[cfg(test)]
     fn new(remaining: usize, leading: Vec<PathBuf>) -> Self {
-        Self { remaining, leading, promised: Vec::new() }
+        Self { join: Join::Waiting, expected: remaining, finished: 0, leading, promised: Vec::new() }
+    }
+
+    /// A join whose pieces are counted with `add_expected` until `finish_registering`.
+    fn registering(leading: Vec<PathBuf>) -> Self {
+        Self { join: Join::Registering, expected: 0, finished: 0, leading, promised: Vec::new() }
+    }
+
+    fn add_expected(&mut self, pieces: usize) {
+        if self.join == Join::Registering {
+            self.expected = self.expected.saturating_add(pieces);
+        }
+    }
+
+    fn finish_registering(&mut self) -> Option<Vec<PathBuf>> {
+        if self.join == Join::Registering {
+            self.join = Join::Waiting;
+        }
+        self.deliver_if_done()
     }
 
     fn finish_leading(&mut self, leading: Vec<PathBuf>) -> Option<Vec<PathBuf>> {
+        if self.join == Join::Delivered {
+            return None;
+        }
         self.leading = leading;
         self.complete_one()
     }
 
     fn finish_promise(&mut self, path: Option<PathBuf>) -> Option<Vec<PathBuf>> {
+        if self.join == Join::Delivered {
+            return None;
+        }
         self.promised.extend(path);
         self.complete_one()
     }
 
     fn complete_one(&mut self) -> Option<Vec<PathBuf>> {
-        self.remaining = self.remaining.saturating_sub(1);
-        if self.remaining > 0 {
+        self.finished = self.finished.saturating_add(1);
+        self.deliver_if_done()
+    }
+
+    fn deliver_if_done(&mut self) -> Option<Vec<PathBuf>> {
+        if self.join != Join::Waiting || self.finished < self.expected {
             return None;
         }
+        self.join = Join::Delivered;
         let mut paths = std::mem::take(&mut self.leading);
         paths.extend(std::mem::take(&mut self.promised));
         Some(paths)
@@ -487,26 +562,73 @@ unsafe fn update(this: &AnyObject, info: &AnyObject) -> usize {
     })
 }
 
+/// Runs an AppKit drag callback's body. A panic answers `refused` instead of unwinding into
+/// AppKit, which would abort the app.
+fn contained<T>(refused: T, body: impl FnOnce() -> T) -> T {
+    contained_named("drop callback", refused, body)
+}
+
+fn contained_named<T>(what: &str, refused: T, body: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or_else(|_| {
+        eprintln!("rune: {what} panicked");
+        refused
+    })
+}
+
+fn expected_promise_files(names_count: usize, types_count: usize) -> usize {
+    if names_count > 0 { names_count } else { types_count.max(1) }
+}
+
+fn make_promise_reader(
+    key: usize,
+    token: u64,
+    at: (f32, f32),
+    pending_files: Arc<Mutex<PendingDrop>>,
+    keep_files: Arc<Mutex<Option<Receivers>>>,
+    extract: impl Fn(*mut NSURL, *mut NSError) -> Option<PathBuf> + 'static,
+) -> block2::RcBlock<dyn Fn(*mut NSURL, *mut NSError)> {
+    block2::RcBlock::new(move |url: *mut NSURL, error: *mut NSError| {
+        contained_named("file promise reader", (), || {
+            let path = extract(url, error);
+            let done = {
+                let mut p = pending_files.lock().unwrap_or_else(|e| e.into_inner());
+                p.finish_promise(path)
+            };
+            if let Some(paths) = done {
+                deliver_on_main(key, token, paths, at, &keep_files);
+            }
+        });
+    })
+}
+
 unsafe extern "C" fn entered(this: &AnyObject, _: Sel, info: &AnyObject) -> usize {
     // SAFETY: AppKit invokes `-draggingEntered:` on the main thread with this subclassed `NSView` and a live `NSDraggingInfo`.
-    unsafe { update(this, info) }
+    contained(0, || unsafe { update(this, info) })
 }
 
 unsafe extern "C" fn updated(this: &AnyObject, _: Sel, info: &AnyObject) -> usize {
     // SAFETY: AppKit invokes `-draggingUpdated:` on the main thread with this subclassed `NSView` and a live `NSDraggingInfo`.
-    unsafe { update(this, info) }
+    contained(0, || unsafe { update(this, info) })
 }
 
 unsafe extern "C" fn exited(this: &AnyObject, _: Sel, _info: *mut AnyObject) {
-    if over(key(this)) { push(key(this), FileStep::Leave); }
+    contained((), || if over(key(this)) { push(key(this), FileStep::Leave); });
 }
 
-unsafe extern "C" fn prepare(this: &AnyObject, _: Sel, _info: &AnyObject) -> Bool { Bool::new(over(key(this))) }
+unsafe extern "C" fn prepare(this: &AnyObject, _: Sel, _info: &AnyObject) -> Bool {
+    contained(Bool::NO, || Bool::new(over(key(this))))
+}
 
 /// The drop: files at once, image data copied synchronously from the live pasteboard and written
 /// off the UI thread, and file promises once their sources have written them, all in one
 /// `FileStep::Drop`.
 unsafe extern "C" fn perform(this: &AnyObject, _: Sel, info: &AnyObject) -> Bool {
+    // SAFETY: AppKit invokes `-performDragOperation:` on the main thread with this subclassed
+    // `NSView` and a live `NSDraggingInfo`.
+    contained(Bool::NO, || unsafe { perform_drop(this, info) })
+}
+
+unsafe fn perform_drop(this: &AnyObject, info: &AnyObject) -> Bool {
     let key = key(this);
     autoreleasepool(|_| {
         // SAFETY: AppKit invokes `-performDragOperation:` on the main thread with this subclassed
@@ -575,47 +697,56 @@ unsafe fn receive(
     at: (f32, f32),
 ) -> Result<(), Vec<StagedEntry>> {
     // SAFETY: called on the main thread with a live `NSPasteboard`; Objective-C selectors match
-    // `NSPasteboard`/`NSFilePromiseReceiver`/`NSOperationQueue`, `keep` retains each receiver
-    // until its reader block finishes (where AppKit passes a live `NSURL` when `error` is null),
-    // and `deliver_on_main` hops back to the main queue before touching thread-local state.
+    // `NSPasteboard`/`NSFilePromiseReceiver`/`NSOperationQueue`, `keep` retains every receiver
+    // until the drop lands (where AppKit passes a live `NSURL` when `error` is null), and
+    // `deliver_on_main` hops back to the main queue before touching thread-local state.
     unsafe {
-        let classes = NSArray::from_retained_slice(&[Retained::<AnyObject>::retain(class!(NSFilePromiseReceiver) as *const AnyClass as *mut AnyObject).unwrap()]);
+        let Some(class) = AnyClass::get(c"NSFilePromiseReceiver") else { return Err(entries) };
+        let Some(class) = Retained::<AnyObject>::retain(class as *const AnyClass as *mut AnyObject) else { return Err(entries) };
+        let classes = NSArray::from_retained_slice(&[class]);
         let Some(receivers): Option<Retained<NSArray<AnyObject>>> = msg_send![pb, readObjectsForClasses: &*classes, options: &*NSDictionary::<NSString, AnyObject>::new()]
         else { return Err(entries) };
         let receivers = receivers.to_vec();
-        let files: usize = receivers.iter().map(|r| {
-            let types: Retained<NSArray<NSString>> = msg_send![r, fileTypes];
-            types.count().max(1)
-        }).sum();
-        if files == 0 { return Err(entries); }
+        if receivers.is_empty() { return Err(entries); }
         let Some(dir) = drop_dir() else { return Err(entries) };
         // The sources write off the main thread; staged images run on their own worker; the drop
-        // is queued back on the main queue once every piece has finished.
+        // is queued back on the main queue once every piece has finished, and not before every
+        // receiver has been asked (a fast source can answer while the next is still being asked).
         let queue: Retained<AnyObject> = msg_send![class!(NSOperationQueue), new];
         let leading = if has_images { Vec::new() } else { plain_file_paths(&entries) };
-        let pending = Arc::new(Mutex::new(PendingDrop::new(files + usize::from(has_images), leading)));
+        let pending = Arc::new(Mutex::new(PendingDrop::registering(leading)));
+        pending.lock().unwrap_or_else(|e| e.into_inner()).add_expected(usize::from(has_images));
+        // The receivers live until the drop lands, and go on the main thread.
+        let keep = Arc::new(Mutex::new(Some(Receivers { _held: receivers.clone() })));
         let destination = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&dir.to_string_lossy()), true);
         for receiver in &receivers {
-            let pending = pending.clone();
-            // The receiver lives until its files are in.
-            let keep = receiver.clone();
-            let reader = block2::RcBlock::new(move |url: *mut NSURL, error: *mut NSError| {
-                let _ = &keep;
-                let path = if error.is_null() { url.as_ref().and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string())) } else { None };
-                let done = {
-                    let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
-                    p.finish_promise(path)
-                };
-                if let Some(paths) = done {
-                    deliver_on_main(key, token, paths, at);
-                }
-            });
+            let reader = make_promise_reader(
+                key,
+                token,
+                at,
+                pending.clone(),
+                keep.clone(),
+                |url, error| {
+                    if error.is_null() {
+                        url.as_ref().and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string()))
+                    } else {
+                        None
+                    }
+                },
+            );
             let _: () = msg_send![receiver, receivePromisedFilesAtDestination: &*destination, options: &*NSDictionary::<NSString, AnyObject>::new(),
                 operationQueue: &*queue, reader: &*reader];
+            // `fileNames` is populated once `receivePromisedFilesAtDestination:` is called and
+            // matches the actual promised files even when `fileTypes` advertises multiple UTIs.
+            let types: Option<Retained<NSArray<NSString>>> = msg_send![receiver, fileTypes];
+            let names: Option<Retained<NSArray<NSString>>> = msg_send![receiver, fileNames];
+            let files = expected_promise_files(names.map_or(0, |n| n.count()), types.map_or(0, |t| t.count()));
+            pending.lock().unwrap_or_else(|e| e.into_inner()).add_expected(files);
         }
         if has_images {
             let fallback_files = plain_file_paths(&entries);
             let pending_imgs = pending.clone();
+            let keep_imgs = keep.clone();
             let spawned = std::thread::Builder::new()
                 .name("rune-drop-write".into())
                 .spawn(move || {
@@ -625,7 +756,7 @@ unsafe fn receive(
                         p.finish_leading(leading)
                     };
                     if let Some(paths) = done {
-                        deliver_on_main(key, token, paths, at);
+                        deliver_on_main(key, token, paths, at, &keep_imgs);
                     }
                 });
             if spawned.is_err() {
@@ -634,9 +765,13 @@ unsafe fn receive(
                     p.finish_leading(fallback_files)
                 };
                 if let Some(paths) = done {
-                    deliver_on_main(key, token, paths, at);
+                    deliver_on_main(key, token, paths, at, &keep);
                 }
             }
+        }
+        let done = pending.lock().unwrap_or_else(|e| e.into_inner()).finish_registering();
+        if let Some(paths) = done {
+            deliver_on_main(key, token, paths, at, &keep);
         }
         Ok(())
     }
@@ -645,3 +780,107 @@ unsafe fn receive(
 #[cfg(test)]
 #[path = "drop_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod promise_receiver_tests {
+    use super::*;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFRunLoopDefaultMode: *const c_void;
+        fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, return_after_source_handled: u8) -> i32;
+    }
+
+    static DEALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static DEALLOC_ON_MAIN: AtomicBool = AtomicBool::new(false);
+
+    fn make_dealloc_probe() -> Retained<AnyObject> {
+        static CLASS: std::sync::OnceLock<&'static AnyClass> = std::sync::OnceLock::new();
+        let cls = *CLASS.get_or_init(|| {
+            let mut builder = ClassBuilder::new(c"RuneDropDeallocProbe", class!(NSObject))
+                .expect("register RuneDropDeallocProbe");
+            unsafe extern "C" fn dealloc(this: *mut AnyObject, _cmd: Sel) {
+                DEALLOC_ON_MAIN.store(objc2::MainThreadMarker::new().is_some(), Ordering::SeqCst);
+                DEALLOC_COUNT.fetch_add(1, Ordering::SeqCst);
+                // SAFETY: `[super dealloc]` forwards to `NSObject`'s `-dealloc` at the end of teardown.
+                unsafe {
+                    let superclass = class!(NSObject);
+                    let _: () = objc2::msg_send![super(this, superclass), dealloc];
+                }
+            }
+            // SAFETY: `-dealloc` has signature `v@:` on `NSObject`.
+            unsafe {
+                builder.add_method(sel!(dealloc), dealloc as unsafe extern "C" fn(_, _));
+            }
+            builder.register()
+        });
+        // SAFETY: `+[RuneDropDeallocProbe new]` returns a fresh +1 retained `NSObject` subclass.
+        unsafe { msg_send![cls, new] }
+    }
+
+    #[test]
+    fn expected_promise_files_prefers_file_names_over_multi_uti_file_types() {
+        assert_eq!(expected_promise_files(1, 3), 1, "one file advertised under three UTIs expects one callback");
+        assert_eq!(expected_promise_files(3, 1), 3, "legacy multi-file single-UTI promise expects three callbacks");
+        assert_eq!(expected_promise_files(0, 2), 2, "empty fileNames falls back to fileTypes count");
+        assert_eq!(expected_promise_files(0, 0), 1, "empty fileNames and fileTypes still expects at least one");
+    }
+
+    #[test]
+    fn promise_reader_block_contains_panics_across_objc_block_abi() {
+        let pending = Arc::new(Mutex::new(PendingDrop::new(1, Vec::new())));
+        let keep = Arc::new(Mutex::new(None));
+        let reader = make_promise_reader(
+            0xdead,
+            1,
+            (0.0, 0.0),
+            pending.clone(),
+            keep,
+            |_, _| panic!("reader panic"),
+        );
+        reader.call((std::ptr::null_mut(), std::ptr::null_mut()));
+        assert_eq!(pending.lock().unwrap().finished, 0);
+    }
+
+    #[test]
+    fn receivers_dropped_off_main_deallocate_on_main_thread() {
+        crate::testing::on_main();
+    }
+
+    fn receivers_dropped_off_main_deallocate_on_main_thread_on_main(_mtm: objc2::MainThreadMarker) {
+        DEALLOC_COUNT.store(0, Ordering::SeqCst);
+        DEALLOC_ON_MAIN.store(false, Ordering::SeqCst);
+
+        let receivers = Receivers { _held: vec![make_dealloc_probe()] };
+        std::thread::spawn(move || {
+            assert!(objc2::MainThreadMarker::new().is_none());
+            drop(receivers);
+        })
+        .join()
+        .expect("worker thread");
+
+        assert_eq!(
+            DEALLOC_COUNT.load(Ordering::SeqCst),
+            0,
+            "Receivers dropped on a worker thread must not deallocate AppKit objects there",
+        );
+
+        for _ in 0..50 {
+            if DEALLOC_COUNT.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            // SAFETY: called on the real main thread to drain `_dispatch_main_q`.
+            unsafe {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, 1);
+            }
+        }
+        assert_eq!(DEALLOC_COUNT.load(Ordering::SeqCst), 1);
+        assert!(DEALLOC_ON_MAIN.load(Ordering::SeqCst), "probe must deallocate on the main thread");
+    }
+
+    crate::testing::register_main_thread_tests! {
+        receivers_dropped_off_main_deallocate_on_main_thread => receivers_dropped_off_main_deallocate_on_main_thread_on_main,
+    }
+}

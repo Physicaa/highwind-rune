@@ -1,3 +1,6 @@
+// The arguments are written as they would be passed by reference; the extra `&` is noise.
+#![allow(clippy::needless_borrow)]
+
 use super::*;
 
 /// Called by `scripts/precompile-metal-shaders.sh` (`--ignored --exact --nocapture`) to emit

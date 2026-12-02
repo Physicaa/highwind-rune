@@ -35,6 +35,7 @@ pub(super) struct PendingApp {
     pub(super) embedded: bool,
     pub(super) document: bool,
     pub(super) fit_height: bool,
+    pub(super) transparent: bool,
     pub(super) srgb_blend: bool,
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
@@ -178,7 +179,7 @@ impl dyn WebApp + '_ {
         event: &winit::event::KeyEvent,
         mods: winit::keyboard::ModifiersState,
     ) -> bool {
-        self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, None))
+        self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, None, false))
     }
 
     pub(super) fn touch_at(&mut self, touch: &winit::event::Touch, time: f64) {
@@ -232,13 +233,14 @@ pub(super) struct TypedWebApp<S: 'static> {
 
 impl<S: 'static> TypedWebApp<S> {
     pub(super) fn pending(mut app: App<S>) -> Result<PendingApp, String> {
-        PendingApp::check(app.has_overlays || !app.windows.is_empty(), !app.open || app.on_window.is_some())?;
+        PendingApp::check(app.has_overlays || !app.windows.is_empty(), !app.open || app.on_window.is_some() || app.on_window_released.is_some())?;
         let document = app.web_document;
         let embedded = app.web_inline() && !document;
         let title = app.spec.title;
         let size = app.spec.size;
         let canvas_id = app.canvas_id.take();
         let fit_height = app.fit_content_height;
+        let transparent = app.window_options.transparent;
         let srgb_blend = app.runtime.srgb_blend;
         let cpu_first = app.cpu_first;
         let gpu_loss_policy = app.gpu_loss_policy;
@@ -273,6 +275,7 @@ impl<S: 'static> TypedWebApp<S> {
             embedded,
             document,
             fit_height,
+            transparent,
             srgb_blend,
             cpu_first,
             gpu_loss_policy,

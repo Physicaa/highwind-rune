@@ -37,21 +37,27 @@ pub(super) enum OutsideSecondary {
     DismissRepost,
 }
 
-/// Google Chrome's per-OS policy for a secondary press outside an active modal: non-dismissible
-/// modals swallow everywhere, non-menu modals (dialogs, selects) dismiss and swallow everywhere,
-/// and menu modals dismiss and repost on Windows while dismissing and swallowing on macOS, Linux
-/// and web.
+/// Policy for a secondary press outside an active modal: non-dismissible modals swallow
+/// everywhere; otherwise `secondary_repost` (`El::modal_secondary_repost`) overrides the
+/// default when set (`Some(true)` -> `DismissRepost`, `Some(false)` -> `DismissSwallow`),
+/// and `None` keeps Google Chrome's per-OS split (menu modals dismiss and repost on Windows,
+/// while dismissing and swallowing on macOS, Linux, web, and non-menu modals everywhere).
 pub(super) const fn outside_secondary_policy(
     platform: SecondaryPlatform,
     is_menu: bool,
     can_dismiss_outside: bool,
+    secondary_repost: Option<bool>,
 ) -> OutsideSecondary {
     if !can_dismiss_outside {
         return OutsideSecondary::Swallow;
     }
-    match (platform, is_menu) {
-        (SecondaryPlatform::Windows, true) => OutsideSecondary::DismissRepost,
-        _ => OutsideSecondary::DismissSwallow,
+    match secondary_repost {
+        Some(true) => OutsideSecondary::DismissRepost,
+        Some(false) => OutsideSecondary::DismissSwallow,
+        None => match (platform, is_menu) {
+            (SecondaryPlatform::Windows, true) => OutsideSecondary::DismissRepost,
+            _ => OutsideSecondary::DismissSwallow,
+        },
     }
 }
 
@@ -131,7 +137,7 @@ impl RuntimeCore {
 
     /// Whether active modal `i` is a menu modal (`role == "menu"` on itself or a direct child),
     /// excluding dialogs (`"dialog"`) and select listboxes (`"listbox"`).
-    fn is_menu_modal(&self, i: usize) -> bool {
+    pub(in crate::runtime) fn is_menu_modal(&self, i: usize) -> bool {
         let menu = |j: usize| self.tree.nodes[j].role == "menu";
         menu(i) || (i + 1..self.tree.nodes.len())
             .take_while(|&j| self.tree.nodes[j].parent.is_some_and(|p| p >= i))
@@ -171,6 +177,9 @@ impl RuntimeCore {
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
+        if self.record_raw_pointer_button(crate::PointerButton::Secondary, true) {
+            return;
+        }
         let (x, y) = self.locked_point(x, y);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(crate::PointerButton::Secondary);
@@ -184,9 +193,10 @@ impl RuntimeCore {
             && !self.point_in_modal(i, x, y)
         {
             self.pointer.clear_tint();
-            let can_dismiss_outside = self.tree.nodes[i].handlers.modal.as_ref()
-                .is_some_and(|m| m.outside && m.dismiss.is_some());
-            match outside_secondary_policy(platform, self.is_menu_modal(i), can_dismiss_outside) {
+            let modal = self.tree.nodes[i].handlers.modal.as_ref();
+            let can_dismiss_outside = modal.is_some_and(|m| m.outside && m.dismiss.is_some());
+            let secondary_repost = modal.and_then(|m| m.secondary_repost);
+            match outside_secondary_policy(platform, self.is_menu_modal(i), can_dismiss_outside, secondary_repost) {
                 OutsideSecondary::Swallow => {
                     self.pointer.set_secondary(capture::Secondary::Dismissed);
                 }
@@ -231,26 +241,7 @@ impl RuntimeCore {
             return false;
         };
         let n = &self.tree.nodes[di];
-        let r = n.target;
-        let [lx, ly] = self.to_local(di, x, y);
-        let d = Drag {
-            phase: Phase::Down,
-            x: lx,
-            y: ly,
-            w: r[2] - r[0],
-            h: r[3] - r[1],
-            start_x: lx,
-            start_y: ly,
-            dx: 0.0,
-            dy: 0.0,
-            data: 0.0,
-            clicks: 1,
-            cancelled: false,
-            rtl: n.flow == crate::el::Flow::Rtl,
-            window: [x, y],
-            screen: self.screen_at(x, y),
-            edge: None,
-        };
+        let d = self.down_drag(di, x, y, 1);
         let path = n.path.clone();
         let drag_handler = n.handlers.on_drag.clone();
         if drag_handler.is_some() {
@@ -258,7 +249,7 @@ impl RuntimeCore {
         }
         self.pointer.clear_press_clicks();
         let now = self.now_clock();
-        self.pointer.press.hold(
+        self.pointer.hold_press(
             capture::Held::new(path, d, crate::PointerButton::Secondary, (x, y), now, false, None)
                 .drag_handler(drag_handler),
         );
@@ -282,9 +273,9 @@ impl RuntimeCore {
             return "app";
         }
         let (path, link) = match self.pointer.secondary() {
-            capture::Secondary::Dismissed => return "app",
+            capture::Secondary::Dismissed | capture::Secondary::DismissRepost { .. } => return "app",
             capture::Secondary::Held { path, link, .. } => (path, link),
-            capture::Secondary::Up | capture::Secondary::DismissRepost { .. } => return "",
+            capture::Secondary::Up => return "",
         };
         let Some(i) = self.live(path) else { return "" };
         let n = &self.tree.nodes[i];
@@ -329,6 +320,9 @@ impl RuntimeCore {
     }
 
     pub(crate) fn secondary_up(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
+        if self.record_raw_pointer_button(crate::PointerButton::Secondary, false) {
+            return;
+        }
         let (x, y) = self.locked_point(x, y);
         self.pointer.note_button_up(crate::PointerButton::Secondary);
         let mut drag_left = false;
@@ -539,3 +533,7 @@ impl RuntimeCore {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "modal_secondary_repost_tests.rs"]
+mod modal_secondary_repost_tests;

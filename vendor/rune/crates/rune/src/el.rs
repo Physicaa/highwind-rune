@@ -21,6 +21,11 @@ pub(crate) mod data;
 mod direction;
 pub(crate) mod drop;
 pub(crate) mod effect;
+
+/// An effect slot (`El::effect`): size it like any box.
+pub fn effect(mark: u32) -> El {
+    base(FlexDirection::Row).effect(mark)
+}
 mod element_info;
 mod enter_delay;
 mod focus;
@@ -47,6 +52,13 @@ mod selection_scope;
 mod selection_style;
 mod sticky;
 mod text;
+
+pub fn text(content: impl Into<String>) -> El {
+    let mut e = base(FlexDirection::Row);
+    e.role = RoleTag::TEXT;
+    e.text = Some(crate::cold::SharedBox::new(TextSpec::new(content.into())));
+    e
+}
 mod text_spec;
 mod tx;
 pub(crate) mod virtual_list;
@@ -71,13 +83,14 @@ pub use handlers::{Drag, Phase, PointerEvent, PointerPress, SwipeEdge};
 pub(crate) use handlers::{A11yActionFn, AnyPressFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, PointerFn, PointerMotionFn, PressFn, SetValueFn, StepFn, StepLimitFn, WindowDrag};
 pub use help::HelpKey;
 pub(crate) use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
-pub use input::{Autofill, InputMode, InputSpec, auto_grow, edit_access, text_input};
+pub use input::{Autofill, InputMode, InputSpec, TextGeometryLine, auto_grow, edit_access, text_input};
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
+pub use layout::GridTrack;
 #[doc(hidden)]
 pub use layout::PathBind;
 pub use pills::{InlineIcon, InlineImage};
-pub use rare::OptionAsAlt;
+pub use rare::{ImePurpose, OptionAsAlt};
 pub(crate) use rare::{ElCold, ElFlags, RoleTag, VirtualFlat};
 pub use rune_motion::Cycle;
 pub(crate) use scroll::FadeStyle;
@@ -87,7 +100,7 @@ pub(crate) use scroll::{AtBottomFn, ScrollAxes, ScrollEdges, VisibleRowsFn};
 pub(crate) use selection_scope::{apply_selection_off, selection_off};
 pub use selection_style::SelectionStyle;
 pub(crate) use sticky::{Sticky, StickyEdge};
-pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, TextDir, TextDirEvent, TextFlags, step_text_dir, wipe_links, wipe_string};
+pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, TextDir, TextDirEvent, TextFlags, TrailingLastLine, step_text_dir, wipe_links, wipe_string};
 pub use text_spec::LineFill;
 pub use text_spec::TextSpec;
 pub(crate) use tx::{Commit, FocusAsk, FullScreenRequest, HoverSnapshot, MotionSource, SelectRequest, TraceCalls, innermost_hover_key};
@@ -97,18 +110,6 @@ pub use visual::{Visual, VisualCold};
 pub(crate) use visuals::{GradientGeometry, RadialGradient};
 pub use visuals::{Outline, RadialRadius, Shadow};
 
-/// An effect slot (`El::effect`): size it like any box.
-pub fn effect(mark: u32) -> El {
-    base(FlexDirection::Row).effect(mark)
-}
-
-pub fn text(content: impl Into<String>) -> El {
-    let mut e = base(FlexDirection::Row);
-    e.role = RoleTag::TEXT;
-    e.text = Some(crate::cold::SharedBox::new(TextSpec::new(content.into())));
-    e
-}
-
 /// Transparent glyph-less text layer backed by app-placed character boxes
 /// ([`PositionedText`](crate::PositionedText)), for selectable and copyable text over an
 /// externally painted page bitmap (such as a PDF).
@@ -117,7 +118,7 @@ pub fn text(content: impl Into<String>) -> El {
 /// glyphs and paints only selection highlights, [`El::caret_browsing`] carets,
 /// [`El::text_highlight`] / [`El::highlight_texts`], and [`Cx::mark_texts`](crate::Cx::mark_texts).
 /// Participates in [`El::selection_group`], plain and HTML copy, [`Cx::selection_rects`](crate::Cx::selection_rects),
-/// [`Runtime::text_offset_at`](crate::Runtime::text_offset_at), and inline [`Link`](crate::Link) spans.
+/// [`Runtime::text_offset_at`](crate::Runtime::text_offset_at), and inline [`Link`] spans.
 ///
 /// ```
 /// use rune::{PositionedText, col, el, positioned_text};
@@ -173,12 +174,14 @@ impl std::fmt::Debug for LinkFn {
 }
 /// [`El::on_link_secondary`]'s handler.
 #[derive(Clone)]
+#[allow(clippy::type_complexity)]
 pub(crate) struct LinkSecondaryFn(pub Rc<dyn Fn(crate::states::States<'_>, &str, PointerPress, &mut Tx)>);
 impl std::fmt::Debug for LinkSecondaryFn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("LinkSecondaryFn") }
 }
 /// [`El::on_link_hover`]'s handler.
 #[derive(Clone)]
+#[allow(clippy::type_complexity)]
 pub(crate) struct LinkHoverFn(pub Rc<dyn Fn(crate::states::States<'_>, Option<&str>, Option<[f32; 4]>, &mut Tx)>);
 impl std::fmt::Debug for LinkHoverFn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("LinkHoverFn") }
@@ -595,6 +598,14 @@ impl El {
         { self.key_source = Some(std::panic::Location::caller()); }
         self
     }
+    /// The explicit key set by [`El::key`] or [`El::set_key`], or `None` if none was set.
+    ///
+    /// Reads the unmounted element's own key without ancestor path prefixes or commit-time
+    /// duplicate suffixes.
+    #[inline]
+    pub fn key_ref(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
     #[inline]
     pub fn child(mut self, child: El) -> Self {
         self.push_child(child);
@@ -627,3 +638,6 @@ impl El {
         self
     }
 }
+
+#[cfg(test)]
+mod key_tests;

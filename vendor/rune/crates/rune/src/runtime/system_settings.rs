@@ -139,6 +139,18 @@ impl window_requests::HostState {
     }
 
     #[inline]
+    pub(super) fn set_system_caret_blink(&mut self, timing: Option<crate::platform::caret_blink::CaretBlinkTiming>) -> bool {
+        if self.system_caret_blink == timing { return false; }
+        self.system_caret_blink = timing;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn system_caret_blink(&self) -> Option<crate::platform::caret_blink::CaretBlinkTiming> {
+        self.system_caret_blink
+    }
+
+    #[inline]
     pub(super) fn set_system_text_scale(&mut self, scale: f32) -> bool {
         let clean = crate::platform::text_scale::sanitize(scale)
             .unwrap_or(crate::platform::text_scale::DEFAULT);
@@ -456,6 +468,21 @@ impl RuntimeCore {
         changed
     }
 
+    /// Platform caret blink timing (on/off seconds), or `None` when OS disables blinking.
+    #[inline]
+    pub(crate) fn set_system_caret_blink(&mut self, timing: Option<crate::platform::caret_blink::CaretBlinkTiming>) -> bool {
+        let changed = self.host.set_system_caret_blink(timing);
+        if changed {
+            if timing.is_none() {
+                self.edit.caret_blink.deactivate();
+            }
+            if self.focused_input().is_some() || self.caret_browsing_focused_host().is_some() {
+                self.commit.dirty = true;
+            }
+        }
+        changed
+    }
+
     /// What [`Cx::system_text_scale`] currently reports (`1.0` by default in a headless runtime).
     #[inline]
     pub(crate) fn system_text_scale(&self) -> f32 {
@@ -624,7 +651,7 @@ impl RuntimeCore {
     /// or a ready touchscreen without a mouse). Updates the window's primary pointer on the initial
     /// sample or when the posture actually transitions, so focus changes on hybrid touchscreen
     /// laptops preserve live touch vs. mouse mode.
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    #[cfg(target_os = "windows")]
     #[inline]
     pub(crate) fn sync_system_tablet_mode(&mut self, tablet: bool) -> bool {
         let prev = self.host.system_tablet_mode;

@@ -22,6 +22,19 @@ pub(super) mod text_layout;
 pub(super) mod watch;
 pub(super) mod why;
 
+/// Whether the next commit lands running motion, and whether it also re-pins scrolled-up
+/// `stick_bottom` viewports.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::runtime) enum PendingSettle {
+    #[default]
+    None,
+    /// Window uncover, unhide or restore: land motion without re-pinning scrolled-up viewports.
+    KeepScroll,
+    /// Explicit `Runtime::settle_all`: land motion and pin stick-to-bottom viewports.
+    PinBottom,
+}
+
 /// View commit, Taffy layout, memoization, virtual list windows and layout/visibility callback
 /// tracking owned by [`RuntimeCore`]. Ordered hot-first under `#[repr(C)]` so per-frame flags
 /// (`dirty`, `relayout`, `settle`) sit directly adjacent to [`FrameState`]'s `queue`/`live`.
@@ -32,7 +45,7 @@ pub(crate) struct CommitState {
     /// Every viewport change since the last commit came from the window's own resize
     /// animation (`step_viewport`), not the user or the system.
     viewport_stepped: bool,
-    settle: bool,
+    settle: PendingSettle,
     /// True when the commit in flight is for scroll/layout only (`self.state` wasn't mutated).
     state_unchanged: bool,
     /// Why this frame committed, as [`commit_why::CommitWhy`] bits, until the frame log takes them.
@@ -105,7 +118,7 @@ impl CommitState {
             dirty: true,
             relayout: false,
             viewport_stepped: false,
-            settle: false,
+            settle: PendingSettle::None,
             state_unchanged: false,
             reuse: Default::default(),
             commit_why: 0,
@@ -146,12 +159,29 @@ impl CommitState {
 
     #[inline]
     pub(in crate::runtime) fn is_settling(&self) -> bool {
+        self.settle != PendingSettle::None
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn pending_settle(&self) -> PendingSettle {
         self.settle
     }
 
     #[inline]
     pub(in crate::runtime) fn request_settle(&mut self) {
-        self.settle = true;
+        self.settle = PendingSettle::PinBottom;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn request_reveal_settle(&mut self) {
+        if self.settle == PendingSettle::None {
+            self.settle = PendingSettle::KeepScroll;
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_settle(&mut self) {
+        self.settle = PendingSettle::None;
     }
 
     #[inline]
@@ -187,14 +217,7 @@ impl CommitState {
     }
 
     pub(in crate::runtime) fn rest(&mut self) {
-        fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
-            let cap = (m.len().saturating_mul(2)).max(floor);
-            if m.capacity() > cap { m.shrink_to(cap); }
-        }
-        fn shrink_set<K: Eq + std::hash::Hash, S: std::hash::BuildHasher>(s: &mut std::collections::HashSet<K, S>, floor: usize) {
-            let cap = (s.len().saturating_mul(2)).max(floor);
-            if s.capacity() > cap { s.shrink_to(cap); }
-        }
+        use crate::runtime::rest::{shrink_map, shrink_set};
         self.memo.rest();
         self.apply_scratch.rest();
         // Asked through `Deref` first: rects shared with the last view's memo are copied only to
@@ -229,6 +252,16 @@ impl CommitState {
     #[inline]
     pub(in crate::runtime) fn set_read_moved(&mut self, moved: bool) {
         self.reuse.read_moved = moved;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn window_size_read(&self) -> bool {
+        self.reuse.window_size_read
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_window_size_read(&mut self, read: bool) {
+        self.reuse.window_size_read = read;
     }
 
     #[cfg(test)]
@@ -301,6 +334,7 @@ impl CommitState {
     /// What `on_layout` (or `on_screen_layout`) was last sent, and an empty map to fill with
     /// what it's sent now.
     #[inline]
+    #[allow(clippy::type_complexity)]
     pub(in crate::runtime) fn take_layout_fired(&mut self, screen: bool) -> (HashMap<NodeId, ([f32; 4], u32)>, HashMap<NodeId, ([f32; 4], u32)>) {
         let last = std::mem::take(if screen { &mut self.screen_fired } else { &mut self.layout_fired });
         let mut next = std::mem::take(&mut self.layout_spare);
@@ -323,6 +357,7 @@ impl CommitState {
 
     /// What `on_drawn_layout` was last sent, and an empty map to fill with what it's sent now.
     #[inline]
+    #[allow(clippy::type_complexity)]
     pub(in crate::runtime) fn take_drawn_fired(&mut self) -> (HashMap<NodeId, ([f32; 4], [f32; 4], u32)>, HashMap<NodeId, ([f32; 4], [f32; 4], u32)>) {
         let last = std::mem::take(&mut self.drawn_fired);
         let mut next = std::mem::take(&mut self.drawn_spare);
@@ -472,10 +507,12 @@ pub(super) struct Measurement<'a> {
     pub(super) app: &'a dyn ViewDriver,
     pub(super) env: Env,
     pub(super) viewport: (f32, f32),
+    pub(super) window_size: (f32, f32),
     pub(super) content_sizing: crate::ContentSizing,
     pub(super) content_limits: crate::overlay::sizing::SizeLimits,
     pub(super) system_reduced_motion: bool,
     pub(super) pointer_locked: bool,
+    pub(super) pointer_mode: crate::PointerMode,
     pub(super) titlebar_inset: f32,
     pub(super) chrome: crate::ChromeInsets,
     pub(super) safe_area: [f32; 4],
@@ -536,6 +573,7 @@ pub(super) struct Measurement<'a> {
     pub(super) kept_lists: Vec<(String, Vec<bool>)>,
     pub(super) caret: Option<(String, [f32; 4])>,
     pub(super) caret_read: bool,
+    pub(super) window_size_read: bool,
     pub(super) wm_state: crate::WindowManagerState,
     pub(super) wm_state_read: bool,
     pub(super) primary_pointer: cx::PrimaryPointer,
@@ -547,6 +585,7 @@ pub(super) struct Measurement<'a> {
 /// Owned result of completed measurement. Scene mutation consumes this once; retries never
 /// return it. Keeping this separate from El makes unmeasured views invalid commit inputs.
 pub(super) struct Measured {
+    pub(super) kind: relayout::CommitKind,
     pub(super) layout: LayoutEngine,
     pub(super) nodes: Vec<Node>,
     pub(super) reduced_motion: bool,
@@ -555,6 +594,7 @@ pub(super) struct Measured {
     pub(super) defaults: cx::ViewDefaults,
     pub(super) titlebar: crate::titlebar::TitlebarSet,
     pub(super) caret_read: bool,
+    pub(super) window_size_read: Option<bool>,
     pub(super) wm_state_read: Option<bool>,
     pub(super) primary_pointer_read: Option<bool>,
     pub(super) layout_reads: layout_read::LayoutReads,

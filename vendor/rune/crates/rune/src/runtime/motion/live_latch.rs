@@ -214,40 +214,59 @@ fn take_source_key_comparisons() -> usize {
 }
 
 impl timer_wake::FrameState {
-    pub(in crate::runtime) fn subscribe_live(&mut self, nodes: &mut [Node], scene: &Scene, clock: f64) {
-        for node in nodes.iter_mut() {
-            if let Some(cold) = node.cold.get_mut_if_some() {
+    pub(in crate::runtime) fn subscribe_live(
+        &mut self,
+        nodes: &mut [Node],
+        live: &[usize],
+        has_live_pixels: bool,
+        scene: &Scene,
+        clock: f64,
+    ) {
+        for &i in live {
+            if let Some(node) = nodes.get_mut(i)
+                && let Some(cold) = node.cold.get_mut_if_some()
+            {
                 for bound in &mut cold.live { bound.attach(&self.live_clock, clock); }
             }
+        }
+        if live.is_empty() && !has_live_pixels && self.live_subscriptions.is_empty() {
+            self.live.subscribed(false);
+            return;
         }
         for sub in self.live_subscriptions.values() { sub.active.store(false, Ordering::Release); }
         // Pixels only wake: each frame's build uploads their current image, so unlike bound
         // values they leave nothing to sample on a later visible frame.
         let mut sampled = false;
-        for node in nodes.iter() {
-            let text = node.text.as_ref().and_then(|t| t.cold.live.as_ref()).map(|t| &t.source);
+        let mut visit = |node: &Node| {
+            let tc = node.text.as_ref().and_then(|t| t.cold.get());
+            let text = tc.and_then(|c| c.live.as_ref()).map(|t| &t.source);
             let pixels = node.vis.cold.get().and_then(|v| v.pixels.as_ref()).map(|p| &p.source);
             let has_live = node.cold.get().is_some_and(|c| !c.live.is_empty());
-            let has_pill_pixels = node.text.as_ref().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image));
+            let has_pill_pixels = tc.is_some_and(|c| c.pills.iter().any(crate::text::PillChip::has_image));
             if !has_live && text.is_none() && pixels.is_none() && !has_pill_pixels {
-                continue;
+                return;
             }
             // An element removed outright leaves the scene now but `nodes` only at the next
             // prune. Exiting elements and their children are still drawn, so their text and
             // pixels keep waking until the exit ends (commit already dropped their bindings).
-            if !scene.contains(node.id) { continue; }
+            if !scene.contains(node.id) { return; }
             sampled |= text.is_some() || has_live;
-            let pill_pixels = node
-                .text
-                .as_ref()
+            let pill_pixels = tc
                 .into_iter()
-                .flat_map(|t| t.cold.pills.iter())
+                .flat_map(|c| c.pills.iter())
                 .filter_map(|p| p.image.as_ref().or_else(|| p.bare.as_deref().and_then(|b| b.image.as_ref())).map(|px| &px.source));
             for source in node.live.iter().map(|b| &b.source).chain(text).chain(pixels).chain(pill_pixels) {
                 self.live_subscriptions
                     .entry(SourceKey(source.id()))
                     .and_modify(|sub| sub.active.store(true, Ordering::Release))
                     .or_insert_with(|| source.subscribe(self.live.waker()));
+            }
+        };
+        if has_live_pixels {
+            for node in nodes.iter() { visit(node); }
+        } else {
+            for &i in live {
+                if let Some(node) = nodes.get(i) { visit(node); }
             }
         }
         self.live_subscriptions.retain(|_, s| s.active.load(Ordering::Acquire));
@@ -362,6 +381,16 @@ impl timer_wake::FrameState {
                                 None => scene.set(id, prop, v),
                             }
                         }
+                        LatchOp::Moving { to, velocity } => {
+                            let v = decode(to);
+                            // The velocity's lanes as published, unclamped.
+                            let vel = T::read_lanes(&[0, 1, 2, 3].map(|l| f32::decode(velocity >> (32 * l))));
+                            let anim = if choose_leave(scene.get(id, prop), v) { leave.or(enter) } else { enter };
+                            match anim {
+                                Some(a) => scene.animate_with_velocity(id, prop, v, vel, a),
+                                None => scene.set(id, prop, v),
+                            }
+                        }
                         LatchOp::Pulse { active, rest, hold } => {
                             let rest_v = decode(rest);
                             let Some(enter_s) = enter else {
@@ -408,7 +437,7 @@ impl timer_wake::FrameState {
                     ),
                     Property::Fill | Property::TextColor | Property::Border | Property::Shadow | Property::GradientTop | Property::GradientBottom => {
                         let bits = match op {
-                            LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Pulse { rest: b, .. } => b,
+                            LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } | LatchOp::Pulse { rest: b, .. } => b,
                         };
                         // The renderer uses the exact authored colour after its track settles.
                         let c = Color::decode(bits);
@@ -436,7 +465,7 @@ impl timer_wake::FrameState {
                     Property::RangeValue => {
                         // Assistive technology hears where a smoothed value lands, not each spring step.
                         let bits = match op {
-                            LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Pulse { rest: b, .. } => b,
+                            LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } | LatchOp::Pulse { rest: b, .. } => b,
                         };
                         let v = f64::from(f32::decode(bits));
                         if let Some(r) = cold.a11y.more.as_deref_mut().and_then(|m| m.range.as_mut())
@@ -452,10 +481,10 @@ impl timer_wake::FrameState {
                             MRect::new(x, y, w.max(0.0), h.max(0.0))
                         };
                         match (op, enter) {
-                            (LatchOp::Snap(b) | LatchOp::Pulse { rest: b, .. }, _) | (LatchOp::Set(b), None) => {
+                            (LatchOp::Snap(b) | LatchOp::Pulse { rest: b, .. }, _) | (LatchOp::Set(b) | LatchOp::Moving { to: b, .. }, None) => {
                                 scene.land_frame(node.id, frame_of(b));
                             }
-                            (LatchOp::Set(b), Some(spring)) => {
+                            (LatchOp::Set(b) | LatchOp::Moving { to: b, .. }, Some(spring)) => {
                                 scene.set_frame(node.id, frame_of(b), LayoutAnim::new(spring));
                             }
                         }
@@ -515,7 +544,8 @@ impl RuntimeCore {
 
     #[inline]
     pub(in crate::runtime) fn subscribe_live(&mut self) {
-        self.frame.subscribe_live(&mut self.tree.nodes, &self.scene, self.clock);
+        let lists = self.tree.node_lists(self.commit.commit_gen());
+        self.frame.subscribe_live(&mut self.tree.nodes, &lists.live, self.tree.has_live_pixels, &self.scene, self.clock);
     }
 
     /// Clear before this frame reads anything a source publishes (a picture's size for layout,

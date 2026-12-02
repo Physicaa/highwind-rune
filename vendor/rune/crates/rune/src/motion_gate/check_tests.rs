@@ -1,5 +1,6 @@
 use super::*;
 
+#[allow(clippy::type_complexity)]
 fn rec(tracks: Vec<(&str, Vec<(usize, [f32; 4], f32)>)>, frames: usize) -> Recording {
     let mut r = Recording::new((1000.0, 1000.0), 120.0);
     r.frames = frames;
@@ -429,6 +430,40 @@ fn ink_overlap_catches_overlapping_text_nodes_and_skips_faint_or_tooltips() {
     }
     r.tracks[1].role = "tooltip";
     assert!(!kinds(&r).contains(&"ink-overlap"));
+}
+
+#[test]
+fn ink_overlap_respects_per_frame_composite_ancestor() {
+    use super::paint::Paint;
+    use crate::el::motion::MotionIntent;
+
+    let frames: Vec<_> = (0..30).map(|k| (k, [20.0, 100.0, 80.0, 16.0], 0.9)).collect();
+    let mut r = rec(
+        vec![("f0", frames.clone()), ("f0/tap3", frames.clone()), ("f0/core", frames)],
+        30,
+    );
+    r.tracks[1].parent = Some(0);
+    r.tracks[2].parent = Some(0);
+    for t in &mut r.tracks[1..] {
+        t.role = "text";
+        for (_, s) in &mut t.frames {
+            s.flags |= TEXT;
+            s.text_rect = Some(s.rect);
+        }
+    }
+    // Mark container f0 as COMPOSITE on frames 0..15, unmarked on frames 15..30.
+    r.tracks[0].paint = (0..30)
+        .map(|k| {
+            Some(Paint {
+                intent: if k < 15 { MotionIntent::COMPOSITE.bits() } else { 0 },
+                ..Paint::default()
+            })
+        })
+        .collect();
+    assert_eq!(overlap::overlap_frames(&r), 15);
+    let overlaps: Vec<_> = check(&r).into_iter().filter(|f| f.kind == "ink-overlap").collect();
+    assert_eq!(overlaps.len(), 1, "{overlaps:?}");
+    assert_eq!(overlaps[0].frame, 15, "{overlaps:?}");
 }
 
 #[test]

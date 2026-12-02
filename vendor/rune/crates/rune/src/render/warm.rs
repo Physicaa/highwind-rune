@@ -44,6 +44,10 @@ impl Warmed {
     pub(super) fn new(gpu: Gpu, renderer: WarmRenderer, owner: Option<Arc<GpuLossLatch>>) -> Self {
         Self { gpu: Some(gpu), renderer: Some(renderer), owner, claimed: false }
     }
+
+    fn gpu(&self) -> &Gpu {
+        self.gpu.as_ref().expect("warmed gpu")
+    }
 }
 
 impl Drop for Warmed {
@@ -123,7 +127,6 @@ pub(super) fn warm_with_owner(
             return;
         }
     }
-    let owner_for_make = owner.clone();
     warm_on_slot(
         &SLOT,
         LINGER,
@@ -131,7 +134,6 @@ pub(super) fn warm_with_owner(
         move |owner| make_owned(features, owner),
         prepare,
     );
-    let _ = owner_for_make;
 }
 
 /// Runs `prepare` on a live GPU for a `Terminal` owner on a tracked attached worker, polling
@@ -195,12 +197,12 @@ pub(super) fn warm_on_slot<H: SlotHandle<Warmed, C>, C: Clock + 'static>(
     if owner.as_ref().is_some_and(|l| l.is_failed()) {
         return;
     }
-    let owner_for_make = owner.clone();
+    let has_owner = owner.is_some();
     let check_prepare: Option<Box<dyn FnOnce(&Warmed) -> bool + Send>> =
-        if prepare.is_some() || owner.is_some() {
+        if prepare.is_some() || has_owner {
             Some(Box::new(move |warmed: &Warmed| {
                 if let Some(owner) = &warmed.owner {
-                    if owner.is_failed() || warmed.gpu.as_ref().expect("warmed gpu").sample_removal() || warmed.gpu.as_ref().expect("warmed gpu").is_lost() {
+                    if owner.is_failed() || warmed.gpu().sample_removal() || warmed.gpu().is_lost() {
                         if !owner.is_failed() {
                             let _ = owner.record_device_lost(
                                 false,
@@ -211,11 +213,11 @@ pub(super) fn warm_on_slot<H: SlotHandle<Warmed, C>, C: Clock + 'static>(
                     }
                 }
                 if let Some(prepare) = prepare {
-                    prepare(&warmed.gpu.as_ref().expect("warmed gpu").device);
+                    prepare(&warmed.gpu().device);
                 }
                 if let Some(owner) = &warmed.owner {
-                    rune_gpu::health::poll(&warmed.gpu.as_ref().expect("warmed gpu").device, wgpu::PollType::Poll).ok();
-                    if warmed.gpu.as_ref().expect("warmed gpu").sample_removal() || warmed.gpu.as_ref().expect("warmed gpu").is_lost() || owner.is_failed() {
+                    rune_gpu::health::poll(&warmed.gpu().device, wgpu::PollType::Poll).ok();
+                    if warmed.gpu().sample_removal() || warmed.gpu().is_lost() || owner.is_failed() {
                         if !owner.is_failed() {
                             let _ = owner.record_device_lost(
                                 false,
@@ -225,7 +227,7 @@ pub(super) fn warm_on_slot<H: SlotHandle<Warmed, C>, C: Clock + 'static>(
                         return false;
                     }
                 }
-                !warmed.gpu.as_ref().expect("warmed gpu").is_lost()
+                !warmed.gpu().is_lost()
             }))
         } else {
             None
@@ -233,7 +235,7 @@ pub(super) fn warm_on_slot<H: SlotHandle<Warmed, C>, C: Clock + 'static>(
     WarmSlot::start_warm_checked(
         handle,
         linger,
-        move || make(owner_for_make),
+        move || make(owner),
         check_prepare,
     );
 }
@@ -255,14 +257,14 @@ pub(super) fn warm_then(
             warmed.claimed = true;
             let renderer = warmed.renderer.take()?;
             let mut renderer = Renderer::from_warm(renderer);
-            frame(warmed.gpu.as_ref().expect("warmed gpu"), &mut renderer);
+            frame(warmed.gpu(), &mut renderer);
             let warm = renderer.into_warm()?;
-            if warmed.gpu.as_ref().expect("warmed gpu").is_lost() {
+            if warmed.gpu().is_lost() {
                 if let Some(owner) = &warmed.owner {
                     if !owner.is_failed() {
                         let _ = owner.record_device_lost(false, "the warmed GPU device was lost");
                     }
-                    warmed.gpu.as_ref().expect("warmed gpu").detach_terminal_latch(owner);
+                    warmed.gpu().detach_terminal_latch(owner);
                 }
                 return None;
             }
@@ -381,19 +383,19 @@ pub(super) fn take_from_slot<C: Clock + 'static>(slot: &WarmSlot<Warmed, C>) -> 
     warmed.claimed = true;
     let renderer = warmed.renderer.take()?;
     if let Some(owner) = warmed.owner.take() {
-        rune_gpu::health::poll(&warmed.gpu.as_ref().expect("warmed gpu").device, wgpu::PollType::Poll).ok();
-        if warmed.gpu.as_ref().expect("warmed gpu").sample_removal() || warmed.gpu.as_ref().expect("warmed gpu").is_lost() || owner.is_failed() {
+        rune_gpu::health::poll(&warmed.gpu().device, wgpu::PollType::Poll).ok();
+        if warmed.gpu().sample_removal() || warmed.gpu().is_lost() || owner.is_failed() {
             if !owner.is_failed() {
                 let _ = owner.record_device_lost(false, "the warmed GPU device was lost while waiting");
             }
-            warmed.gpu.as_ref().expect("warmed gpu").detach_terminal_latch(&owner);
+            warmed.gpu().detach_terminal_latch(&owner);
             drop(renderer);
             return None;
         }
         // Clean handoff to the taking surface: detach the warm-up registration so the surface
         // owns its own attach/detach lifecycle (and a different Recover surface won't inherit it).
-        warmed.gpu.as_ref().expect("warmed gpu").detach_terminal_latch(&owner);
-    } else if warmed.gpu.as_ref().expect("warmed gpu").is_lost() {
+        warmed.gpu().detach_terminal_latch(&owner);
+    } else if warmed.gpu().is_lost() {
         drop(renderer);
         return None;
     }

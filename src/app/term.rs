@@ -1696,6 +1696,7 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
             .absolute(x, y)
             .size(cw, ch)
             .ime_cursor()
+            .ime_purpose(rune::ImePurpose::Terminal)
             .ime_option_as_alt_mode(mode)
     };
     let Some(frame) = term.display_frame() else {

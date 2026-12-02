@@ -2,58 +2,68 @@
 //! video/native surfaces, borders, effect slots, focus rings/outlines and leaf content.
 use super::*;
 
+/// Everything `RuntimeCore::paint_node_box` reads about one node's paint: its pose, clip,
+/// opacity, interaction tracks and the frame's shared ranges and counters.
+pub(super) struct NodePaint<'a> {
+    pub(super) i: usize,
+    pub(super) s: f32,
+    pub(super) now: f64,
+    pub(super) pinh: &'a Inh,
+    pub(super) pcold: &'a InhCold,
+    pub(super) r: [f32; 4],
+    pub(super) r_exact: [f32; 4],
+    pub(super) raw_edges: [f32; 4],
+    pub(super) shape: (bool, [f32; 2], [f32; 2]),
+    pub(super) radii: [f32; 4],
+    pub(super) w: f32,
+    pub(super) h: f32,
+    pub(super) sc: f32,
+    pub(super) o: f32,
+    pub(super) effective_opacity: f32,
+    pub(super) base_opacity: f32,
+    pub(super) draw: f32,
+    pub(super) m: f32,
+    pub(super) clip: [f32; 4],
+    pub(super) fade: [f32; 4],
+    pub(super) fade_origin: [f32; 4],
+    pub(super) vp: [f32; 4],
+    pub(super) pressed: f32,
+    pub(super) press_to: Option<Color>,
+    pub(super) loop_value: Option<f32>,
+    pub(super) blur_hole: Option<f32>,
+    pub(super) effect_emitted: bool,
+    pub(super) cover: Option<(f32, [f32; 2])>,
+    pub(super) scale_motion: ScaleMotion,
+    pub(super) snap_rest: Option<&'a pixel_snap::Parent>,
+    pub(super) next: Option<usize>,
+    pub(super) default_ring: Option<usize>,
+    pub(super) primitive_start: usize,
+    pub(super) mark: u32,
+    pub(super) isolate: bool,
+    pub(super) in_cache: bool,
+    pub(super) skip_paint: bool,
+    pub(super) loop_vis: bool,
+    pub(super) gliding: bool,
+    pub(super) turn_index: u32,
+    pub(super) caret: Option<[f32; 4]>,
+    pub(super) video_clock: crate::video::Clock,
+    pub(super) sel_ranges: &'a [(usize, usize, usize)],
+    pub(super) mark_ranges: &'a [(usize, usize, usize)],
+    pub(super) video_signature: &'a mut u64,
+    pub(super) glyph_count: &'a mut usize,
+}
+
 impl RuntimeCore {
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn paint_node_box(
-        &mut self,
-        i: usize,
-        s: f32,
-        now: f64,
-        pinh: &Inh,
-        pcold: &InhCold,
-        r: [f32; 4],
-        r_exact: [f32; 4],
-        raw_edges: [f32; 4],
-        (snaps, origin_pt, shape_size): (bool, [f32; 2], [f32; 2]),
-        radii: [f32; 4],
-        w: f32,
-        h: f32,
-        sc: f32,
-        o: f32,
-        effective_opacity: f32,
-        base_opacity: f32,
-        draw: f32,
-        m: f32,
-        clip: [f32; 4],
-        fade: [f32; 4],
-        fade_origin: [f32; 4],
-        vp: [f32; 4],
-        pressed: f32,
-        press_to: Option<Color>,
-        loop_value: Option<f32>,
-        blur_hole: Option<f32>,
-        effect_emitted: bool,
-        cover: Option<(f32, [f32; 2])>,
-        scale_motion: ScaleMotion,
-        snap_rest: Option<&pixel_snap::Parent>,
-        next: Option<usize>,
-        default_ring: Option<usize>,
-        primitive_start: usize,
-        mark: u32,
-        isolate: bool,
-        in_cache: bool,
-        skip_paint: bool,
-        loop_vis: bool,
-        gliding: bool,
-        turn_index: u32,
-        caret: Option<[f32; 4]>,
-        video_clock: crate::video::Clock,
-        sel_ranges: &[(usize, usize, usize)],
-        mark_ranges: &[(usize, usize, usize)],
-        video_signature: &mut u64,
-        glyph_count: &mut usize,
-    ) -> (Option<usize>, Option<usize>) {
+    pub(super) fn paint_node_box(&mut self, node: NodePaint<'_>) -> (Option<usize>, Option<usize>) {
+        let NodePaint {
+            i, s, now, pinh, pcold, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
+            radii, w, h, sc, o, effective_opacity, base_opacity, draw, m, clip, fade, fade_origin,
+            vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion,
+            snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
+            loop_vis, gliding, turn_index, caret, video_clock, sel_ranges, mark_ranges,
+            video_signature, glyph_count,
+        } = node;
         let turned = turn_index != 0;
         let n = &self.tree.nodes[i];
         let mut faded_slot = None;
@@ -430,7 +440,7 @@ impl RuntimeCore {
                     && !n.vis_flags.hit() && !turned && cover.is_none() && n.help.is_none()
                     && curve.stops.iter().all(|&(_, a)| a.is_finite() && a > 0.001 && a <= 1.0 && base[3] * a > 0.0005)
                 {
-                    self.paint.keep.cycles.record(i, self.instances.len(), curve, (base, o / loop_value.unwrap_or(1.0)), ring.rect);
+                    self.paint.keep.cycles.record(i, self.instances.len(), curve, (base, o / loop_value.unwrap_or(1.0), base_opacity), ring.rect);
                 }
                 self.instances.push(Instance { fill, ..ring });
             }
@@ -500,6 +510,14 @@ impl RuntimeCore {
         };
         let has_web_image = n.vis.cold.get().is_some_and(|c| c.web_image.is_some());
         let web_border_inset = if border_a > 0.0005 || dashed.is_some() { padding } else { [0.0; 4] };
+        let rot_has_children = next.is_some_and(|j| self.tree.nodes[j].parent == Some(i));
+        let rot_in_layer = !rot_has_children && (isolate || in_cache || skip_paint || turned);
+        let rot_eligible = !rot_has_children
+            && !rot_in_layer
+            && loop_vis && base_opacity >= 1.0 / 255.0
+            && cover.is_none()
+            && n.handlers.get().is_none() && n.focus.get().is_none()
+            && !n.vis_flags.hit() && n.help.is_none();
         let text_start = self.paint_content(
             i,
             paint_content::LeafBox {
@@ -518,9 +536,8 @@ impl RuntimeCore {
                 raw_size: [raw_edges[2] - raw_edges[0], raw_edges[3] - raw_edges[1]],
                 origin_pt,
                 shape_size,
-                rigid: pinh.rigid.map(|v| v * s),
+                rigid: [pinh.rigid[0] * s, pinh.rigid[1] * s + pcold.snap_phase],
                 snaps,
-                contain: pcold.snap_contain.map(|v| v * s),
                 radii,
                 sc,
                 o,
@@ -535,6 +552,8 @@ impl RuntimeCore {
                 scale_motion,
                 rest: pcold.still.0,
                 gliding,
+                rot_in_layer,
+                rot_eligible,
                 caret,
                 shown: if !turned && !pinh.in_cache() { [content_clip[1].max(vp[1] - m), content_clip[3].min(vp[3] + m)] } else { [content_clip[1], content_clip[3]] },
                 shown_x: if !turned && !pinh.in_cache() { [content_clip[0].max(vp[0] - m), content_clip[2].min(vp[2] + m)] } else { [content_clip[0], content_clip[2]] },

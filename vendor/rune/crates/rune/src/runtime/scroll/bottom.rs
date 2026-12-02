@@ -308,6 +308,19 @@ impl RuntimeCore {
         self.scroll_children(i).find(|&c| self.tree.nodes[c].growth.is_some())
     }
 
+    /// Whether any growth stack inside vertical scroll viewport `s` (without crossing a nested
+    /// vertical scroll viewport) currently has rows growing toward taller targets.
+    pub(in crate::runtime) fn viewport_growing(&self, s: usize) -> bool {
+        if self.motion.stacks.is_empty() { return false; }
+        if self.scroll_stack(s).and_then(|c| self.motion.stacks.get(&self.tree.nodes[c].id)).is_some_and(|st| st.growing) {
+            return true;
+        }
+        self.motion.stacks.iter().any(|(id, st)| {
+            st.growing
+                && self.tree.node_index.get(id).copied().is_some_and(|c| self.viewport_of(c) == Some(s))
+        })
+    }
+
     /// How much further content `c` of viewport `i` has to travel to its layout than the
     /// viewport's presented bottom `bottom` has.
     fn stuck_lag(&self, i: usize, c: usize, bottom: f32) -> Option<f64> {
@@ -329,9 +342,10 @@ impl RuntimeCore {
         // moved ancestor), or once its edges reach their layout.
         let frame_moving = self.scene.store().is_animating(id, prop::FRAME);
         let Some(c) = self.scroll_content(i) else { return false };
+        let instant = self.reduced_motion || self.tree.nodes[i].instant_changes || self.tree.nodes[c].instant_changes;
         let stack = self.tree.nodes[c].growth.as_deref().copied().and_then(|spec| Some((spec, self.motion.stacks.get_mut(&self.tree.nodes[c].id)?)));
         let view = self.scene.presented(id).map(|p| p.rect.edges());
-        let (Some((spec, stack)), Some(view), false) = (stack, view, self.reduced_motion) else {
+        let (Some((spec, stack)), Some(view), false) = (stack, view, instant) else {
             if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.slack = Slack::landed(st.slack.window); }
             return false;
         };

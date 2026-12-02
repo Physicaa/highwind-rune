@@ -78,8 +78,7 @@ fn fixed_locks_min_and_max_to_opening_size() {
     assert_eq!(attrs.max_inner_size, Some(restored));
 
     // Falls back to options.physical_size when attrs.inner_size is absent.
-    let mut phys_opts = WindowOptions::default();
-    phys_opts.physical_size = Some((1200, 800));
+    let phys_opts = WindowOptions { physical_size: Some((1200, 800)), ..Default::default() };
     let attrs = fixed(Window::default_attributes(), &phys_opts, (900.0, 640.0));
     let expected_phys: Size = PhysicalSize::new(1200_u32, 800_u32).into();
     assert_eq!(attrs.min_inner_size, Some(expected_phys));
@@ -90,8 +89,8 @@ fn fixed_locks_min_and_max_to_opening_size() {
 fn host_wires_float_on_open_release_through_paint_not_first_frame_ready() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let stepping = std::fs::read_to_string(manifest.join("src/window/host/stepping.rs")).unwrap();
-    let events = std::fs::read_to_string(manifest.join("src/window/host/events.rs")).unwrap();
-    let create = std::fs::read_to_string(manifest.join("src/window/host/create.rs")).unwrap();
+    let events = std::fs::read_to_string(manifest.join("src/window/host/events/paint.rs")).unwrap();
+    let create = std::fs::read_to_string(manifest.join("src/window/host/create/mod.rs")).unwrap();
     let cpu_frame = std::fs::read_to_string(manifest.join("src/window/linux/cpu_frame.rs")).unwrap();
 
     assert!(

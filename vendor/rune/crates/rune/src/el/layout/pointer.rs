@@ -82,8 +82,8 @@ impl El {
     /// (`Tx::key_base` its character) instead of the character the keyboard layout composes, and
     /// the input method composes nothing for it. An unselected Option key keeps composing the
     /// layout's characters (for example, right Option on a German layout still types `[` and `@`
-    /// while [`OptionAsAlt::Left`](crate::OptionAsAlt::Left) is active). Ignored off macOS,
-    /// ignored while `mode` is [`OptionAsAlt::None`](crate::OptionAsAlt::None), and reset to
+    /// while [`OptionAsAlt::Left`] is active). Ignored off macOS,
+    /// ignored while `mode` is [`OptionAsAlt::None`], and reset to
     /// `None` whenever a text field or another caret takes the input method.
     ///
     /// ```
@@ -95,6 +95,29 @@ impl El {
     pub fn ime_option_as_alt_mode(mut self, mode: crate::OptionAsAlt) -> Self {
         if mode != crate::OptionAsAlt::None || !self.cold.is_empty() {
             self.cold_mut().option_as_alt = mode;
+        }
+        self
+    }
+    /// With [`Self::ime_cursor`]: advertise the input method's content purpose while this caret
+    /// holds the input method (winit's `ImePurpose`: `Normal`, `Password`, `Terminal`).
+    ///
+    /// On Wayland (`zwp_text_input_v3`), this publishes the matching `content_type` so compositors
+    /// and virtual keyboards adapt their behaviour—for example,
+    /// [`ImePurpose::Terminal`] lets KDE Plasma Keyboard suppress its
+    /// hold-key accent overlay so key repeat works while IME composition stays available. Ignored
+    /// where the platform does not support IME purpose, defaults to
+    /// [`ImePurpose::Normal`], and resets to `Normal` whenever a text
+    /// field or another caret takes the input method.
+    ///
+    /// ```
+    /// use rune::{ImePurpose, el};
+    ///
+    /// let caret = el().ime_cursor().ime_purpose(ImePurpose::Terminal);
+    /// # let _ = caret;
+    /// ```
+    pub fn ime_purpose(mut self, purpose: crate::ImePurpose) -> Self {
+        if purpose != crate::ImePurpose::Normal || !self.cold.is_empty() {
+            self.cold_mut().ime_purpose = purpose;
         }
         self
     }
@@ -173,23 +196,6 @@ impl El {
         { self.handlers.sites.hover_change = Some(std::panic::Location::caller()); }
         self
     }
-    /// [`El::on_hover_change_any`] after any hover handler the element already has, which keeps
-    /// running: a component that follows the hover of an element it doesn't build. The change is
-    /// live-only when both handlers say so.
-    #[doc(hidden)]
-    pub fn chain_hover_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
-        self.handlers.on_hover_change = Some(match self.handlers.get_mut_if_some().and_then(|h| h.on_hover_change.take()) {
-            Some(prev) => Rc::new(move |s, inside, tx| {
-                prev(s, inside, tx);
-                let prev_live = std::mem::take(&mut tx.live_only);
-                f(inside, tx);
-                tx.live_only &= prev_live;
-            }),
-            None => Rc::new(move |_, inside, tx| f(inside, tx)),
-        });
-        self
-    }
-
     /// Delay [`Self::on_hover_change`]: `true` arrives once the pointer has rested inside for
     /// `enter`, and `false` once it has stayed out for `leave`. A pass shorter than the delay
     /// reports nothing, and a held button never starts the wait (a press during it cancels it;
