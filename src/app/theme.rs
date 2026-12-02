@@ -407,6 +407,24 @@ icon!(
     r#"path d="m6.5 6.5 7 7""#,
     r#"path d="m13.5 6.5-7 7""#
 );
+// The window's own buttons, beside Close where the desktop's layout names them.
+icon!(
+    WINDOW_MINIMIZE,
+    "rex-window-minimize",
+    r#"path d="M6.5 13.5h7""#
+);
+icon!(
+    WINDOW_MAXIMIZE,
+    "rex-window-maximize",
+    r#"rect x="6.5" y="6.5" width="7" height="7" rx="1.25""#
+);
+// A maximized window's: the window in front and the edge of the one behind it.
+icon!(
+    WINDOW_RESTORE,
+    "rex-window-restore",
+    r#"rect x="5.75" y="8.25" width="6" height="6" rx="1.25""#,
+    r#"path d="M8.25 6.25A1.25 1.25 0 0 1 9.5 5.75H13A1.25 1.25 0 0 1 14.25 7v3.5a1.25 1.25 0 0 1-.5 1""#
+);
 icon!(
     PENCIL,
     "rex-pencil",

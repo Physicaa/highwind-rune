@@ -88,7 +88,8 @@ client, launcher and icons, never the `rex` server.
   bundled IBM Plex Mono and Symbols Nerd Font, font size and live metrics.
 - **Layout and interface.** Zoom, independent padding, density, pane outline,
   header fading, tab icon count and colour, tab fill, toolbar visibility, full
-  screen, and a Linux borderless window; on macOS the toolbar is the title row
+  screen, and a Linux borderless window whose Close, Minimize and Maximize
+  buttons follow the desktop's button layout; on macOS the toolbar is the title row
   and Option can act as Alt, compose, or differ by side.
 - **Activity.** OSC 7501 reports program status; terminal BEL separately marks
   unseen bells. OSC 9;4 draws progress; program icons mark tabs and headers.

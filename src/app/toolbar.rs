@@ -1,6 +1,8 @@
 //! The 52pt bar on the window ground: sidebar toggle, identity chip, tab track, drag space,
-//! Commands, New tab and Settings, a divider, and Close. Tooltips name each control's shortcut
-//! from the effective keymap (`keycaps.rs`), never from a literal.
+//! Commands, New tab and Settings, a divider, and the window's own buttons where the desktop's
+//! layout puts them (`window_controls.rs`): Close alone at the right unless it says otherwise.
+//! Tooltips name each control's shortcut from the effective keymap (`keycaps.rs`), never from a
+//! literal.
 use super::{
     activity::{progress_bar, tab_activity, tab_name, tab_programs, tab_progress, tab_word},
     panel::Intent,
@@ -8,6 +10,7 @@ use super::{
     tabs::{muted_mark, number_digits, number_width, tab_number, target_ring},
     theme::*,
     widgets::{chrome_button, glyph},
+    window_controls,
     workspace::Workspace,
 };
 use rune::{Cursor, El, PointerButton, ScrollPos, Tx, col, el, row, text};
@@ -15,6 +18,13 @@ use rune::{Cursor, El, PointerButton, ScrollPos, Tx, col, el, row, text};
 /// The identity chip's width limits.
 const IDENTITY_MIN: f32 = 120.;
 const IDENTITY_MAX: f32 = 210.;
+/// The identity chip with no room left for its words: the host's icon and the chevron.
+const IDENTITY_SQUEEZED: f32 = 68.;
+/// The least of its words worth drawing: less is a letter cut in half.
+const IDENTITY_WORDS: f32 = 28.;
+
+/// The smallest window's width, which the bar's floors fit with Close alone.
+pub(super) const SMALLEST_BAR: f32 = 640.;
 
 /// Below this toolbar width (the window's width divided by interface zoom) the bar is narrow:
 /// the key-mode chip is only the mode's name, the `mode` word yielding its room to the name it
@@ -26,6 +36,16 @@ const NARROW_BAR: f32 = 1000.;
 /// name in the tooltip, rather than the bar's Settings and Close leaving the window.
 const MODE_CHIP_FLOOR: f32 = 56.;
 const SEQUENCE_CHIP_FLOOR: f32 = 48.;
+/// The mode chip's floor once the identity chip has given all it can to window buttons.
+const MODE_CHIP_SQUEEZED: f32 = 40.;
+/// The most a receiving download's short chip takes (`↓ 100%`), and its full one.
+const DOWNLOAD_CHIP_SHORT: f32 = 64.;
+const DOWNLOAD_CHIP_FULL: f32 = 190.;
+/// The widest the Activity chip's label gets (`12 need you`).
+const ACTIVITY_CHIP: f32 = 110.;
+/// The bar's gap, and the window that is always left to drag.
+const GAP: f32 = 8.;
+const DRAG_SPACE: f32 = 48.;
 
 /// The tab track's floor while both arrows are drawn: their whole 26 pt hit areas, the track's
 /// padding and the gaps between it and the scrolling strip. The arrows must never paint over
@@ -52,23 +72,95 @@ pub(super) fn identity_detail(s: &Workspace) -> Option<(String, u32)> {
     }
 }
 
-/// The bar's own width: the window's divided by interface zoom, which is what it lays out in.
+/// The bar's own width: the window's divided by interface zoom, which is what it lays out in,
+/// less what window buttons beside Close take of it.
 fn narrow_bar(s: &Workspace) -> bool {
-    s.viewport[0] / s.ui_scale() < NARROW_BAR
+    s.bar_room() < NARROW_BAR
 }
 
-/// Whether a live chip shares the bar with the identity chip. A mode, a pending sequence and a
-/// receiving download each take a chip's worth of the row, so on a narrow bar the identity keeps
-/// its floor and lets them and the bar's controls fit; otherwise it is as wide as its words.
-fn live_chip_shown(s: &Workspace) -> bool {
+/// Whether the session's tabs are on a track in the bar.
+fn has_tab_track(s: &Workspace) -> bool {
+    !s.sidebar_tabs()
+        && s.model()
+            .view()
+            .is_some_and(|view| view.windows.iter().any(|tab| tab.window_id.is_some()))
+}
+
+/// How far the bar runs past the window with every part at its floor, when the window
+/// buttons a desktop's layout adds take more of it than Close alone does: their width is
+/// reserved first, and the identity chip and then the mode chip give up this much, so no
+/// button leaves the window. Nothing where Close is alone: the floors fit the smallest
+/// window by themselves.
+///
+/// The parts are `toolbar`'s children in order; an absent one takes neither width nor gap.
+fn shortfall(s: &Workspace) -> f32 {
+    if window_controls::reserve(s) <= 0. {
+        return 0.;
+    }
+    let sequence = s.settings.terminal.key_sequence_hints
+        && s.bindings.pending_label(s.effective_keymap()).is_some();
+    let download = super::downloads_view::chip_label(s).map(|chip| {
+        if chip.compact {
+            DOWNLOAD_CHIP_SHORT
+        } else {
+            DOWNLOAD_CHIP_FULL
+        }
+    });
+    let parts = [
+        Some(30.),
+        Some(IDENTITY_MIN),
+        has_tab_track(s).then_some(TAB_TRACK_ARROWS),
+        s.has_mode_chip().then_some(MODE_CHIP_FLOOR),
+        sequence.then_some(SEQUENCE_CHIP_FLOOR),
+        s.has_waiting_prompt().then_some(super::prompts::CHIP_FLOOR),
+        s.activity_chip_shown().map(|_| ACTIVITY_CHIP),
+        download,
+        Some(DRAG_SPACE),
+        Some(3. * 36.),
+    ];
+    let drawn = parts.iter().flatten();
+    let gaps = GAP * (drawn.clone().count() - 1) as f32;
+    let floors = window_controls::left_width(s)
+        + drawn.sum::<f32>()
+        + gaps
+        + window_controls::right_width(s);
+    (floors - s.viewport[0] / s.ui_scale()).max(0.)
+}
+
+/// The identity chip's floor: its 120 pt, less what the window buttons leave the bar short,
+/// down to its icon and chevron. It drops its words whole once too little of them would
+/// show, and the tabs take the difference.
+fn identity_floor(s: &Workspace) -> f32 {
+    let floor = IDENTITY_MIN - shortfall(s);
+    if floor < IDENTITY_SQUEEZED + IDENTITY_WORDS {
+        IDENTITY_SQUEEZED
+    } else {
+        floor
+    }
+}
+
+/// The mode chip's floor: its own, less what the identity chip could not give.
+fn mode_chip_floor(s: &Workspace) -> f32 {
+    let left = shortfall(s) - (IDENTITY_MIN - IDENTITY_SQUEEZED);
+    (MODE_CHIP_FLOOR - left.max(0.)).max(MODE_CHIP_SQUEEZED)
+}
+
+/// Whether something shares the bar with the identity chip. A mode, a pending sequence and a
+/// receiving download each take a chip's worth of the row, so on a narrow bar the identity
+/// keeps its floor and lets them, the tabs and the bar's controls fit; otherwise it is as
+/// wide as its words. So do the window buttons a desktop's layout adds to Close, once they
+/// leave the bar less room than the smallest window has with Close alone.
+fn bar_is_shared(s: &Workspace) -> bool {
     s.has_mode_chip()
         || s.settings.terminal.key_sequence_hints
             && s.bindings.pending_label(s.effective_keymap()).is_some()
         || s.has_waiting_prompt()
         || super::downloads_view::chip_label(s).is_some()
+        || window_controls::reserve(s) > 0. && s.bar_room() < SMALLEST_BAR
 }
 
 fn identity(s: &Workspace) -> El {
+    let floor = identity_floor(s);
     let model = s.model();
     let host = &s.settings.hosts[s.active].label;
     let session = model
@@ -97,9 +189,9 @@ fn identity(s: &Workspace) -> El {
             .label(format!("{session} · {host} · Switch session"))
             // As wide as its words, between a floor that keeps it a comfortable target and
             // the width a long name truncates at.
-            .min_w(IDENTITY_MIN)
-            .max_w(if narrow_bar(s) && live_chip_shown(s) {
-                IDENTITY_MIN
+            .min_w(floor)
+            .max_w(if narrow_bar(s) && bar_is_shared(s) {
+                floor
             } else {
                 IDENTITY_MAX
             })
@@ -366,7 +458,7 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
 /// A toolbar button at the right end: no fill at rest and a round hover inside, but the hit
 /// area takes the bar's whole height (and the last one its right margin), so the corner above
 /// Close closes.
-fn bar_button(
+pub(super) fn bar_button(
     key: &str,
     i: &'static rune::Icon,
     label: &str,
@@ -441,10 +533,8 @@ pub(super) fn activity_chip(s: &Workspace) -> Option<El> {
 /// One chip while a transfer receives, `↓ build.log 42%` or `↓ 3 files`, and none otherwise,
 /// like the pending-sequence chip. When the bar is short of room it is `↓ 42%` (see
 /// `downloads_view::chip_label`). A press opens the Downloads popover under the chip.
-pub(super) fn download_chip(s: &Workspace) -> El {
-    let Some(text_of) = super::downloads_view::chip_label(s) else {
-        return el();
-    };
+pub(super) fn download_chip(s: &Workspace) -> Option<El> {
+    let text_of = super::downloads_view::chip_label(s)?;
     let super::downloads_view::ChipText {
         label,
         short,
@@ -457,7 +547,7 @@ pub(super) fn download_chip(s: &Workspace) -> El {
     };
     let spoken = format!("Downloads: {}", spoken.trim_start_matches("↓ "));
     let shown = if compact { short } else { label };
-    chip_press(chip(
+    Some(chip_press(chip(
         row()
             .key("download-chip")
             .role("button")
@@ -484,7 +574,7 @@ pub(super) fn download_chip(s: &Workspace) -> El {
                     .shrink(),
             )
             .children(percent.map(|p| text(p).font(medium(11.5)).color(rgb(muted())))),
-    ))
+    )))
 }
 
 /// The innermost active key mode stays visible for as long as it is active, in the toolbar or
@@ -493,13 +583,18 @@ pub(super) fn download_chip(s: &Workspace) -> El {
 /// truncates, and a narrow bar gives the `mode` word's room to the name. The accessible name
 /// and the tooltip keep the whole name at every width.
 pub fn mode_chip(s: &Workspace) -> Option<El> {
+    mode_chip_at(s, MODE_CHIP_FLOOR)
+}
+
+/// The mode chip with `floor` as the least it shrinks to.
+fn mode_chip_at(s: &Workspace, floor: f32) -> Option<El> {
     if let Some(copy_label) = s.copy_mode_chip_label() {
         let words = row()
             .key("mode-chip")
             .role("status")
             .h(28.)
             .shrink()
-            .min_w(MODE_CHIP_FLOOR)
+            .min_w(floor)
             .max_w(150.)
             .px(8.)
             .gap(5.)
@@ -522,7 +617,7 @@ pub fn mode_chip(s: &Workspace) -> Option<El> {
         .role("status")
         .h(28.)
         .shrink()
-        .min_w(MODE_CHIP_FLOOR)
+        .min_w(floor)
         .max_w(150.)
         .px(8.)
         .gap(5.)
@@ -580,8 +675,8 @@ pub fn floating_status(s: &Workspace) -> Option<El> {
     let mode = mode_chip(s);
     let sequence = sequence_chip(s);
     let prompt = prompt_chip(s);
-    let download = super::downloads_view::chip_label(s).is_some();
-    if mode.is_none() && sequence.is_none() && prompt.is_none() && !download {
+    let download = download_chip(s);
+    if mode.is_none() && sequence.is_none() && prompt.is_none() && download.is_none() {
         return None;
     }
     Some(
@@ -590,24 +685,28 @@ pub fn floating_status(s: &Workspace) -> Option<El> {
             .children(mode)
             .children(sequence)
             .children(prompt)
-            .children(download.then(|| download_chip(s))),
+            .children(download),
     )
 }
 
 pub fn toolbar(s: &Workspace) -> El {
-    let fill = s.settings.interface.tabs_fill_available_space
-        && !s.sidebar_tabs()
-        && s.model()
-            .view()
-            .is_some_and(|v| v.windows.iter().any(|t| t.window_id.is_some()));
+    let fill = s.settings.interface.tabs_fill_available_space && has_tab_track(s);
+    let window_buttons = window_controls::right(s);
+    let at_right = !window_buttons.is_empty();
     row()
         .key("toolbar")
         .w_full()
         .h(TOOLBAR)
-        .pl(MARGIN)
-        .gap(8.)
+        // Window buttons at the left end reach the window's edge themselves.
+        .pl(if window_controls::at_left(s) {
+            0.
+        } else {
+            MARGIN
+        })
+        .gap(GAP)
         .center_y()
         .window_drag()
+        .children(window_controls::left(s))
         .child(chrome_button(
             "toggle-sidebar",
             &SIDEBAR,
@@ -616,21 +715,18 @@ pub fn toolbar(s: &Workspace) -> El {
             |s, tx| s.perform(Intent::Sidebar, tx),
         ))
         .child(identity(s))
-        .child(if s.sidebar_tabs() {
-            el()
-        } else {
-            tab_track(s, 34., 28.)
-        })
-        .children(mode_chip(s))
-        .child(sequence_chip(s).unwrap_or_else(el))
+        // A part that is absent is no child at all: an empty one would still take a gap.
+        .children(has_tab_track(s).then(|| tab_track(s, 34., 28.)))
+        .children(mode_chip_at(s, mode_chip_floor(s)))
+        .children(sequence_chip(s))
         .children(prompt_chip(s))
         .children(activity_chip(s))
-        .child(download_chip(s))
+        .children(download_chip(s))
         // Always at least 48pt of window to drag, outside the tabs.
         .child(
             el().key("title-drag")
                 .grow(if fill { 0. } else { 1. })
-                .min_w(48.)
+                .min_w(DRAG_SPACE)
                 .h_full(),
         )
         .child(
@@ -663,26 +759,10 @@ pub fn toolbar(s: &Workspace) -> El {
                     false,
                     |s, tx| s.perform(Intent::Settings, tx),
                 ))
-                // The system's frame has its own close button.
-                .children(s.own_frame.then(|| {
-                    el().key("toolbar-divider")
-                        .w(1.)
-                        .h(16.)
-                        .mx(6.)
-                        .fill(tint(0.1))
-                }))
-                .children(s.own_frame.then(|| {
-                    bar_button(
-                        "close-app",
-                        &CLOSE,
-                        "Close app",
-                        "Close app · server programs keep running",
-                        36. + MARGIN,
-                        true,
-                        |_, tx| tx.close_window(),
-                    )
-                }))
-                .pr(if s.own_frame { 0. } else { MARGIN }),
+                // The system's frame has its own buttons, and so does a desktop whose
+                // layout puts them all at the left.
+                .children(window_buttons)
+                .pr(if at_right { 0. } else { MARGIN }),
         )
 }
 

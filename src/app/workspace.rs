@@ -111,9 +111,18 @@ pub struct Workspace {
     pub claimed: HashSet<(HostId, String)>,
     pub handle: AppHandle<Workspace>,
     pub window_focused: bool,
-    /// Whether Rex draws the window's frame (`platform::chrome`): its own close button and
+    /// Whether Rex draws the window's frame (`platform::chrome`): its own window buttons and
     /// resize bands. Headless tests draw it on every platform unless they turn it off.
     pub own_frame: bool,
+    /// The window's own buttons as the desktop lays them out (`platform::chrome::buttons`):
+    /// Close alone at the right until a desktop names another layout.
+    pub window_buttons: super::platform::chrome::buttons::ButtonLayout,
+    /// What the window system said of the window when the view last ran: whether it is
+    /// maximized, and whether it can minimize and maximize.
+    pub window_state: std::cell::Cell<super::window_controls::WindowState>,
+    /// The window buttons pressed, in order.
+    #[cfg(test)]
+    pub window_presses: Vec<super::platform::chrome::buttons::Button>,
     /// Whether the toolbar is the window's title bar (`platform::chrome::UNIFIED`, macOS):
     /// one shorter row beside the traffic lights, holding a lone pane's header too. Headless
     /// tests draw the separate toolbar unless they turn it on.
@@ -168,9 +177,9 @@ pub struct Workspace {
     pub opened_links: Vec<String>,
     #[cfg(test)]
     pub(super) url_opener_result: Option<fn() -> Result<(), super::platform::open::LaunchUrlError>>,
-    /// (active tab and its place, pane width, sidebar open, chips in the bar) when the active
-    /// tab was last revealed.
-    pub last_tab: (Option<(String, usize)>, i32, bool, u8),
+    /// (active tab and its place, pane width, sidebar open, chips in the bar, what the window
+    /// buttons take of the bar's two ends) when the active tab was last revealed.
+    pub last_tab: (Option<(String, usize)>, i32, bool, u8, [i32; 2]),
     pub reveal_tab_again: bool,
     pub tab_strip: TabStrip,
     pub tab_pos: rune::Live<[f32; 2]>,
@@ -373,6 +382,10 @@ impl Workspace {
             handle,
             window_focused: true,
             own_frame: cfg!(test) || super::platform::chrome::OWN_FRAME,
+            window_buttons: Default::default(),
+            window_state: Default::default(),
+            #[cfg(test)]
+            window_presses: Vec::new(),
             unified_title: !cfg!(test) && super::platform::chrome::UNIFIED,
             option_choice: !cfg!(test) && super::platform::keys::OPTION_COMPOSES,
             us_layout: None,
@@ -399,7 +412,7 @@ impl Workspace {
             opened_links: Vec::new(),
             #[cfg(test)]
             url_opener_result: None,
-            last_tab: (None, 0, false, 0),
+            last_tab: (None, 0, false, 0, [0; 2]),
             reveal_tab_again: false,
             tab_strip: TabStrip::default(),
             tab_pos: rune::Live::new([0.; 2]),
@@ -444,6 +457,9 @@ impl Workspace {
             downloads: Default::default(),
             prompts: Default::default(),
         };
+        // A window that opens with its default buttons has no change of theirs to reveal a
+        // tab for.
+        this.last_tab.4 = super::window_controls::widths(&this);
         this.init_updates();
         if let Some(error) = theme_error {
             this.notify(format!("{error:#}; following the server's colours"));

@@ -319,7 +319,8 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                 s.title_session[0] + s.title_session[2] - width
             }
         } else if sessions {
-            MARGIN + 38.
+            // Under the identity chip, past the sidebar toggle.
+            super::window_controls::left_width(s) + 38.
         } else if pane {
             vw - 450.
         } else {

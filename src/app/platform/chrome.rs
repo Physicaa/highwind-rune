@@ -1,10 +1,17 @@
 //! Whose frame the window has.
 
-/// Whether Rex draws the window's frame itself: no system title bar, and its own close
-/// button, drag region and resize bands.
+pub mod buttons;
+
+/// Whether Rex draws the window's frame itself: no system title bar, and its own window
+/// buttons ([`buttons`]), drag region and resize bands.
 ///
 /// It does on Linux, where an app-drawn frame is the norm and a tiling compositor gives
-/// none. macOS keeps the system's frame: its traffic lights, edge resizing, full screen and
+/// none. The window stays borderless under every window system instead of taking Rune's
+/// `Titlebar` there, which would draw the desktop's buttons only on a Wayland compositor
+/// without server-side decorations (GNOME) and put the system's title bar back above the
+/// toolbar everywhere else (X11, KDE Plasma, Sway).
+///
+/// macOS keeps the system's frame: its traffic lights, edge resizing, full screen and
 /// window tiling, behaving as they do in every Mac app. A borderless window there has no
 /// close, minimize or zoom button and cannot be resized by its edges (winit cannot start an
 /// edge resize on macOS).

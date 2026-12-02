@@ -36,8 +36,9 @@ impl Workspace {
     /// the minimum window width it would leave the tab strip a sliver, so it is not drawn
     /// at all.
     pub fn activity_chip_shown(&self) -> Option<Summary> {
-        // The toolbar's own width: interface zoom lays it out narrower than the window.
-        let width = self.viewport[0] / self.ui_scale();
+        // The toolbar's own width: interface zoom lays it out narrower than the window, and
+        // window buttons beside Close take their share.
+        let width = self.bar_room();
         if width < MIN_WIDTH {
             return None;
         }

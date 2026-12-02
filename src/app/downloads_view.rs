@@ -458,15 +458,19 @@ pub(super) const CHIP_FULL_WIDTH: f32 = 1000.;
 /// key sequence is pending, and in a narrow window it steps aside for the pending-sequence chip
 /// (a moment's gap, and the strip keeps what little room it has). Sidebar tabs leave room for
 /// the full label unless an active mode needs room on a narrow bar or beside a pending
-/// sequence. Width is measured in toolbar points, after interface zoom.
+/// sequence, or window buttons beside Close leave the bar less room than the smallest window
+/// has. Width is measured in toolbar points, after interface zoom and less the window
+/// buttons' share (`Workspace::bar_room`).
 pub fn chip_label(s: &Workspace) -> Option<ChipText> {
     let pending = s.bindings.sequence.depth > 0;
-    let narrow = s.viewport[0] / s.ui_scale() < CHIP_FULL_WIDTH;
+    let narrow = s.bar_room() < CHIP_FULL_WIDTH;
     if !s.sidebar_tabs() && narrow && pending {
         return None;
     }
-    let compact =
-        (!s.sidebar_tabs() || s.has_mode_chip() || s.has_waiting_prompt()) && (narrow || pending);
+    // Window buttons beside Close can leave less of the bar than the smallest window has.
+    let squeezed = s.bar_room() < super::toolbar::SMALLEST_BAR;
+    let compact = (!s.sidebar_tabs() || s.has_mode_chip() || s.has_waiting_prompt() || squeezed)
+        && (narrow || pending);
     let rows = s.download_rows();
     let running: Vec<&Row> = rows
         .iter()

@@ -12,6 +12,7 @@ What is in this folder, one line per document or subfolder.
 - [terminal.md](terminal.md): terminal rendering, search, selection, links, OSC 52 clipboard behaviour and uploads.
 - [downloads.md](downloads.md): API 13 file downloads, destinations, limits, cleanup and known limits.
 - [accessibility.md](accessibility.md): the AT-SPI tree, what it exposes and its known gaps.
+- [window-buttons.md](window-buttons.md): the Linux window buttons that follow the desktop's button layout, why Rex keeps its own frame, and how it was checked.
 - [legacy-rex-linux.md](legacy-rex-linux.md): the Rex Linux rename, update routes, moved settings and retained names.
 
 ## Installing and updating

@@ -189,6 +189,18 @@ close a panel with Escape first. Your window manager's configured Move and Close
 keys still work with no titlebar visible. Bindings remain removable/rebindable.
 [M2.7 scope and checks](plans/m2.7-toolbar-visibility.md).
 
+**Window buttons** on Linux follow the desktop's button layout; there is no setting
+in Rex. The toolbar ends in Close alone by default. Where the desktop's Settings
+portal answers GNOME's `org.gnome.desktop.wm.preferences` `button-layout` (GNOME
+Tweaks' Titlebar Buttons, or `gsettings set org.gnome.desktop.wm.preferences
+button-layout 'appmenu:minimize,maximize,close'`), the toolbar draws the buttons it
+names at the end it names, on X11 and Wayland, and follows a change without a
+restart. A button the window system rules out is left out, so a tiling compositor
+keeps Close alone. KDE Plasma's own layout is not read. The buttons belong to the
+toolbar: with the toolbar hidden they are hidden too, and Close app stays in
+Commands. A double click on the toolbar's empty space maximizes or restores the
+window. [Decision, checks and limits](window-buttons.md).
+
 In Interface settings, **Pane density → Compact** removes outer borders, shadows,
 rounded corners, gaps and outer margins, and, unless Pane headers says otherwise,
 pane headers. One straight separator remains at each split boundary. Split
