@@ -111,9 +111,18 @@ pub struct Workspace {
     pub claimed: HashSet<(HostId, String)>,
     pub handle: AppHandle<Workspace>,
     pub window_focused: bool,
-    /// Whether Rex draws the window's frame (`platform::chrome`): its own close button and
+    /// Whether Rex draws the window's frame (`platform::chrome`): its own window buttons and
     /// resize bands. Headless tests draw it on every platform unless they turn it off.
     pub own_frame: bool,
+    /// The window's own buttons as the desktop lays them out (`platform::chrome::buttons`):
+    /// Close alone at the right until a desktop names another layout.
+    pub window_buttons: super::platform::chrome::buttons::ButtonLayout,
+    /// What the window system said of the window when the view last ran: whether it is
+    /// maximized, and whether it can minimize and maximize.
+    pub window_state: std::cell::Cell<super::window_controls::WindowState>,
+    /// The window buttons pressed, in order.
+    #[cfg(test)]
+    pub window_presses: Vec<super::platform::chrome::buttons::Button>,
     /// Whether the toolbar is the window's title bar (`platform::chrome::UNIFIED`, macOS):
     /// one shorter row beside the traffic lights, holding a lone pane's header too. Headless
     /// tests draw the separate toolbar unless they turn it on.
@@ -373,6 +382,10 @@ impl Workspace {
             handle,
             window_focused: true,
             own_frame: cfg!(test) || super::platform::chrome::OWN_FRAME,
+            window_buttons: Default::default(),
+            window_state: Default::default(),
+            #[cfg(test)]
+            window_presses: Vec::new(),
             unified_title: !cfg!(test) && super::platform::chrome::UNIFIED,
             option_choice: !cfg!(test) && super::platform::keys::OPTION_COMPOSES,
             us_layout: None,

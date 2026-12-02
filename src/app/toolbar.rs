@@ -1,6 +1,8 @@
 //! The 52pt bar on the window ground: sidebar toggle, identity chip, tab track, drag space,
-//! Commands, New tab and Settings, a divider, and Close. Tooltips name each control's shortcut
-//! from the effective keymap (`keycaps.rs`), never from a literal.
+//! Commands, New tab and Settings, a divider, and the window's own buttons where the desktop's
+//! layout puts them (`window_controls.rs`): Close alone at the right unless it says otherwise.
+//! Tooltips name each control's shortcut from the effective keymap (`keycaps.rs`), never from a
+//! literal.
 use super::{
     activity::{progress_bar, tab_activity, tab_name, tab_programs, tab_progress, tab_word},
     panel::Intent,
@@ -8,6 +10,7 @@ use super::{
     tabs::{muted_mark, target_ring},
     theme::*,
     widgets::{chrome_button, glyph},
+    window_controls,
     workspace::Workspace,
 };
 use rune::{Cursor, El, PointerButton, ScrollPos, Tx, col, el, row, text};
@@ -57,15 +60,17 @@ fn narrow_bar(s: &Workspace) -> bool {
     s.viewport[0] / s.ui_scale() < NARROW_BAR
 }
 
-/// Whether a live chip shares the bar with the identity chip. A mode, a pending sequence and a
-/// receiving download each take a chip's worth of the row, so on a narrow bar the identity keeps
-/// its floor and lets them and the bar's controls fit; otherwise it is as wide as its words.
-fn live_chip_shown(s: &Workspace) -> bool {
+/// Whether something shares the bar with the identity chip. A mode, a pending sequence and a
+/// receiving download each take a chip's worth of the row, and so do the window buttons a
+/// desktop's layout adds to Close, so on a narrow bar the identity keeps its floor and lets
+/// them, the tabs and the bar's controls fit; otherwise it is as wide as its words.
+fn bar_is_shared(s: &Workspace) -> bool {
     s.has_mode_chip()
         || s.settings.terminal.key_sequence_hints
             && s.bindings.pending_label(s.effective_keymap()).is_some()
         || s.has_waiting_prompt()
         || super::downloads_view::chip_label(s).is_some()
+        || window_controls::count(s) > 1
 }
 
 fn identity(s: &Workspace) -> El {
@@ -98,7 +103,7 @@ fn identity(s: &Workspace) -> El {
             // As wide as its words, between a floor that keeps it a comfortable target and
             // the width a long name truncates at.
             .min_w(IDENTITY_MIN)
-            .max_w(if narrow_bar(s) && live_chip_shown(s) {
+            .max_w(if narrow_bar(s) && bar_is_shared(s) {
                 IDENTITY_MIN
             } else {
                 IDENTITY_MAX
@@ -356,7 +361,7 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
 /// A toolbar button at the right end: no fill at rest and a round hover inside, but the hit
 /// area takes the bar's whole height (and the last one its right margin), so the corner above
 /// Close closes.
-fn bar_button(
+pub(super) fn bar_button(
     key: &str,
     i: &'static rune::Icon,
     label: &str,
@@ -590,14 +595,22 @@ pub fn toolbar(s: &Workspace) -> El {
         && s.model()
             .view()
             .is_some_and(|v| v.windows.iter().any(|t| t.window_id.is_some()));
+    let window_buttons = window_controls::right(s);
+    let at_right = !window_buttons.is_empty();
     row()
         .key("toolbar")
         .w_full()
         .h(TOOLBAR)
-        .pl(MARGIN)
+        // Window buttons at the left end reach the window's edge themselves.
+        .pl(if window_controls::at_left(s) {
+            0.
+        } else {
+            MARGIN
+        })
         .gap(8.)
         .center_y()
         .window_drag()
+        .children(window_controls::left(s))
         .child(chrome_button(
             "toggle-sidebar",
             &SIDEBAR,
@@ -653,26 +666,10 @@ pub fn toolbar(s: &Workspace) -> El {
                     false,
                     |s, tx| s.perform(Intent::Settings, tx),
                 ))
-                // The system's frame has its own close button.
-                .children(s.own_frame.then(|| {
-                    el().key("toolbar-divider")
-                        .w(1.)
-                        .h(16.)
-                        .mx(6.)
-                        .fill(tint(0.1))
-                }))
-                .children(s.own_frame.then(|| {
-                    bar_button(
-                        "close-app",
-                        &CLOSE,
-                        "Close app",
-                        "Close app · server programs keep running",
-                        36. + MARGIN,
-                        true,
-                        |_, tx| tx.close_window(),
-                    )
-                }))
-                .pr(if s.own_frame { 0. } else { MARGIN }),
+                // The system's frame has its own buttons, and so does a desktop whose
+                // layout puts them all at the left.
+                .children(window_buttons)
+                .pr(if at_right { 0. } else { MARGIN }),
         )
 }
 

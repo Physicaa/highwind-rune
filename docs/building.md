@@ -357,6 +357,10 @@ names, so point it at a disposable one.
   (`Desktop`, `grid_origin`) the other X11 scripts import.
 - `chrome-spike-x11.py` (with the `chrome_spike` example): borderless window chrome
   on X11.
+- `window-controls-private.py`: the window buttons from the desktop's button layout
+  (#229), with real input on private Xvfb/Openbox and headless sway, a private bus
+  with a stand-in Settings portal and a private Rex server. Needs `tools/vptr` built
+  for the sway part; `--x11` or `--wayland` runs one.
 - `wayland-seat-smoke.py`: Wayland seat/resource selection on a multi-seat
   compositor. Requires `REX_SERVER` (disposable) and uses `REX_BIN`.
 - `mouse-check.py`: terminal mouse reporting with real pointer input on a private

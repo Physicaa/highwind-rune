@@ -74,6 +74,7 @@ mod toolbar_reveal;
 mod updates;
 mod upload;
 mod widgets;
+mod window_controls;
 mod workspace;
 
 use rex_rune::{connection::Options, settings::Settings};
@@ -107,6 +108,8 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     let maximized = cx.is_maximized();
     let full_screen = cx.is_full_screen();
     let insets = cx.chrome_insets();
+    s.window_state
+        .set(window_controls::WindowState::of(cx, maximized));
     if s.unified_title {
         // The title row grows with the interface zoom, and the traffic lights stay centred in it.
         cx.titlebar_height(platform::chrome::TITLE_ROW * scale);
@@ -243,18 +246,28 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     if hover || s.settings.terminal.local_echo != rex_rune::settings::terminal::LocalEcho::Off {
         window = window.on_any_press(toolbar_reveal::pointer_press);
     }
-    // Native resize targets stay in window points at every content zoom. The corner above
-    // Close belongs to Close rather than the resize band.
+    // Native resize targets stay in window points at every content zoom. A corner above a
+    // window button belongs to the button rather than the resize band.
     if s.own_frame && !maximized && !full_screen {
-        for edge in [
+        let corners = [
+            (ResizeEdge::NorthWest, !window_controls::at_left(s)),
+            (ResizeEdge::NorthEast, !window_controls::at_right(s)),
+        ];
+        let bands = [
             ResizeEdge::South,
             ResizeEdge::West,
             ResizeEdge::East,
             ResizeEdge::SouthWest,
             ResizeEdge::SouthEast,
             ResizeEdge::North,
-            ResizeEdge::NorthWest,
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            corners
+                .into_iter()
+                .filter_map(|(e, free)| free.then_some(e)),
+        );
+        for edge in bands {
             window = window.child(resize_band(edge));
         }
     }
@@ -428,6 +441,15 @@ pub fn run(
         ..AppSpec::new("Rex", size, placeholder, view)
     });
     let handle = app.handle();
+    // The window buttons Rex draws follow the desktop's layout, from the first answer on.
+    let layout_handle = handle.clone();
+    let _button_layout = platform::chrome::buttons::follow(move |layout| {
+        layout_handle.update_if(move |s: &mut Workspace, _| {
+            let changed = s.window_buttons != layout;
+            s.window_buttons = layout;
+            changed
+        });
+    });
     let terminal = fonts.terminal;
     let stand_in = fonts.stand_in;
     let restart = std::sync::Arc::new(std::sync::Mutex::new(None));

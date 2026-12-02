@@ -1,0 +1,469 @@
+//! The window's own buttons in the toolbar, laid out as the desktop's button layout says
+//! (#229): which are drawn, at which end, what the window system rules out, and what a
+//! press asks of the window.
+use super::pane_verb_tests::{Camera, framed_terminal, rect};
+use super::*;
+use crate::app::platform::chrome::buttons::{Button, ButtonLayout};
+use rex_rune::settings::interface::ToolbarBehavior;
+use rune::{WindowActions, WindowManagerState};
+
+const WIDTH: f32 = 1024.;
+/// The toolbar's own controls, left to right.
+const OWN: [&str; 5] = [
+    "toggle-sidebar",
+    "identity",
+    "commands",
+    "new-tab",
+    "settings",
+];
+const WINDOW: [&str; 3] = ["minimize-app", "maximize-app", "close-app"];
+
+fn settle(rt: &mut Runtime<Workspace>) {
+    for _ in 0..3 {
+        rt.update(|s, tx| {
+            crate::app::poll(s, 0., tx);
+        });
+        for _ in 0..30 {
+            rt.frame(1. / 60.);
+        }
+    }
+}
+
+fn window(layout: &str, size: (f32, f32)) -> Runtime<Workspace> {
+    let (mut ws, _host) = tabbed_workspace("split");
+    ws.window_buttons = ButtonLayout::parse(layout);
+    let mut rt = runtime_at(ws, size);
+    settle(&mut rt);
+    rt
+}
+
+fn lay_out(rt: &mut Runtime<Workspace>, layout: &str) {
+    let layout = ButtonLayout::parse(layout);
+    rt.update(move |s, _| s.window_buttons = layout);
+    settle(rt);
+}
+
+/// The window buttons drawn, left to right.
+fn drawn(rt: &Runtime<Workspace>) -> Vec<&'static str> {
+    let mut keys: Vec<_> = WINDOW.into_iter().filter(|key| has(rt, key)).collect();
+    keys.sort_by(|a, b| rect(rt, a)[0].total_cmp(&rect(rt, b)[0]));
+    keys
+}
+
+fn bands(rt: &Runtime<Workspace>) -> Vec<String> {
+    let mut bands: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| e.key)
+        .filter_map(|k| k.strip_prefix("resize:").map(str::to_owned))
+        .collect();
+    bands.sort();
+    bands
+}
+
+fn label(rt: &Runtime<Workspace>, key: &str) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .and_then(|e| e.label)
+}
+
+/// Every control is drawn whole inside the window, and none overlaps the next.
+fn assert_in_order(rt: &Runtime<Workspace>, keys: &[&str], width: f32) {
+    let mut end = 0.;
+    for key in keys {
+        let r = rect(rt, key);
+        assert!(r[2] > 0., "{key} is drawn: {r:?}");
+        assert!(
+            r[0] >= end - 0.5,
+            "{key} starts after the one before: {r:?}"
+        );
+        end = r[0] + r[2];
+    }
+    assert!(end <= width + 0.5, "{keys:?} end inside the window: {end}");
+}
+
+#[test]
+fn close_alone_at_the_right_is_the_default_and_gnomes() {
+    let (ws, _host) = tabbed_workspace("split");
+    assert_eq!(ws.window_buttons, ButtonLayout::CLOSE);
+    let mut rt = runtime_at(ws, (WIDTH, 700.));
+    settle(&mut rt);
+    let before = [
+        rect(&rt, "toggle-sidebar"),
+        rect(&rt, "identity"),
+        rect(&rt, "settings"),
+        rect(&rt, "toolbar-divider"),
+        rect(&rt, "close-app"),
+    ];
+    assert_eq!(drawn(&rt), ["close-app"]);
+    // What Rex drew before it read a layout: Close takes the corner, 46 pt of the bar.
+    assert_eq!(before[4], [WIDTH - 46., 0., 46., 52.]);
+    assert_eq!(before[0][0], 10., "the toolbar keeps its left margin");
+    assert_eq!(
+        bands(&rt),
+        [
+            "East",
+            "North",
+            "NorthWest",
+            "South",
+            "SouthEast",
+            "SouthWest",
+            "West"
+        ],
+        "the corner above Close is Close's"
+    );
+    lay_out(&mut rt, "appmenu:close");
+    let after = [
+        rect(&rt, "toggle-sidebar"),
+        rect(&rt, "identity"),
+        rect(&rt, "settings"),
+        rect(&rt, "toolbar-divider"),
+        rect(&rt, "close-app"),
+    ];
+    assert_eq!(before, after, "GNOME's default changes nothing");
+}
+
+#[test]
+fn a_layout_at_the_right_draws_its_buttons_in_the_desktops_order() {
+    let mut rt = window("appmenu:minimize,maximize,close", (WIDTH, 700.));
+    assert_eq!(drawn(&rt), WINDOW);
+    let (minimize, maximize, close) = (
+        rect(&rt, "minimize-app"),
+        rect(&rt, "maximize-app"),
+        rect(&rt, "close-app"),
+    );
+    assert_eq!(close, [WIDTH - 46., 0., 46., 52.], "Close keeps the corner");
+    assert_eq!(maximize, [close[0] - 36., 0., 36., 52.]);
+    assert_eq!(minimize, [maximize[0] - 36., 0., 36., 52.]);
+    let (settings, divider) = (rect(&rt, "settings"), rect(&rt, "toolbar-divider"));
+    assert!(
+        settings[0] + settings[2] <= divider[0] && divider[0] + divider[2] <= minimize[0],
+        "a divider sets them off from the toolbar's own: {settings:?} {divider:?} {minimize:?}"
+    );
+    assert_eq!(rect(&rt, "toggle-sidebar")[0], 10.);
+    assert_in_order(&rt, &[&OWN[..], &WINDOW[..]].concat(), WIDTH);
+
+    lay_out(&mut rt, ":close,maximize,minimize");
+    assert_eq!(drawn(&rt), ["close-app", "maximize-app", "minimize-app"]);
+    assert_eq!(
+        rect(&rt, "minimize-app"),
+        [WIDTH - 46., 0., 46., 52.],
+        "the last one named takes the corner"
+    );
+    assert_eq!(bands(&rt).len(), 7);
+    assert!(!bands(&rt).contains(&"NorthEast".to_owned()));
+}
+
+#[test]
+fn a_layout_at_the_left_puts_them_before_the_sidebar_toggle() {
+    let mut rt = window("close,minimize,maximize:", (WIDTH, 700.));
+    assert_eq!(drawn(&rt), ["close-app", "minimize-app", "maximize-app"]);
+    let (close, minimize, maximize) = (
+        rect(&rt, "close-app"),
+        rect(&rt, "minimize-app"),
+        rect(&rt, "maximize-app"),
+    );
+    assert_eq!(close, [0., 0., 46., 52.], "the first takes the left corner");
+    assert_eq!(minimize, [46., 0., 36., 52.]);
+    assert_eq!(maximize, [82., 0., 36., 52.]);
+    let (divider, toggle) = (rect(&rt, "toolbar-divider"), rect(&rt, "toggle-sidebar"));
+    assert!(
+        maximize[0] + maximize[2] <= divider[0] && divider[0] + divider[2] <= toggle[0],
+        "then the divider and the toolbar's own controls: {divider:?} {toggle:?}"
+    );
+    let settings = rect(&rt, "settings");
+    assert!(
+        (WIDTH - (settings[0] + settings[2]) - 10.).abs() < 0.5,
+        "nothing follows Settings but the margin: {settings:?}"
+    );
+    assert_in_order(
+        &rt,
+        &[
+            "close-app",
+            "minimize-app",
+            "maximize-app",
+            "toggle-sidebar",
+            "identity",
+            "commands",
+            "new-tab",
+            "settings",
+        ],
+        WIDTH,
+    );
+    assert_eq!(
+        bands(&rt),
+        [
+            "East",
+            "North",
+            "NorthEast",
+            "South",
+            "SouthEast",
+            "SouthWest",
+            "West"
+        ],
+        "the left corner is the button's, and the right one resizes again"
+    );
+    // The session list still opens under the identity chip.
+    let identity = rect(&rt, "identity");
+    click(&mut rt, "identity");
+    settle(&mut rt);
+    let list = rect(&rt, "menu-surface");
+    assert!(
+        (list[0] - identity[0]).abs() < 0.5,
+        "the list starts where the chip does: {list:?} {identity:?}"
+    );
+}
+
+#[test]
+fn a_layout_split_across_both_ends_draws_each_where_it_is_named() {
+    let rt = window("close:minimize,maximize", (WIDTH, 700.));
+    assert_eq!(drawn(&rt), ["close-app", "minimize-app", "maximize-app"]);
+    assert_eq!(rect(&rt, "close-app"), [0., 0., 46., 52.]);
+    assert_eq!(rect(&rt, "maximize-app"), [WIDTH - 46., 0., 46., 52.]);
+    assert_eq!(rect(&rt, "minimize-app"), [WIDTH - 82., 0., 36., 52.]);
+    assert_in_order(
+        &rt,
+        &[
+            "close-app",
+            "toggle-sidebar",
+            "identity",
+            "commands",
+            "new-tab",
+            "settings",
+            "minimize-app",
+            "maximize-app",
+        ],
+        WIDTH,
+    );
+    assert_eq!(
+        bands(&rt),
+        ["East", "North", "South", "SouthEast", "SouthWest", "West"],
+        "both top corners belong to buttons"
+    );
+}
+
+#[test]
+fn a_button_the_layout_leaves_out_is_not_drawn() {
+    let mut rt = window("appmenu:maximize,close", (WIDTH, 700.));
+    assert_eq!(drawn(&rt), ["maximize-app", "close-app"]);
+    lay_out(&mut rt, "appmenu:minimize,close");
+    assert_eq!(drawn(&rt), ["minimize-app", "close-app"]);
+    lay_out(&mut rt, "icon,appmenu:spacer,close");
+    assert_eq!(drawn(&rt), ["close-app"]);
+    lay_out(&mut rt, "minimize:");
+    assert_eq!(drawn(&rt), ["minimize-app"]);
+    assert_eq!(rect(&rt, "minimize-app"), [0., 0., 46., 52.]);
+    // A layout that names none draws none, and the toolbar keeps both margins.
+    for layout in ["appmenu:", ":", ""] {
+        lay_out(&mut rt, layout);
+        assert!(drawn(&rt).is_empty(), "{layout:?}");
+        assert!(
+            !has(&rt, "toolbar-divider"),
+            "{layout:?}: nothing to set off"
+        );
+        let (toggle, settings) = (rect(&rt, "toggle-sidebar"), rect(&rt, "settings"));
+        assert_eq!(toggle[0], 10., "{layout:?}");
+        assert!((WIDTH - (settings[0] + settings[2]) - 10.).abs() < 0.5);
+        assert_eq!(
+            bands(&rt).len(),
+            8,
+            "{layout:?}: every edge and corner resizes"
+        );
+    }
+}
+
+#[test]
+fn a_button_the_window_system_rules_out_is_left_out() {
+    let mut rt = window("appmenu:minimize,maximize,close", (WIDTH, 700.));
+    assert_eq!(drawn(&rt), WINDOW);
+    let actions = |minimize, maximize| {
+        WindowManagerState::default().with_actions(
+            WindowActions::default()
+                .with_minimize(minimize)
+                .with_maximize(maximize),
+        )
+    };
+    // A tiling compositor that neither minimizes nor maximizes: Close alone, where it was.
+    rt.set_window_manager_state(actions(Some(false), Some(false)));
+    settle(&mut rt);
+    assert_eq!(drawn(&rt), ["close-app"]);
+    assert_eq!(rect(&rt, "close-app"), [WIDTH - 46., 0., 46., 52.]);
+    rt.set_window_manager_state(actions(Some(false), Some(true)));
+    settle(&mut rt);
+    assert_eq!(drawn(&rt), ["maximize-app", "close-app"]);
+    // A window system that does not say counts as yes.
+    rt.set_window_manager_state(actions(None, None));
+    settle(&mut rt);
+    assert_eq!(drawn(&rt), WINDOW);
+    // At the left, the next button takes the corner of one that is ruled out.
+    lay_out(&mut rt, "minimize,close:");
+    rt.set_window_manager_state(actions(Some(false), Some(true)));
+    settle(&mut rt);
+    assert_eq!(drawn(&rt), ["close-app"]);
+    assert_eq!(rect(&rt, "close-app"), [0., 0., 46., 52.]);
+    // With every left button ruled out the toolbar is as it is with none.
+    lay_out(&mut rt, "minimize:close");
+    assert_eq!(drawn(&rt), ["close-app"]);
+    assert_eq!(rect(&rt, "toggle-sidebar")[0], 10.);
+    assert!(bands(&rt).contains(&"NorthWest".to_owned()));
+}
+
+#[test]
+fn a_press_asks_the_window_and_maximize_names_what_it_will_do() {
+    let mut rt = window("appmenu:minimize,maximize,close", (WIDTH, 700.));
+    assert_eq!(label(&rt, "minimize-app").as_deref(), Some("Minimize"));
+    assert_eq!(label(&rt, "maximize-app").as_deref(), Some("Maximize"));
+    assert_eq!(label(&rt, "close-app").as_deref(), Some("Close app"));
+    click(&mut rt, "minimize-app");
+    click(&mut rt, "maximize-app");
+    assert_eq!(
+        rt.state.window_presses,
+        [Button::Minimize, Button::Maximize]
+    );
+    assert!(rt.shell_request.is_none(), "neither closes the window");
+    // The window system confirms the change; Rex never draws it ahead.
+    assert_eq!(label(&rt, "maximize-app").as_deref(), Some("Maximize"));
+    rt.set_maximized(true);
+    settle(&mut rt);
+    assert_eq!(label(&rt, "maximize-app").as_deref(), Some("Restore"));
+    assert!(
+        bands(&rt).is_empty(),
+        "a maximized window has no resize bands"
+    );
+    assert_eq!(rect(&rt, "close-app"), [WIDTH - 46., 0., 46., 52.]);
+    click(&mut rt, "close-app");
+    assert_eq!(rt.state.window_presses.last(), Some(&Button::Close));
+    assert!(rt.shell_request.take().is_some(), "Close closes the window");
+    // The terminal keeps the keyboard through all of it.
+    assert!(rt.state.panel.is_none());
+}
+
+#[test]
+fn the_buttons_fit_the_smallest_window_and_follow_the_interface_zoom() {
+    for layout in [
+        "appmenu:minimize,maximize,close",
+        "close,minimize,maximize:",
+        "close:minimize,maximize",
+    ] {
+        let (mut ws, _host) = tabbed_workspace("split");
+        ws.window_buttons = ButtonLayout::parse(layout);
+        let mut rt = runtime_at(ws, (640., 480.));
+        settle(&mut rt);
+        let mut keys: Vec<&str> = OWN.into_iter().chain(WINDOW).collect();
+        keys.sort_by(|a, b| rect(&rt, a)[0].total_cmp(&rect(&rt, b)[0]));
+        assert_in_order(&rt, &keys, 640.);
+        let drag = rect(&rt, "title-drag");
+        assert!(drag[2] >= 48., "{layout}: the window still drags: {drag:?}");
+        // Zoomed, the bar is laid out in fewer points and still holds them all.
+        rt.update(|s, _| s.settings.ui_scale = 1.25);
+        settle(&mut rt);
+        for key in &keys {
+            let r = rect(&rt, key);
+            assert!(
+                r[2] > 0. && r[0] >= -0.5 && r[0] + r[2] <= 640. + 0.5,
+                "{layout}: {key} stays in the window at 125%: {r:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_window_the_system_frames_draws_none_whatever_the_layout() {
+    let mut rt = window("close,minimize:maximize", (WIDTH, 700.));
+    assert_eq!(drawn(&rt).len(), 3);
+    rt.update(|s, _| s.own_frame = false);
+    settle(&mut rt);
+    assert!(drawn(&rt).is_empty());
+    assert!(!has(&rt, "toolbar-divider") && bands(&rt).is_empty());
+    assert_eq!(rect(&rt, "toggle-sidebar")[0], 10.);
+    // The title row of a unified window is the system's, with its traffic lights.
+    rt.update(|s, _| {
+        s.own_frame = true;
+        s.unified_title = true;
+    });
+    settle(&mut rt);
+    assert!(
+        drawn(&rt).is_empty(),
+        "the title row draws no buttons of Rex's"
+    );
+}
+
+#[test]
+fn a_toolbar_that_floats_or_hides_takes_its_buttons_with_it() {
+    let mut rt = window("close:minimize,maximize", (WIDTH, 700.));
+    rt.update(|s, tx| s.set_toolbar(ToolbarBehavior::Hidden, tx));
+    settle(&mut rt);
+    assert!(
+        drawn(&rt).is_empty(),
+        "no toolbar, no buttons over the terminal"
+    );
+    rt.update(|s, _| s.toggle_toolbar());
+    settle(&mut rt);
+    assert_eq!(drawn(&rt), ["close-app", "minimize-app", "maximize-app"]);
+    assert_eq!(rect(&rt, "close-app"), [0., 0., 46., 52.]);
+    assert_eq!(rect(&rt, "maximize-app"), [WIDTH - 46., 0., 46., 52.]);
+}
+
+/// Run individually with REX_TEST_SNAP_DIR; real fonts must not leak into parallel tests.
+/// `REX_M229_MINIMUM=1` selects 640×480 instead of 1024×700.
+#[test]
+fn window_buttons_draw() {
+    let Some(mut camera) = Camera::new() else {
+        return;
+    };
+    let fonts = crate::app::fonts::load("IBM Plex Mono", &[]);
+    let _families = rune::text::with_families("Inter", "IBM Plex Mono");
+    let (mut ws, _host) = tabbed_workspace("split");
+    let (sender, _sent) = flume::unbounded();
+    framed_terminal(
+        &mut ws,
+        "block:b",
+        &sender,
+        b"$ gsettings get org.gnome.desktop.wm.preferences button-layout\r\n'appmenu:minimize,maximize,close'",
+    );
+    framed_terminal(
+        &mut ws,
+        "block:c",
+        &sender,
+        b"$ tail -f server.log\r\nListening on private socket",
+    );
+    let (size, suffix) = if std::env::var_os("REX_M229_MINIMUM").is_some() {
+        ((640., 480.), "-minimum")
+    } else {
+        ((1024., 700.), "")
+    };
+    let mut rt = Runtime::with_text(
+        ws,
+        view,
+        size,
+        Env::new(true, 1.),
+        rune::text::TextSystem::new(fonts.files, fonts.families),
+    );
+    rt.on_key = Some(crate::app::input::on_key);
+    settle(&mut rt);
+    for (name, layout) in [
+        ("close-right", "appmenu:close"),
+        ("all-right", "appmenu:minimize,maximize,close"),
+        ("all-left", "close,minimize,maximize:appmenu"),
+        ("split", "close:minimize,maximize"),
+        ("no-minimize", "appmenu:maximize,close"),
+        ("none", "appmenu:"),
+    ] {
+        lay_out(&mut rt, layout);
+        camera.snap(&mut rt, &format!("window-buttons-{name}{suffix}"));
+    }
+    lay_out(&mut rt, "appmenu:minimize,maximize,close");
+    rt.set_maximized(true);
+    settle(&mut rt);
+    camera.snap(&mut rt, &format!("window-buttons-maximized{suffix}"));
+    rt.set_maximized(false);
+    // The pointer on a button: its round wash, and Close's in the danger colour.
+    for key in ["maximize-app", "close-app"] {
+        let r = rect(&rt, key);
+        rt.pointer_move(r[0] + 17., r[1] + r[3] / 2.);
+        settle(&mut rt);
+        camera.snap(&mut rt, &format!("window-buttons-hover-{key}{suffix}"));
+    }
+}

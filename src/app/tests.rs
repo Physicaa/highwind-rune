@@ -104,6 +104,8 @@ mod titles_tests;
 mod toolbar_reveal_tests;
 #[path = "updates_tests.rs"]
 mod updates_tests;
+#[path = "window_controls_tests.rs"]
+mod window_controls_tests;
 #[path = "wiring_tests.rs"]
 mod wiring_tests;
 #[path = "workspace_fixes_tests.rs"]

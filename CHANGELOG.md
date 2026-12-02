@@ -5,6 +5,7 @@
 ### Added
 
 - **Open web links with `rex open` (#231):** Hosts that already have Remote control on can now open web links. `rex open` uses the client's default browser on Linux, BSD, and macOS and accepts HTTP and HTTPS only. File opening is unsupported.
+- **Linux window buttons follow the desktop's button layout (#229):** The toolbar now draws Minimize and Maximize beside Close where the desktop's layout names them, at the left end, the right end or both, and moves them when the layout changes. The layout is GNOME's `button-layout`, read through the Settings portal on X11 and Wayland. Close alone stays the default, and it is still what GNOME's own default layout asks for. A button the window system rules out is left out, so tiling compositors keep Close alone. The window stays borderless, with Rex's own buttons: Rune's titlebar would have put the system's title bar back on X11, KDE Plasma and Sway. KDE Plasma's own layout is not read, and this was checked on private Xvfb/Openbox and headless sway with a stand-in portal, not on a GNOME session. [Decision, checks and limits](docs/window-buttons.md). Thanks to @nemofq for the report and the pointer to Rune's button-layout handling.
 
 ### Changed
 
