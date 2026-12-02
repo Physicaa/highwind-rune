@@ -11,6 +11,7 @@ use super::{
     platform::chrome::buttons::{Button, Side},
     theme::*,
     toolbar::bar_button,
+    toolbar_reveal,
     workspace::Workspace,
 };
 use rune::{Cx, El, Tx, el, row};
@@ -52,12 +53,14 @@ impl WindowState {
     }
 }
 
-/// The buttons drawn at one end, left to right: none where the system frames the window.
+/// The buttons the toolbar draws at one end, left to right: none where the system frames the
+/// window, nor in the title row of a window whose toolbar is its title bar.
 fn shown(s: &Workspace, side: &Side) -> Vec<Button> {
     let window = s.window_state.get();
     side.iter()
         .filter(|button| {
             s.own_frame
+                && !s.unified_title
                 && match button {
                     Button::Minimize => window.minimize,
                     Button::Maximize => window.maximize,
@@ -67,13 +70,7 @@ fn shown(s: &Workspace, side: &Side) -> Vec<Button> {
         .collect()
 }
 
-/// How many window buttons the toolbar holds.
-pub fn count(s: &Workspace) -> usize {
-    shown(s, &s.window_buttons.left).len() + shown(s, &s.window_buttons.right).len()
-}
-
-/// Whether the toolbar's left end holds window buttons: its corner is theirs, not a resize
-/// band's.
+/// Whether the toolbar's left end holds window buttons.
 pub fn at_left(s: &Workspace) -> bool {
     !shown(s, &s.window_buttons.left).is_empty()
 }
@@ -83,6 +80,15 @@ pub fn at_right(s: &Workspace) -> bool {
     !shown(s, &s.window_buttons.right).is_empty()
 }
 
+/// Whether the window's top-left and top-right corners are under a window button now, and
+/// so are the button's instead of a resize band's: only while the toolbar is drawn, in its
+/// row or floating. A toolbar that is hidden, or waits for the pointer, leaves both corners
+/// to resizing.
+pub fn corners(s: &Workspace) -> [bool; 2] {
+    let drawn = toolbar_reveal::placement(s) != toolbar_reveal::Placement::None;
+    [drawn && at_left(s), drawn && at_right(s)]
+}
+
 /// Where the toolbar's own controls start, from the window's edge: past its margin, or past
 /// the left end's buttons, their divider and the bar's gap.
 pub fn left_width(s: &Workspace) -> f32 {
@@ -90,6 +96,29 @@ pub fn left_width(s: &Workspace) -> f32 {
         0 => MARGIN,
         n => MARGIN + WIDTH * n as f32 + DIVIDER + 8.,
     }
+}
+
+/// What follows Settings at the toolbar's right end, to the window's edge: its margin, or
+/// the divider and the right end's buttons.
+pub fn right_width(s: &Workspace) -> f32 {
+    match shown(s, &s.window_buttons.right).len() {
+        0 => MARGIN,
+        n => 6. + DIVIDER + WIDTH * n as f32 + MARGIN,
+    }
+}
+
+/// What the two ends take, in whole points: the active tab is revealed again when either
+/// changes, as the strip between them gets another width.
+pub fn widths(s: &Workspace) -> [i32; 2] {
+    [left_width(s), right_width(s)].map(|w| w.round() as i32)
+}
+
+/// The points the window buttons take of the toolbar beyond Close alone at the right, which
+/// is what the bar's width thresholds were set for. The bar sizes its chips and its tabs
+/// for a bar that much narrower (`Workspace::bar_room`).
+pub fn reserve(s: &Workspace) -> f32 {
+    let close_alone = MARGIN + 6. + DIVIDER + WIDTH + MARGIN;
+    (left_width(s) + right_width(s) - close_alone).max(0.)
 }
 
 fn divider() -> El {
@@ -170,6 +199,12 @@ pub fn right(s: &Workspace) -> Vec<El> {
 }
 
 impl Workspace {
+    /// The toolbar's width for sizing what shares it with the window buttons: the window's
+    /// width divided by interface zoom, less what the window buttons take beyond Close alone.
+    pub fn bar_room(&self) -> f32 {
+        self.viewport[0] / self.ui_scale() - reserve(self)
+    }
+
     /// A press on one of the window's own buttons.
     pub fn window_control(&mut self, button: Button, tx: &mut Tx) {
         #[cfg(test)]

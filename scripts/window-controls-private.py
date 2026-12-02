@@ -115,20 +115,39 @@ def wait(predicate, message, seconds=10):
 
 
 class Fixture:
-    """One private desktop's processes and folders: a bus, the portal and a Rex server."""
+    """One private desktop's processes and folders: a bus, the portal and a Rex server.
+
+    A context manager: nothing is started before `with` enters, and whatever did start is
+    stopped when the block leaves or when starting fails partway."""
 
     def __init__(self, work, layout):
         self.work = work
+        self.layout = layout
         self.processes = []
+        self.logs = []
         self.env = {k: v for k, v in os.environ.items()
                     if k in ("PATH", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME", "SHELL", "TERM")}
+        self.runtime = work / "runtime"
+
+    def __enter__(self):
+        try:
+            self.start()
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def start(self):
+        work = self.work
         for name, folder in [("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
                              ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache"),
                              ("XDG_DATA_HOME", "data"), ("XDG_RUNTIME_DIR", "runtime")]:
             path = work / folder
             path.mkdir(mode=0o700)
             self.env[name] = str(path)
-        self.runtime = work / "runtime"
         stub = work / "bin"
         stub.mkdir()
         (stub / "tailscale").write_text("#!/bin/sh\nexit 1\n")
@@ -150,9 +169,9 @@ class Fixture:
         self.env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
 
         (work / "portal.py").write_text(PORTAL)
-        self.portal = subprocess.Popen([sys.executable, str(work / "portal.py"), layout], env=self.env,
-                                       text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        self.processes.append(self.portal)
+        self.portal = self.own(subprocess.Popen(
+            [sys.executable, str(work / "portal.py"), self.layout], env=self.env, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         assert self.portal.stdout.readline().strip() == "ready", "the stand-in portal did not start"
 
         socket = work / "rex.sock"
@@ -168,12 +187,16 @@ class Fixture:
         self.config = work / "workspace.json"
         self.config.write_text(json.dumps({"hosts": [{"label": "private", "endpoint": self.endpoint}]}))
 
-    def spawn(self, args, name, extra=None, **kwargs):
-        log = (self.work / f"{name}.log").open("w")
-        process = subprocess.Popen(args, env=dict(self.env, **(extra or {})), stdout=log,
-                                   stderr=subprocess.STDOUT, **kwargs)
+    def own(self, process):
+        """Registers a process this fixture stops, the moment it exists."""
         self.processes.append(process)
         return process
+
+    def spawn(self, args, name, extra=None, **kwargs):
+        log = (self.work / f"{name}.log").open("w")
+        self.logs.append(log)
+        return self.own(subprocess.Popen(args, env=dict(self.env, **(extra or {})), stdout=log,
+                                         stderr=subprocess.STDOUT, **kwargs))
 
     def lay_out(self, layout):
         self.portal.stdin.write(layout + "\n")
@@ -195,6 +218,8 @@ class Fixture:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        for log in self.logs:
+            log.close()
 
 
 def right_x(width, index, count):
@@ -208,9 +233,8 @@ def left_x(index):
 
 
 def x11(work, captures):
-    fixture = Fixture(work, RIGHT)
-    env = fixture.env
-    try:
+    with Fixture(work, RIGHT) as fixture:
+        env = fixture.env
         read_fd, write_fd = os.pipe()
         try:
             fixture.spawn(["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1600x1000x24",
@@ -316,14 +340,11 @@ def x11(work, captures):
         wait(lambda: client.poll() is not None, "Close at the left did not end the client", 15)
         assert client.returncode == 0, f"the client exited with {client.returncode}"
         print("x11: Close ends the client")
-    finally:
-        fixture.close()
 
 
 def wayland(work, captures):
-    fixture = Fixture(work, RIGHT)
-    env = fixture.env
-    try:
+    with Fixture(work, RIGHT) as fixture:
+        env = fixture.env
         (work / "sway.conf").write_text(
             "output HEADLESS-1 resolution 1280x800\ndefault_border none\n")
         fixture.spawn(["sway", "-c", str(work / "sway.conf")], "sway", {
@@ -335,9 +356,9 @@ def wayland(work, captures):
         keymap = work / "us.xkb"
         keymap.write_text(subprocess.check_output(
             ["xkbcli", "compile-keymap", "--layout", "us"], env=env, text=True))
-        driver = subprocess.Popen([VPTR, "1280", "800", str(keymap)], env=env, text=True,
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        fixture.processes.append(driver)
+        driver = fixture.own(subprocess.Popen(
+            [VPTR, "1280", "800", str(keymap)], env=env, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         assert driver.stdout.readline().strip() == "ready", "vptr did not start"
 
         def pointer(*lines):
@@ -386,8 +407,6 @@ def wayland(work, captures):
         wait(lambda: client.poll() is not None, "Close in the corner did not end the client", 15)
         assert client.returncode == 0, f"the client exited with {client.returncode}"
         print("wayland: Close, in the window's corner, ends the client")
-    finally:
-        fixture.close()
 
 
 if __name__ == "__main__":

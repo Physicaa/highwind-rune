@@ -1018,6 +1018,9 @@ fn prompt_field_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.prompt_key(ev, tx)
 }
 
+/// The least the waiting-question chip shrinks to.
+pub(super) const CHIP_FLOOR: f32 = 48.;
+
 /// Waiting prompt toolbar chip, styled in `WARNING` at 28 pt height.
 /// Returns `None` when no prompt is waiting.
 pub fn chip(s: &Workspace, narrow: bool) -> Option<El> {
@@ -1059,7 +1062,7 @@ pub fn chip(s: &Workspace, narrow: bool) -> Option<El> {
             .help(help)
             .h(28.)
             .shrink()
-            .min_w(48.)
+            .min_w(CHIP_FLOOR)
             .max_w(if narrow { 116. } else { 185. })
             .px(8.)
             .gap(5.)

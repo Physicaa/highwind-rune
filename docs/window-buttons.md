@@ -12,7 +12,8 @@ layout names, at the end it names:
 Top to bottom at 1024 pt: `appmenu:close` (GNOME's default, and what Rex draws where no
 desktop names a layout), `appmenu:minimize,maximize,close`, `close,minimize,maximize:appmenu`,
 `close:minimize,maximize`, `appmenu:maximize,close`, and all three in a maximized window.
-The same four layouts at the 640 pt minimum:
+The first four layouts at the 640 pt minimum, then the same four with a key mode and a
+receiving download in the bar:
 
 ![Toolbars at the minimum width](images/window-buttons-minimum.png)
 
@@ -32,6 +33,15 @@ The same four layouts at the 640 pt minimum:
   of a header bar (`Cx::window_actions`: `xdg_toplevel` `wm_capabilities` on Wayland,
   `_NET_WM_ALLOWED_ACTIONS` on X11). A window system that does not say counts as yes.
 - Maximize becomes Restore once the window system confirms the window is maximized.
+- The buttons' width is reserved before the rest of the bar is sized. What they take beyond
+  Close alone comes off the width the bar's thresholds read (`Workspace::bar_room`), so a
+  bar that is wide with Close alone can be narrow with three buttons: the mode chip drops
+  its `mode` word and the download chip its file name sooner. Where even the floors do not
+  fit, the identity chip gives up its words, down to the host's icon and the chevron, and
+  then the mode chip gives up to 16 pt, so no button leaves the window at 640 pt.
+- A layout change reveals the active tab again in its narrower or wider strip.
+- A top corner belongs to its button only while the toolbar is drawn. With the toolbar
+  hidden, or waiting for the pointer, both corners resize the window.
 - Where no portal answers the key, Rex keeps Close alone at the right, as before.
 - macOS keeps the system's traffic lights and Windows keeps Close alone; neither reads a
   layout.
@@ -71,9 +81,15 @@ the window manager offers one. None of that changed.
   GNOME's default leave every rect where it was; right, left and split layouts; missing
   buttons; buttons the window system rules out; presses and the Restore label; the 640 pt
   minimum and 125% zoom; a system-framed window and the macOS title row draw none; a hidden
-  toolbar takes the buttons with it; resize-band corners.
+  or hover toolbar takes the buttons and their corners with it and gives them back when
+  revealed; a layout change reveals the active tab.
+- `src/app/key_mode_tests.rs` and `src/app/prompt_tests.rs`: the crowded-bar checks run
+  under the default, right, left and split layouts. A key mode with a pending sequence, a
+  receiving download, a waiting question, a long host name, sidebar tabs and 150% zoom
+  leave every button in the window and the drag space whole, at 640 pt and up.
 - `window_buttons_draw`: real-font captures, run individually with `REX_TEST_SNAP_DIR`
-  (`REX_M229_MINIMUM=1` for 640×480). The images above are crops of its output.
+  (`REX_M229_MINIMUM=1` for 640×480), thirteen states each. The images above are crops of
+  its output.
 - `scripts/window-controls-private.py`: real input on private desktops with a private bus,
   a stand-in Settings portal that serves and signals the key, and a private Rex server
   (`0.1.0-snapshot.2714`).

@@ -789,6 +789,77 @@ fn zero_pty_leaks_and_remote_performs_refused_while_prompt_is_open() {
     );
 }
 
+/// A waiting question and a key mode beside every window button layout (#229): at 640 pt
+/// each button the layout names stays in the window, and the chips clear the bar's own.
+#[test]
+fn waiting_chip_and_a_mode_leave_every_window_button_inside_640() {
+    use crate::app::platform::chrome::buttons::ButtonLayout;
+    for layout in [
+        "appmenu:minimize,maximize,close",
+        "close,minimize,maximize:appmenu",
+        "close:minimize,maximize",
+    ] {
+        let (mut ws, _rxs) = connected_ws(1);
+        ws.window_buttons = ButtonLayout::parse(layout);
+        // Two tabs on the track, which keeps its arrows' width whatever else is in the bar.
+        let (tabbed, _rx) = tabbed_workspace("split");
+        let view = tabbed.hosts[0].model.views["s"].clone();
+        ws.hosts[0]
+            .connection
+            .model
+            .lock()
+            .unwrap()
+            .views
+            .insert("s".into(), view);
+        ws.picker(false);
+        push_prompt_event(
+            &mut ws,
+            0,
+            PromptEventKind::Requested(input_prompt("w1", "Enter release notes")),
+        );
+        ws.close_panel(&mut Tx::default());
+        ws.enter_key_mode("resize", false);
+        let mut rt = runtime_at(ws, (640., 480.));
+        for _ in 0..60 {
+            rt.frame(1. / 60.);
+        }
+        let rect = super::pane_verb_tests::rect;
+        assert!(has(&rt, "prompt-chip") && has(&rt, "mode-chip"), "{layout}");
+        assert!(has(&rt, "tab-track"), "{layout}: the tabs share the bar");
+        for key in [
+            "identity",
+            "commands",
+            "settings",
+            "minimize-app",
+            "maximize-app",
+            "close-app",
+        ] {
+            let r = rect(&rt, key);
+            assert!(
+                r[2] > 0. && r[0] >= -0.5 && r[0] + r[2] <= 640.5,
+                "{layout}: {key} stays in the window: {r:?}"
+            );
+        }
+        let (chip, mode, drag) = (
+            rect(&rt, "prompt-chip"),
+            rect(&rt, "mode-chip"),
+            rect(&rt, "title-drag"),
+        );
+        assert!(
+            chip[2] >= 47.5 && mode[2] >= 39.5,
+            "{layout}: {chip:?} {mode:?}"
+        );
+        assert!(
+            chip[0] + chip[2] <= drag[0] + 0.5 && drag[2] >= 47.5,
+            "{layout}: the chip leaves the drag space whole: {chip:?} {drag:?}"
+        );
+        assert!(
+            drag[0] + drag[2] <= rect(&rt, "commands")[0] + 0.5,
+            "{layout}: and the bar's own buttons clear: {drag:?}"
+        );
+    }
+}
+
 #[test]
 fn waiting_chip_fits_640x480_with_live_chips_commands_lists_it_and_settings_switch_persists() {
     let (mut ws, rxs) = connected_ws(2);

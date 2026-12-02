@@ -746,14 +746,66 @@ fn a_new_local_keymap_ends_the_mode_at_that_change() {
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
+/// The window button layouts the crowded-bar checks run under, with what each takes of the
+/// bar beyond Close alone at the right: the default, the reporter's three at the right (two
+/// more 36 pt buttons), three at the left (118 pt of buttons, a 7 pt divider and a gap in
+/// place of the 10 pt margin, less the 49 pt Close and its divider no longer take), and one
+/// at the left with two at the right.
+const WINDOW_LAYOUTS: [(&str, f32); 4] = [
+    ("appmenu:close", 0.),
+    ("appmenu:minimize,maximize,close", 72.),
+    ("close,minimize,maximize:appmenu", 74.),
+    ("close:minimize,maximize", 87.),
+];
+
+fn lay_out(ws: &mut Workspace, layout: &str) {
+    ws.window_buttons = crate::app::platform::chrome::buttons::ButtonLayout::parse(layout);
+}
+
 /// The bar's live chips share one row with controls that must stay reachable: at the minimum
-/// window size every mandatory control and both tab arrows keep their place.
+/// window size every mandatory control, every window button the layout names and both tab
+/// arrows keep their place, and the window still has its space to drag.
 fn bar_controls_fit(rt: &Runtime<Workspace>, width: f32, note: &str) {
+    let note = &format!("{note} [{:?}]", rt.state.window_buttons);
+    for key in [
+        "toggle-sidebar",
+        "identity",
+        "commands",
+        "new-tab",
+        "settings",
+    ] {
+        assert!(has(rt, key), "{note}: {key} is drawn");
+    }
+    let layout = rt.state.window_buttons;
+    for button in layout.left.iter().chain(layout.right.iter()) {
+        use crate::app::platform::chrome::buttons::Button;
+        let key = match button {
+            Button::Minimize => "minimize-app",
+            Button::Maximize => "maximize-app",
+            Button::Close => "close-app",
+        };
+        assert!(has(rt, key), "{note}: the layout's {key} is drawn");
+    }
+    let mut keys: Vec<&str> = [
+        "toggle-sidebar",
+        "identity",
+        "title-drag",
+        "commands",
+        "new-tab",
+        "settings",
+        "minimize-app",
+        "maximize-app",
+        "close-app",
+    ]
+    .into_iter()
+    .filter(|key| has(rt, key))
+    .collect();
+    keys.sort_by(|a, b| rect(rt, a)[0].total_cmp(&rect(rt, b)[0]));
     let mut end = 0.;
-    for key in ["commands", "new-tab", "settings", "close-app"] {
+    for key in keys {
         let r = rect(rt, key);
         assert!(
-            r[2] > 0. && r[0] >= 0. && r[0] + r[2] <= width + 0.5,
+            r[2] > 0. && r[0] >= -0.5 && r[0] + r[2] <= width + 0.5,
             "{note}: {key} leaves the window: {r:?} of {width}"
         );
         assert!(
@@ -762,6 +814,12 @@ fn bar_controls_fit(rt: &Runtime<Workspace>, width: f32, note: &str) {
         );
         end = r[0] + r[2];
     }
+    let scale = rt.state.ui_scale();
+    let drag = rect(rt, "title-drag");
+    assert!(
+        drag[2] >= 48. * scale - 0.5,
+        "{note}: the window keeps its space to drag: {drag:?}"
+    );
     if has(rt, "tab-track") {
         let track = rect(rt, "tab-track");
         for key in ["previous-tabs", "next-tabs"] {
@@ -821,11 +879,18 @@ fn with_download(ws: &mut Workspace) {
 
 #[test]
 fn the_chip_row_keeps_the_controls_and_tab_arrows_at_640() {
+    for (layout, reserve) in WINDOW_LAYOUTS {
+        chip_row_at_640(layout, reserve);
+    }
+}
+
+fn chip_row_at_640(layout: &str, reserve: f32) {
     let (width, height) = (640., 480.);
 
     // A long mode alone: the arrows keep their whole hit areas inside the track.
     {
         let (mut ws, _rx) = tabbed_workspace("split");
+        lay_out(&mut ws, layout);
         with_modes(&mut ws, false);
         let mut rt = runtime_at(ws, (width, height));
         settle(&mut rt);
@@ -845,6 +910,7 @@ fn the_chip_row_keeps_the_controls_and_tab_arrows_at_640() {
     // The failing combination: a long mode and a pending sequence together.
     {
         let (mut ws, _rx) = tabbed_workspace("split");
+        lay_out(&mut ws, layout);
         with_modes(&mut ws, false);
         let (sender, _sent) = flume::unbounded();
         for block in ["block:b", "block:c"] {
@@ -886,6 +952,7 @@ fn the_chip_row_keeps_the_controls_and_tab_arrows_at_640() {
     // A long host name as well: the identity chip gives up its extra width first.
     {
         let (mut ws, _rx) = tabbed_workspace("split");
+        lay_out(&mut ws, layout);
         ws.settings.hosts[0].label = "a-long-host-name-on-the-identity-chip".into();
         with_modes(&mut ws, false);
         let mut rt = runtime_at(ws, (width, height));
@@ -900,16 +967,24 @@ fn the_chip_row_keeps_the_controls_and_tab_arrows_at_640() {
             width,
             "a long host, a long mode and a pending sequence",
         );
-        assert!(
-            rect(&rt, "identity")[2] >= 119.5,
-            "the identity chip keeps its floor"
-        );
+        // Its floor, unless window buttons beside Close leave the bar short: then it gives up
+        // its words, down to its icon and chevron, before any button leaves the window.
+        let identity = rect(&rt, "identity")[2];
+        if reserve == 0. {
+            assert!(identity >= 119.5, "the identity chip keeps its floor");
+        } else {
+            assert!(
+                (67.5..=120.5).contains(&identity),
+                "{layout}: the identity chip gives up its words and no more: {identity}"
+            );
+        }
         std::fs::remove_file(&rt.state.settings_path).ok();
     }
 
     // A download chip takes its room too, in its existing short narrow form.
     {
         let (mut ws, _rx) = tabbed_workspace("split");
+        lay_out(&mut ws, layout);
         with_modes(&mut ws, false);
         with_download(&mut ws);
         let mut rt = runtime_at(ws, (width, height));
@@ -926,6 +1001,7 @@ fn the_chip_row_keeps_the_controls_and_tab_arrows_at_640() {
     // With no mode the bar is what it was: a pending sequence still fits.
     {
         let (mut ws, _rx) = tabbed_workspace("split");
+        lay_out(&mut ws, layout);
         with_modes(&mut ws, false);
         let mut rt = runtime_at(ws, (width, height));
         settle(&mut rt);
@@ -940,6 +1016,12 @@ fn the_chip_row_keeps_the_controls_and_tab_arrows_at_640() {
 
 #[test]
 fn downloads_keep_controls_reachable_with_modes_sidebar_tabs_and_actual_zoom() {
+    for (layout, reserve) in WINDOW_LAYOUTS {
+        downloads_keep_controls_reachable(layout, reserve);
+    }
+}
+
+fn downloads_keep_controls_reachable(layout: &str, reserve: f32) {
     for (width, height, scale) in [
         (640., 480., 1.),
         (960., 720., 1.5),
@@ -950,6 +1032,7 @@ fn downloads_keep_controls_reachable_with_modes_sidebar_tabs_and_actual_zoom() {
         for sidebar in [false, true] {
             for sequence in [false, true] {
                 let (mut ws, _rx) = tabbed_workspace("split");
+                lay_out(&mut ws, layout);
                 ws.settings.ui_scale = scale;
                 ws.settings.hosts[0].label = "a-very-long-host-name-to-test-truncation".into();
                 ws.settings.vertical_tabs = sidebar;
@@ -965,8 +1048,9 @@ fn downloads_keep_controls_reachable_with_modes_sidebar_tabs_and_actual_zoom() {
                 let mut rt = runtime_at(ws, (width, height));
                 settle(&mut rt);
                 assert_eq!(rt.state.ui_scale(), scale, "the zoom must not be clamped");
-                let note =
-                    format!("{width}x{height} @{scale}, sidebar={sidebar}, sequence={sequence}");
+                let note = format!(
+                    "{layout} {width}x{height} @{scale}, sidebar={sidebar}, sequence={sequence}"
+                );
                 bar_controls_fit(&rt, width, &format!("{note}: no mode control"));
                 let grid = rect(&rt, "grid:block:b");
                 ctrl(&mut rt, Code::KeyL, 'l');
@@ -977,15 +1061,25 @@ fn downloads_keep_controls_reachable_with_modes_sidebar_tabs_and_actual_zoom() {
                 assert_eq!(chip_text(&rt).as_deref(), Some(LONG));
                 bar_controls_fit(&rt, width, &note);
                 assert_eq!(rect(&rt, "grid:block:b"), grid, "{note}: unchanged grid");
-                for key in ["commands", "new-tab", "settings", "close-app"] {
-                    assert!(rect(&rt, key)[2] >= 26. * scale - 0.5, "{note}: {key}");
+                for key in [
+                    "commands",
+                    "new-tab",
+                    "settings",
+                    "minimize-app",
+                    "maximize-app",
+                    "close-app",
+                ] {
+                    if has(&rt, key) {
+                        assert!(rect(&rt, key)[2] >= 26. * scale - 0.5, "{note}: {key}");
+                    }
                 }
                 for key in ["previous-tabs", "next-tabs"] {
                     if has(&rt, key) {
                         assert!(rect(&rt, key)[2] >= 25.5 * scale, "{note}: {key}");
                     }
                 }
-                let download_visible = sidebar || !sequence || width / scale >= 1000.;
+                // The window buttons' share of the bar comes off before the chips are sized.
+                let download_visible = sidebar || !sequence || width / scale - reserve >= 1000.;
                 assert_eq!(has(&rt, "download-chip"), download_visible, "{note}");
                 if let Some(download) = rt
                     .elements()
@@ -1027,6 +1121,37 @@ fn a_narrow_bar_drops_the_mode_word_and_a_wide_one_keeps_it() {
             Some("Key mode: resize"),
             "{size:?}: the accessible name keeps the word"
         );
+        std::fs::remove_file(&rt.state.settings_path).ok();
+    }
+}
+
+/// Window buttons beside Close take their share before the bar counts as wide: a bar that
+/// is wide with Close alone is narrow with two more buttons.
+#[test]
+fn window_buttons_count_against_the_bars_width_before_its_chips_are_sized() {
+    for (layout, reserve) in WINDOW_LAYOUTS {
+        let (mut ws, _rx) = tabbed_workspace("split");
+        lay_out(&mut ws, layout);
+        with_modes(&mut ws, false);
+        with_download(&mut ws);
+        let mut rt = runtime_at(ws, (1040., 700.));
+        settle(&mut rt);
+        ctrl(&mut rt, Code::KeyR, 'r');
+        settle(&mut rt);
+        let wide = 1040. - reserve >= 1000.;
+        assert_eq!(rt.state.bar_room(), 1040. - reserve, "{layout}");
+        assert_eq!(
+            element_text(&rt, "mode-chip").contains(&"mode".to_owned()),
+            wide,
+            "{layout}: the mode word"
+        );
+        let download = element_text(&rt, "download-chip");
+        assert_eq!(
+            download.iter().any(|t| t.contains("img-a.iso")),
+            wide,
+            "{layout}: the download chip names its file only on a wide bar: {download:?}"
+        );
+        bar_controls_fit(&rt, 1040., layout);
         std::fs::remove_file(&rt.state.settings_path).ok();
     }
 }

@@ -177,9 +177,9 @@ pub struct Workspace {
     pub opened_links: Vec<String>,
     #[cfg(test)]
     pub(super) url_opener_result: Option<fn() -> Result<(), super::platform::open::LaunchUrlError>>,
-    /// (active tab and its place, pane width, sidebar open, chips in the bar) when the active
-    /// tab was last revealed.
-    pub last_tab: (Option<(String, usize)>, i32, bool, u8),
+    /// (active tab and its place, pane width, sidebar open, chips in the bar, what the window
+    /// buttons take of the bar's two ends) when the active tab was last revealed.
+    pub last_tab: (Option<(String, usize)>, i32, bool, u8, [i32; 2]),
     pub reveal_tab_again: bool,
     pub tab_strip: TabStrip,
     pub tab_pos: rune::Live<[f32; 2]>,
@@ -412,7 +412,7 @@ impl Workspace {
             opened_links: Vec::new(),
             #[cfg(test)]
             url_opener_result: None,
-            last_tab: (None, 0, false, 0),
+            last_tab: (None, 0, false, 0, [0; 2]),
             reveal_tab_again: false,
             tab_strip: TabStrip::default(),
             tab_pos: rune::Live::new([0.; 2]),
@@ -457,6 +457,9 @@ impl Workspace {
             downloads: Default::default(),
             prompts: Default::default(),
         };
+        // A window that opens with its default buttons has no change of theirs to reveal a
+        // tab for.
+        this.last_tab.4 = super::window_controls::widths(&this);
         this.init_updates();
         if let Some(error) = theme_error {
             this.notify(format!("{error:#}; following the server's colours"));

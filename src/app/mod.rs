@@ -247,11 +247,12 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         window = window.on_any_press(toolbar_reveal::pointer_press);
     }
     // Native resize targets stay in window points at every content zoom. A corner above a
-    // window button belongs to the button rather than the resize band.
+    // window button that is drawn belongs to the button rather than the resize band.
     if s.own_frame && !maximized && !full_screen {
+        let [left, right] = window_controls::corners(s);
         let corners = [
-            (ResizeEdge::NorthWest, !window_controls::at_left(s)),
-            (ResizeEdge::NorthEast, !window_controls::at_right(s)),
+            (ResizeEdge::NorthWest, !left),
+            (ResizeEdge::NorthEast, !right),
         ];
         let bands = [
             ResizeEdge::South,
@@ -315,8 +316,8 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         tx.scroll_into_view(format!("entry:{}", panel.selected));
         changed = true;
     }
-    // Reveal the active tab after selection, resize and sidebar changes, and again on the
-    // next frame once the strip has its new width.
+    // Reveal the active tab after selection, resize, sidebar and window-button changes, and
+    // again on the next frame once the strip has its new width.
     // A tab that moved within its session's order is revealed again where it now is.
     let place = s.active_tab_place();
     let tab = place.as_ref().map(|(id, _)| id.clone());
@@ -325,6 +326,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         s.area[2].round() as i32,
         s.sidebar.is_open(),
         s.bar_chips(),
+        window_controls::widths(s),
     );
     let again = std::mem::take(&mut s.reveal_tab_again);
     if reveal != s.last_tab || again {

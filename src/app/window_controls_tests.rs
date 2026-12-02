@@ -18,14 +18,12 @@ const OWN: [&str; 5] = [
 ];
 const WINDOW: [&str; 3] = ["minimize-app", "maximize-app", "close-app"];
 
+/// Frames for the app's own poll to run in, as the window runs it: layout feedback, the
+/// active tab's reveal and a hover toolbar's delays.
 fn settle(rt: &mut Runtime<Workspace>) {
-    for _ in 0..3 {
-        rt.update(|s, tx| {
-            crate::app::poll(s, 0., tx);
-        });
-        for _ in 0..30 {
-            rt.frame(1. / 60.);
-        }
+    rt.poll = Some(crate::app::poll);
+    for _ in 0..90 {
+        rt.frame(1. / 60.);
     }
 }
 
@@ -391,19 +389,117 @@ fn a_window_the_system_frames_draws_none_whatever_the_layout() {
 }
 
 #[test]
-fn a_toolbar_that_floats_or_hides_takes_its_buttons_with_it() {
+fn a_toolbar_that_floats_or_hides_takes_its_buttons_and_their_corners_with_it() {
+    let all = |rt: &Runtime<Workspace>| bands(rt).len() == 8;
     let mut rt = window("close:minimize,maximize", (WIDTH, 700.));
+    assert_eq!(
+        bands(&rt).len(),
+        6,
+        "in its row both top corners are buttons'"
+    );
     rt.update(|s, tx| s.set_toolbar(ToolbarBehavior::Hidden, tx));
     settle(&mut rt);
     assert!(
         drawn(&rt).is_empty(),
         "no toolbar, no buttons over the terminal"
     );
+    assert!(all(&rt), "and no button to keep a corner from resizing");
     rt.update(|s, _| s.toggle_toolbar());
     settle(&mut rt);
     assert_eq!(drawn(&rt), ["close-app", "minimize-app", "maximize-app"]);
     assert_eq!(rect(&rt, "close-app"), [0., 0., 46., 52.]);
     assert_eq!(rect(&rt, "maximize-app"), [WIDTH - 46., 0., 46., 52.]);
+    assert_eq!(
+        bands(&rt).len(),
+        6,
+        "revealed, the corners are the buttons' again"
+    );
+    rt.update(|s, _| s.toggle_toolbar());
+    settle(&mut rt);
+    assert!(
+        drawn(&rt).is_empty() && all(&rt),
+        "put back, they resize again"
+    );
+
+    // Shown on hover: the corners resize until the pointer brings the toolbar out.
+    rt.update(|s, tx| s.set_toolbar(ToolbarBehavior::OnHover, tx));
+    settle(&mut rt);
+    assert!(drawn(&rt).is_empty() && all(&rt));
+    rt.pointer_move(300., 200.);
+    settle(&mut rt);
+    rt.pointer_move(300., 4.);
+    settle(&mut rt);
+    assert_eq!(
+        drawn(&rt).len(),
+        3,
+        "the pointer on the top edge brings it out"
+    );
+    assert_eq!(bands(&rt).len(), 6);
+    rt.pointer_move(300., 400.);
+    settle(&mut rt);
+    assert!(
+        drawn(&rt).is_empty() && all(&rt),
+        "and it leaves with the pointer"
+    );
+
+    // One end only: the other corner resizes throughout.
+    lay_out(&mut rt, "appmenu:minimize,maximize,close");
+    rt.update(|s, tx| s.set_toolbar(ToolbarBehavior::Hidden, tx));
+    settle(&mut rt);
+    assert!(all(&rt));
+    rt.update(|s, _| s.toggle_toolbar());
+    settle(&mut rt);
+    assert!(!bands(&rt).contains(&"NorthEast".to_owned()));
+    assert!(bands(&rt).contains(&"NorthWest".to_owned()));
+}
+
+/// The strip that scrolls the tabs shows as much of the active tab's pill as it can: all of
+/// it, or a strip's width of it where the strip is the narrower.
+fn assert_tab_in_view(rt: &Runtime<Workspace>, tab: &str, note: &str) {
+    let (strip, pill) = (rect(rt, "tabs"), rect(rt, tab));
+    let shown = (pill[0] + pill[2]).min(strip[0] + strip[2]) - pill[0].max(strip[0]);
+    assert!(
+        shown >= pill[2].min(strip[2]) - 0.5,
+        "{note}: {shown} pt of the pill shows: {pill:?} in {strip:?}"
+    );
+}
+
+#[test]
+fn a_layout_change_reveals_the_active_tab_in_its_narrower_strip() {
+    for layout in [
+        "appmenu:minimize,maximize,close",
+        "close,minimize,maximize:appmenu",
+        "close:minimize,maximize",
+    ] {
+        // The second tab is active and the default bar has room for both pills.
+        let (ws, _host) = tabbed_workspace("split");
+        let mut rt = runtime_at(ws, (640., 480.));
+        settle(&mut rt);
+        assert_tab_in_view(&rt, "tab:split", "Close alone");
+        let before = rect(&rt, "tabs")[2];
+        // The desktop changes its layout while Rex runs: the strip narrows under the pill.
+        lay_out(&mut rt, layout);
+        let strip = rect(&rt, "tabs");
+        assert!(
+            strip[2] < before - 10.,
+            "{layout}: the strip gave room: {strip:?} {before}"
+        );
+        assert_tab_in_view(&rt, "tab:split", layout);
+        // And back: the wider strip shows the pill whole again.
+        lay_out(&mut rt, "appmenu:close");
+        assert_tab_in_view(&rt, "tab:split", "Close alone again");
+        // A button the window system rules out later widens the strip the same way.
+        lay_out(&mut rt, layout);
+        rt.set_window_manager_state(
+            WindowManagerState::default().with_actions(
+                WindowActions::default()
+                    .with_minimize(Some(false))
+                    .with_maximize(Some(false)),
+            ),
+        );
+        settle(&mut rt);
+        assert_tab_in_view(&rt, "tab:split", "ruled out");
+    }
 }
 
 /// Run individually with REX_TEST_SNAP_DIR; real fonts must not leak into parallel tests.
@@ -465,5 +561,43 @@ fn window_buttons_draw() {
         rt.pointer_move(r[0] + 17., r[1] + r[3] / 2.);
         settle(&mut rt);
         camera.snap(&mut rt, &format!("window-buttons-hover-{key}{suffix}"));
+    }
+    // The crowded bar: a key mode and a receiving download beside each layout.
+    rt.pointer_move(size.0 / 2., size.1 / 2.);
+    rt.update(|s, _| {
+        s.enter_key_mode("resize", false);
+        let mut transfer = rex_rune::download::Transfer::new(
+            1,
+            "s".into(),
+            "block:b".into(),
+            "~/img-a.iso".into(),
+            std::env::temp_dir(),
+            1,
+        );
+        transfer.name = Some("img-a.iso".into());
+        transfer.state = rex_rune::download::State::Receiving {
+            received: 30,
+            hint: 600,
+        };
+        s.hosts[0].model.downloads.push(transfer);
+    });
+    for (name, layout) in [
+        ("close-right", "appmenu:close"),
+        ("all-right", "appmenu:minimize,maximize,close"),
+        ("all-left", "close,minimize,maximize:appmenu"),
+        ("split", "close:minimize,maximize"),
+    ] {
+        lay_out(&mut rt, layout);
+        camera.snap(&mut rt, &format!("window-buttons-crowded-{name}{suffix}"));
+        // What the picture shows is what the tests assert: nothing past the window's edge.
+        for key in WINDOW.into_iter().chain(OWN) {
+            if has(&rt, key) {
+                let r = rect(&rt, key);
+                assert!(
+                    r[0] >= -0.5 && r[0] + r[2] <= size.0 + 0.5,
+                    "{name}: {key} {r:?}"
+                );
+            }
+        }
     }
 }
