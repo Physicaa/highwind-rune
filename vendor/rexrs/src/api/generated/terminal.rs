@@ -211,7 +211,8 @@ pub struct DownloadBeginResponse {
 
 /// Open a file on the terminal's machine for download, and get a ticket for the rex.data.bytes.v1
 /// data stream that carries its bytes from the terminal. A relative path is relative to the working
-/// directory of the terminal's foreground process. Only regular files can be downloaded.
+/// directory of the terminal's foreground process. On Windows, the path of a file URL such as /C:/x
+/// is accepted as well. Only regular files can be downloaded.
 ///
 /// Wire method: `com.superlogical.terminal.download_begin`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
@@ -221,7 +222,10 @@ pub struct DownloadBegin {
     /// canonical form, which the client chooses.
     pub r#ref: String,
     /// The file to download. A relative path is relative to the working directory of the terminal's
-    /// foreground process, and a leading ~ is the home directory.
+    /// foreground process, and a leading ~ is the home directory. On Windows, /C:/x names C:\x, so
+    /// the path of a file:///C:/x URL can be sent as it is, and any other path that starts with a
+    /// single slash or backslash, such as \x, is on the drive of the working directory. Percent
+    /// escapes are not decoded.
     pub path: String,
     /// The version of the copy the client already has, from an earlier result for the same path. If
     /// the file still has it, the result has not_modified and no ticket.
@@ -532,7 +536,8 @@ pub struct ListDirResponse {
 }
 
 /// List the subdirectories of a directory, and optionally its files. A relative path or ~ is
-/// resolved the way a program in the terminal would resolve it.
+/// resolved the way a program in the terminal would resolve it. On Windows, the path of a file URL
+/// such as /C:/x is accepted as well.
 ///
 /// Wire method: `com.superlogical.terminal.list_dir`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
@@ -540,7 +545,9 @@ pub struct ListDirResponse {
 pub struct ListDir {
     /// The directory to list: an absolute path, ~ or a path under ~/ for the home directory, or a
     /// path relative to the working directory of the terminal's foreground process. Empty lists
-    /// that working directory.
+    /// that working directory. On Windows, /C:/x names C:\x, so the path of a file:///C:/x URL can
+    /// be sent as it is, and any other path that starts with a single slash or backslash, such as
+    /// \x, is on the drive of the working directory. Percent escapes are not decoded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// Keep only entries whose names start with this text, ignoring case. Use it to narrow a
@@ -568,7 +575,9 @@ impl ListDir {
 
     /// The directory to list: an absolute path, ~ or a path under ~/ for the home directory, or a
     /// path relative to the working directory of the terminal's foreground process. Empty lists
-    /// that working directory.
+    /// that working directory. On Windows, /C:/x names C:\x, so the path of a file:///C:/x URL can
+    /// be sent as it is, and any other path that starts with a single slash or backslash, such as
+    /// \x, is on the drive of the working directory. Percent escapes are not decoded.
     pub fn path(mut self, value: impl Into<String>) -> Self {
         self.path = Some(value.into());
         self
@@ -938,6 +947,16 @@ pub struct Record {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub reported_command: Vec<String>,
+    /// The environment variables a restart would set for command, as NAME=value entries sorted by
+    /// name. Set only for a trusted record, and left out when there are none. Rex reads them from
+    /// the environment the process was started with, and the trust rule decides which of them come
+    /// back. A value can hold a secret, so don't log it.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub env: Vec<String>,
 }
 
 /// The result of [`ProgramResumeRecords`].
@@ -950,9 +969,10 @@ pub struct ProgramResumeRecordsResponse {
 }
 
 /// List the commands that programs in the terminal reported with OSC 7577 for starting them again
-/// after a restart. The record a restart would use is marked chosen. A command can hold a secret,
-/// such as a token passed as a flag. It doesn't wake an idle terminal. To follow changes, call it
-/// once and then follow the program_resume_changed event.
+/// after a restart. The record a restart would use is marked chosen. A trusted record also lists
+/// the environment variables a restart would set. Commands and variables can hold secrets, such as
+/// a token passed as a flag. It doesn't wake an idle terminal. To follow changes, call it once and
+/// then follow the program_resume_changed event.
 ///
 /// Wire method: `com.superlogical.terminal.program_resume_records`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]

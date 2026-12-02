@@ -1,7 +1,7 @@
 # Rex Server API 24 compatibility
 
-This record covers Rex through API 24. See [API 27 compatibility](server-api27.md)
-for the current negotiated range and the snapshot 2714 changes.
+This record covers Rex through API 24. See [API 27](server-api27.md) for
+snapshot 2714 and [API 28-31](server-api28.md) for snapshot 2870.
 
 The vendored Rex SDK was regenerated from verbatim `rex api list --json`
 and `server.version` outputs. The capture came from a private Linux server,

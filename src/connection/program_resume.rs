@@ -385,7 +385,7 @@ mod tests {
         let reply = json!({
             "seq": 1, "payload": {"records": [{
                 "owner": {"pid": 1}, "program": "demo", "reported_at": "2026-11-25T22:31:01Z",
-                "command": [SENTINEL], "reported_command": [SENTINEL]
+                "command": [SENTINEL], "reported_command": [SENTINEL], "env": [SENTINEL]
             }]}
         });
         let outcome = decode_reply(&reply.to_string());

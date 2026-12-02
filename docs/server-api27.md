@@ -2,8 +2,9 @@
 
 A disposable Linux Rex `0.1.0-snapshot.2714` server advertised and negotiated
 API 27. `server.version` reported commit `165f3ad2b40cf9a11299bd2351530017b275a08b`,
-built November 28, 2026 at 7:01 AM PST, with `dirty: false`. Rex Rune offers
-revisions 0 through 27 and validates the selected revision in WELCOME.
+built November 28, 2026 at 7:01 AM PST, with `dirty: false`. At the time,
+Rex Rune offered revisions 0 through 27 and validated the selected revision in WELCOME.
+See [API 28-31 compatibility](server-api28.md) for the current range.
 The existing [API 24 record](server-api24.md) covers snapshot 2670 and earlier
 feature gates.
 
@@ -56,8 +57,8 @@ and refreshed views remain authoritative.
 `scripts/api-compat-private.py` and `examples/api_compat_probe.rs` cover
 down-negotiation, the existing data ticket and stop-server gates, and
 replay and validation of all five creation keys at the 25/26 boundary.
-Use `--max-revision 24` with a snapshot 2670 binary to verify the same
-lower-revision behavior on the older server.
+Use `--max-revision 27` with snapshot 2714 or `--max-revision 24` with
+snapshot 2670.
 
 `scripts/program-resume-private.py` exercises the production worker and
 stand-in programs. On API 27 it checks a detected event, an `extra_argument`

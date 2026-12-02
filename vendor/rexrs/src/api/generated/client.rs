@@ -241,11 +241,11 @@ pub struct Info {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct Principal {
     /// How the server identified the client: 'peer' (Unix socket credentials), 'windows_peer'
-    /// (named pipe credentials), 'tailscale' (a Tailscale login), or 'anonymous' (not identified).
-    /// Show a kind you don't know by its name.
+    /// (named pipe credentials), 'tailscale' (a Tailscale login), 'paired_device' (a paired
+    /// device), or 'anonymous' (not identified). Show a kind you don't know by its name.
     pub kind: String,
-    /// How the client first reached Rex: 'unix', 'named_pipe', 'tcp', or 'tailscale'. A login
-    /// server passes it on unchanged.
+    /// How the client first reached Rex: 'unix', 'named_pipe', 'tcp', 'tailscale', or 'pairing'. A
+    /// login server passes it on unchanged. Show a transport you don't know by its name.
     pub transport: String,
     /// A readable name for the client, such as uid 501 or alice@example.com. It can be out of date
     /// or shared, so compare uid, sid, or user_id instead.
