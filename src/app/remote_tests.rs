@@ -1,5 +1,8 @@
 use super::*;
-use crate::app::actions::{self, Remote};
+use crate::app::{
+    actions::{self, Remote},
+    platform::open::URL_SUPPORTED,
+};
 use rex_rune::connection::perform::{Outcome, Pending, Request};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -123,6 +126,7 @@ fn remote_default_off_and_all_hazards_are_denied_without_side_effects() {
             };
             let expected = match spec.remote() {
                 Remote::Never(_) => "not_supported",
+                Remote::OpenUrl if !URL_SUPPORTED => "not_supported",
                 Remote::TabState | Remote::OpenUrl if enabled => "bad_request",
                 Remote::View { .. } | Remote::TabState | Remote::OpenUrl => "refused",
             };
@@ -145,10 +149,7 @@ fn open_url_is_advertised_only_on_supported_platforms() {
         .actions
         .into_iter()
         .find(|a| a.name == actions::OPEN_URL);
-    assert_eq!(
-        declaration.is_some(),
-        crate::app::platform::open::URL_SUPPORTED
-    );
+    assert_eq!(declaration.is_some(), URL_SUPPORTED);
     if let Some(declaration) = declaration {
         assert_eq!(declaration.kind.as_deref(), Some("client"));
         assert_eq!(
@@ -185,7 +186,14 @@ fn open_url_uses_requesting_host_consent_and_connection_epoch() {
         &mut tx,
     ));
     ws.remote_perform(1, request.clone(), &mut tx);
-    code(reply(&rx), "refused");
+    code(
+        reply(&rx),
+        if URL_SUPPORTED {
+            "refused"
+        } else {
+            "not_supported"
+        },
+    );
     assert!(ws.opened_links.is_empty());
 
     ws.settings.hosts[1].remote_control = true;
@@ -201,7 +209,7 @@ fn open_url_uses_requesting_host_consent_and_connection_epoch() {
     invalid.request.args = json!({"url": "file:///etc/passwd"});
     ws.remote_perform(1, invalid, &mut tx);
     let outcome = reply(&rx);
-    if crate::app::platform::open::URL_SUPPORTED {
+    if URL_SUPPORTED {
         assert!(
             matches!(outcome, Outcome::Error { code: "refused", message }
             if message.contains("HTTP or HTTPS") && !message.contains("/etc/passwd"))
@@ -212,7 +220,7 @@ fn open_url_uses_requesting_host_consent_and_connection_epoch() {
     assert!(ws.opened_links.is_empty());
 
     ws.remote_perform(1, request, &mut tx);
-    if crate::app::platform::open::URL_SUPPORTED {
+    if URL_SUPPORTED {
         let HostCommand::PerformReply {
             epoch,
             call_id,

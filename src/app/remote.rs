@@ -224,6 +224,20 @@ impl Workspace {
                 ),
             ));
         }
+        if remote == Remote::OpenUrl {
+            if !self.hosts[host].model.connected || pending.received.elapsed() >= MAX_WAIT {
+                return Err(Outcome::error(
+                    "internal",
+                    "Rex Rune did not act in time or the host disconnected; nothing was done.",
+                ));
+            }
+            if !super::platform::open::URL_SUPPORTED {
+                return Err(Outcome::error(
+                    "not_supported",
+                    "Opening URLs is not supported on this platform.",
+                ));
+            }
+        }
         if !self.settings.hosts[host].remote_control {
             self.note_remote_off(host, pending);
             return Err(Outcome::error("refused", REMOTE_OFF));
@@ -394,21 +408,9 @@ impl Workspace {
     }
 
     fn remote_open_url(&mut self, host: usize, pending: &Pending) -> Outcome {
+        #[cfg(not(test))]
         use super::platform::open;
 
-        let now = Instant::now();
-        if !self.hosts[host].model.connected || now.duration_since(pending.received) >= MAX_WAIT {
-            return Outcome::error(
-                "internal",
-                "Rex Rune did not act in time or the host disconnected; nothing was done.",
-            );
-        }
-        if !open::URL_SUPPORTED {
-            return Outcome::error(
-                "not_supported",
-                "Opening URLs is not supported on this platform.",
-            );
-        }
         let input = pending.request.args["url"]
             .as_str()
             .expect("validated URL argument");
@@ -418,7 +420,7 @@ impl Workspace {
                 "Only well-formed absolute HTTP or HTTPS URLs without credentials, up to 8192 bytes, can be opened.",
             );
         };
-        let Some(rate) = self.hosts[host].url_opens.after_open(now) else {
+        let Some(rate) = self.hosts[host].url_opens.after_open(Instant::now()) else {
             return Outcome::error(
                 "refused",
                 "This host has opened five links in 30 seconds. Try again shortly.",
