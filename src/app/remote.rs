@@ -43,7 +43,7 @@ const MAX_URL_BYTES: usize = 8192;
 const HOST_URL_LIMIT: usize = 5;
 const HOST_URL_WINDOW: Duration = Duration::from_secs(30);
 
-/// At most five opens in a rolling 30-second window, oldest timestamp first.
+/// At most five launch attempts in a rolling 30-second window, oldest timestamp first.
 #[derive(Clone, Copy, Default)]
 pub(super) struct UrlOpenRate([Option<Instant>; HOST_URL_LIMIT]);
 
@@ -408,7 +408,6 @@ impl Workspace {
     }
 
     fn remote_open_url(&mut self, host: usize, pending: &Pending) -> Outcome {
-        #[cfg(not(test))]
         use super::platform::open;
 
         let input = pending.request.args["url"]
@@ -423,29 +422,34 @@ impl Workspace {
         let Some(rate) = self.hosts[host].url_opens.after_open(Instant::now()) else {
             return Outcome::error(
                 "refused",
-                "This host has opened five links in 30 seconds. Try again shortly.",
+                "This host has reached the limit of five link open attempts in 30 seconds. Try again shortly.",
             );
         };
         #[cfg(test)]
-        self.opened_links.push(url.into());
+        let launch = self.url_opener_result.map_or_else(
+            || {
+                self.opened_links.push(url.into());
+                Ok(())
+            },
+            |result| result(),
+        );
         #[cfg(not(test))]
-        match open::launch_url(&url) {
-            Ok(()) => {}
+        let launch = open::launch_url(&url);
+        let outcome = match launch {
+            Ok(()) => Outcome::Performed,
             Err(open::LaunchUrlError::Busy) => {
                 return Outcome::error(
                     "refused",
                     "Too many desktop URL openers are still running. Wait for one to finish.",
                 );
             }
-            Err(open::LaunchUrlError::Io(error)) => {
-                return Outcome::error(
-                    "internal",
-                    format!("Could not start the desktop URL opener: {error}"),
-                );
-            }
-        }
+            Err(open::LaunchUrlError::Io(error)) => Outcome::error(
+                "internal",
+                format!("Could not start the desktop URL opener: {error}"),
+            ),
+        };
         self.hosts[host].url_opens = rate;
-        Outcome::Performed
+        outcome
     }
 
     fn remote_mute(&mut self, host: usize, pending: Pending, tx: &mut Tx) {
@@ -725,6 +729,17 @@ mod tests {
         let expands = format!("{base}{}", "é".repeat(1400));
         assert!(expands.len() < MAX_URL_BYTES);
         assert!(web_url(&expands).is_none());
+    }
+
+    #[test]
+    fn remote_url_rejects_oversized_input_even_when_the_normalized_url_is_short() {
+        let input = format!("https://example.com/{}done", "./".repeat(MAX_URL_BYTES / 2));
+        assert!(input.len() > MAX_URL_BYTES);
+        assert_eq!(
+            url::Url::parse(&input).unwrap().as_str(),
+            "https://example.com/done"
+        );
+        assert!(web_url(&input).is_none(), "the raw byte cap must apply");
     }
 
     #[test]

@@ -304,10 +304,11 @@ in-app notice naming host, requester and tab.
 the machine running Rex Rune. The requesting host's **Remote control** switch
 applies even when a different host is on screen. The action accepts one absolute
 HTTP or HTTPS URL per request, with no embedded credentials and up to 8192 bytes
-both before and after normalization. A host can open up to five links in any
-30-second period. If four remote URL openers are still running across all hosts,
-further requests are refused until one finishes. Linux and BSD use `xdg-open`;
-macOS uses `open`. Windows does not offer the action.
+both before and after normalization. A host gets up to five launch attempts in
+any 30-second period, including attempts that fail to start the opener. Invalid
+URLs and busy-opener refusals do not count. If four remote URL openers are still
+running across all hosts, further requests are refused until one finishes.
+Linux and BSD use `xdg-open`; macOS uses `open`. Windows does not offer the action.
 Other schemes, including `file:`, are refused. `rex open FILE` is not supported
 by Rex Rune.
 

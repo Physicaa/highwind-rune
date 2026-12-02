@@ -4,6 +4,7 @@ use std::{
     ffi::OsStr,
     path::Path,
     process::{Command, Stdio},
+    sync::Mutex,
 };
 
 /// The program that opens a link or a path with the user's own handler for it.
@@ -17,11 +18,30 @@ pub const URL_SUPPORTED: bool = cfg!(unix);
 
 const MAX_URL_OPENERS: usize = 4;
 
-fn reserve_url_slot(active: usize) -> Option<usize> {
-    if active < MAX_URL_OPENERS {
-        Some(active + 1)
-    } else {
-        None
+struct UrlOpenerSlots(Mutex<usize>);
+
+impl UrlOpenerSlots {
+    const fn new() -> Self {
+        Self(Mutex::new(0))
+    }
+
+    fn reserve(&self) -> Option<UrlOpenerSlot<'_>> {
+        let mut active = self.0.lock().expect("URL opener slots");
+        if *active >= MAX_URL_OPENERS {
+            return None;
+        }
+        *active += 1;
+        Some(UrlOpenerSlot { slots: self })
+    }
+}
+
+struct UrlOpenerSlot<'a> {
+    slots: &'a UrlOpenerSlots,
+}
+
+impl Drop for UrlOpenerSlot<'_> {
+    fn drop(&mut self) {
+        *self.slots.0.lock().expect("URL opener slots") -= 1;
     }
 }
 
@@ -36,7 +56,6 @@ pub fn command(target: impl AsRef<OsStr>) -> Command {
     command
 }
 
-#[cfg(not(test))]
 pub enum LaunchUrlError {
     Busy,
     Io(std::io::Error),
@@ -46,25 +65,14 @@ pub enum LaunchUrlError {
 /// The opener may wait for the browser, so reap it in the background.
 #[cfg(not(test))]
 pub fn launch_url(url: &url::Url) -> Result<(), LaunchUrlError> {
-    use std::sync::Mutex;
-
-    static ACTIVE: Mutex<usize> = Mutex::new(0);
-    struct Slot;
-    impl Drop for Slot {
-        fn drop(&mut self) {
-            *ACTIVE.lock().expect("URL opener slots") -= 1;
-        }
-    }
+    static SLOTS: UrlOpenerSlots = UrlOpenerSlots::new();
 
     if !URL_SUPPORTED {
         return Err(LaunchUrlError::Io(std::io::ErrorKind::Unsupported.into()));
     }
-    {
-        let mut active = ACTIVE.lock().expect("URL opener slots");
-        *active = reserve_url_slot(*active).ok_or(LaunchUrlError::Busy)?;
-    }
-    let slot = Slot;
-    let (send, receive) = std::sync::mpsc::channel::<(std::process::Child, Slot)>();
+    let slot = SLOTS.reserve().ok_or(LaunchUrlError::Busy)?;
+    let (send, receive) =
+        std::sync::mpsc::channel::<(std::process::Child, UrlOpenerSlot<'static>)>();
     std::thread::Builder::new()
         .name("rex-reap-url-opener".into())
         .spawn(move || {
@@ -152,14 +160,18 @@ fn show_items(path: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::reserve_url_slot;
+    use super::UrlOpenerSlots;
 
     #[test]
-    fn remote_opener_slots_stop_at_four() {
-        for active in 0..4 {
-            assert_eq!(reserve_url_slot(active), Some(active + 1));
-        }
-        assert_eq!(reserve_url_slot(4), None);
-        assert_eq!(reserve_url_slot(usize::MAX), None);
+    fn remote_url_slots_cap_at_four_and_release_on_drop() {
+        let slots = UrlOpenerSlots::new();
+        let mut active: Vec<_> = (0..4).map(|_| slots.reserve().unwrap()).collect();
+        assert!(slots.reserve().is_none(), "the fifth slot must be refused");
+        drop(active.pop().unwrap());
+        let replacement = slots.reserve().expect("dropping a slot frees it");
+        assert!(slots.reserve().is_none(), "only one slot was released");
+        drop(replacement);
+        drop(active);
+        let _active: Vec<_> = (0..4).map(|_| slots.reserve().unwrap()).collect();
     }
 }

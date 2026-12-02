@@ -182,7 +182,7 @@ def exercise(root, rex, binary):
         wait(reopened, "no opener slot returned after the fake openers exited")
         expected.append(["http://example.com/reopened"])
         wait(lambda: argv() == expected, "reopened URL did not reach the opener")
-        perform("http://example.com/rate-limited", "This host has opened five links in 30 seconds")
+        perform("http://example.com/rate-limited", "five link open attempts in 30 seconds")
         assert argv() == expected, "the per-host limiter let a sixth URL through"
         print("PASS schema, consent, URL refusals, canonical argv, busy cap, slot recovery and host rate")
 

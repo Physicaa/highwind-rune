@@ -1,7 +1,7 @@
 use super::*;
 use crate::app::{
     actions::{self, Remote},
-    platform::open::URL_SUPPORTED,
+    platform::open::{LaunchUrlError, URL_SUPPORTED},
 };
 use rex_rune::connection::perform::{Outcome, Pending, Request};
 use serde_json::{Value, json};
@@ -234,6 +234,78 @@ fn open_url_uses_requesting_host_consent_and_connection_epoch() {
     }
     assert!(rx.is_empty());
     assert_eq!(ws.active, 0, "opening a URL does not switch hosts");
+}
+
+#[test]
+fn remote_url_rate_is_enforced_per_host_and_invalid_urls_are_free() {
+    if !URL_SUPPORTED {
+        return;
+    }
+    let mut ws = workspace_hosts(2);
+    let first = capture_host(&mut ws, 0);
+    let second = capture_host(&mut ws, 1);
+    let mut tx = rune::Tx::default();
+    for host in 0..2 {
+        ws.hosts[host].model.connected = true;
+        ws.settings.hosts[host].remote_control = true;
+    }
+    ws.remote_perform(
+        0,
+        pending(actions::OPEN_URL, json!({"url": "file:///tmp/test"})),
+        &mut tx,
+    );
+    code(reply(&first), "refused");
+    let request = pending(actions::OPEN_URL, json!({"url": "https://example.com/"}));
+    for _ in 0..5 {
+        ws.remote_perform(0, request.clone(), &mut tx);
+        assert_eq!(reply(&first), Outcome::Performed);
+    }
+    ws.remote_perform(0, request.clone(), &mut tx);
+    assert_url_rate_refusal(reply(&first));
+    assert_eq!(ws.opened_links.len(), 5);
+    ws.remote_perform(1, request, &mut tx);
+    assert_eq!(reply(&second), Outcome::Performed);
+    assert_eq!(ws.opened_links.len(), 6);
+}
+
+#[test]
+fn remote_url_launch_errors_consume_the_budget_but_busy_slots_do_not() {
+    if !URL_SUPPORTED {
+        return;
+    }
+    let mut ws = workspace_hosts(1);
+    let rx = capture_host(&mut ws, 0);
+    let mut tx = rune::Tx::default();
+    ws.hosts[0].model.connected = true;
+    ws.settings.hosts[0].remote_control = true;
+    let request = pending(actions::OPEN_URL, json!({"url": "https://example.com/"}));
+    ws.url_opener_result = Some(|| Err(LaunchUrlError::Busy));
+    ws.remote_perform(0, request.clone(), &mut tx);
+    assert!(matches!(
+        reply(&rx),
+        Outcome::Error { code: "refused", message }
+            if message.contains("Too many desktop URL openers")
+    ));
+    ws.url_opener_result = Some(|| Err(LaunchUrlError::Io(std::io::ErrorKind::NotFound.into())));
+    for _ in 0..5 {
+        ws.remote_perform(0, request.clone(), &mut tx);
+        assert!(matches!(
+            reply(&rx),
+            Outcome::Error { code: "internal", message }
+                if message.contains("Could not start the desktop URL opener")
+        ));
+    }
+    ws.remote_perform(0, request, &mut tx);
+    assert_url_rate_refusal(reply(&rx));
+    assert!(ws.opened_links.is_empty());
+}
+
+fn assert_url_rate_refusal(outcome: Outcome) {
+    assert!(
+        matches!(&outcome, Outcome::Error { code: "refused", message }
+            if message.contains("five link open attempts in 30 seconds")),
+        "{outcome:?}"
+    );
 }
 
 #[test]
