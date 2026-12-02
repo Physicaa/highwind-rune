@@ -5,6 +5,7 @@ use super::{
     tabs::TabTarget,
     workspace::{HostId, Workspace},
 };
+use icu_properties::{CodePointMapData, props::GeneralCategory};
 use rex_rune::connection::{
     HostCommand, ViewFetchOutcome,
     perform::{MAX_WAIT, Outcome, Pending, sanitize_text},
@@ -39,24 +40,33 @@ enum MuteTarget {
 const TYPING: Duration = Duration::from_millis(1500);
 const REMOTE_OFF: &str = "Remote control is off for this host in Rex Rune. The person at that computer can turn it on in Settings → Remote Hosts. Nothing was done.";
 const MAX_URL_BYTES: usize = 8192;
+const HOST_URL_LIMIT: usize = 5;
+const HOST_URL_WINDOW: Duration = Duration::from_secs(30);
 
-/// Two rapid opens per host, with one slot replenished per second.
+/// At most five opens in a rolling 30-second window, oldest timestamp first.
 #[derive(Clone, Copy, Default)]
-pub(super) struct UrlOpenRate(Option<Instant>);
+pub(super) struct UrlOpenRate([Option<Instant>; HOST_URL_LIMIT]);
 
 impl UrlOpenRate {
-    fn after_open(self, now: Instant) -> Option<Self> {
-        const INTERVAL: Duration = Duration::from_secs(1);
-        const BURST: u32 = 2;
-        let next = self.0.unwrap_or(now).max(now) + INTERVAL;
-        (next <= now + INTERVAL * BURST).then_some(Self(Some(next)))
+    fn after_open(mut self, now: Instant) -> Option<Self> {
+        if self.0[0].is_some_and(|oldest| now.duration_since(oldest) < HOST_URL_WINDOW) {
+            return None;
+        }
+        self.0.rotate_left(1);
+        self.0[HOST_URL_LIMIT - 1] = Some(now);
+        Some(self)
     }
 }
 
 /// Reject syntax the URL parser would have to repair. Pass the serialized URL so
 /// the opener receives the same scheme, host and escaping that were validated.
 fn web_url(input: &str) -> Option<url::Url> {
-    if input.len() > MAX_URL_BYTES || input.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    let categories = CodePointMapData::<GeneralCategory>::new();
+    if input.len() > MAX_URL_BYTES
+        || input.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || categories.get(c) == GeneralCategory::Format
+        })
+    {
         return None;
     }
     let violation = Cell::new(false);
@@ -393,6 +403,12 @@ impl Workspace {
                 "Rex Rune did not act in time or the host disconnected; nothing was done.",
             );
         }
+        if !open::URL_SUPPORTED {
+            return Outcome::error(
+                "not_supported",
+                "Opening URLs is not supported on this platform.",
+            );
+        }
         let input = pending.request.args["url"]
             .as_str()
             .expect("validated URL argument");
@@ -402,16 +418,10 @@ impl Workspace {
                 "Only well-formed absolute HTTP or HTTPS URLs without credentials, up to 8192 bytes, can be opened.",
             );
         };
-        if !open::URL_SUPPORTED {
-            return Outcome::error(
-                "not_supported",
-                "Opening URLs is not supported on this platform.",
-            );
-        }
         let Some(rate) = self.hosts[host].url_opens.after_open(now) else {
             return Outcome::error(
                 "refused",
-                "This host is opening links too quickly. Try again in a second.",
+                "This host has opened five links in 30 seconds. Try again shortly.",
             );
         };
         #[cfg(test)]
@@ -766,21 +776,34 @@ mod tests {
     }
 
     #[test]
-    fn per_host_rate_allows_a_burst_then_refills_one_slot_per_second() {
+    fn rejects_literal_unicode_format_characters_in_hosts_and_paths() {
+        for c in ['\u{202e}', '\u{200b}', '\u{feff}'] {
+            assert!(web_url(&format!("https://exam{c}ple.com/")).is_none());
+            assert!(web_url(&format!("https://example.com/a{c}b")).is_none());
+        }
+    }
+
+    #[test]
+    fn per_host_rate_allows_five_opens_in_a_rolling_thirty_seconds() {
         let now = Instant::now();
-        let a = UrlOpenRate::default().after_open(now).unwrap();
-        let a = a.after_open(now).unwrap();
-        assert!(a.after_open(now).is_none());
-        assert!(a.after_open(now + Duration::from_millis(999)).is_none());
+        let mut rate = UrlOpenRate::default();
+        for second in 0..5 {
+            rate = rate.after_open(now + Duration::from_secs(second)).unwrap();
+        }
+        assert!(
+            rate.after_open(now + Duration::from_millis(29999))
+                .is_none()
+        );
         assert!(
             UrlOpenRate::default().after_open(now).is_some(),
-            "another host has its own burst"
+            "another host has its own budget"
         );
-        let later = now + Duration::from_secs(1);
-        let a = a.after_open(later).unwrap();
-        assert!(a.after_open(later).is_none());
-        let rested = now + Duration::from_secs(60);
-        let a = a.after_open(rested).unwrap().after_open(rested).unwrap();
-        assert!(a.after_open(rested).is_none());
+        let later = now + Duration::from_secs(30);
+        let rate = rate.after_open(later).unwrap();
+        assert!(
+            rate.after_open(later).is_none(),
+            "only the oldest open expired"
+        );
+        assert!(rate.after_open(later + Duration::from_secs(1)).is_some());
     }
 }

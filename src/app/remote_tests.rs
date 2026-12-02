@@ -137,25 +137,30 @@ fn remote_default_off_and_all_hazards_are_denied_without_side_effects() {
 }
 
 #[test]
-fn open_url_is_advertised_with_one_required_string_argument() {
+fn open_url_is_advertised_only_on_supported_platforms() {
     let ws = workspace_hosts(1);
     let declaration = ws
         .keymap_declaration()
         .request
         .actions
         .into_iter()
-        .find(|a| a.name == actions::OPEN_URL)
-        .expect("client.keymap advertises client.url.open");
-    assert_eq!(declaration.kind.as_deref(), Some("client"));
+        .find(|a| a.name == actions::OPEN_URL);
     assert_eq!(
-        declaration.args.unwrap(),
-        json!({
-            "type": "object",
-            "properties": {"url": {"type": "string"}},
-            "required": ["url"],
-            "additionalProperties": false,
-        }),
+        declaration.is_some(),
+        crate::app::platform::open::URL_SUPPORTED
     );
+    if let Some(declaration) = declaration {
+        assert_eq!(declaration.kind.as_deref(), Some("client"));
+        assert_eq!(
+            declaration.args.unwrap(),
+            json!({
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+                "additionalProperties": false,
+            }),
+        );
+    }
     assert!(
         actions::find(actions::OPEN_URL).is_none(),
         "not a shortcut or a returned action"
@@ -195,11 +200,15 @@ fn open_url_uses_requesting_host_consent_and_connection_epoch() {
     let mut invalid = request.clone();
     invalid.request.args = json!({"url": "file:///etc/passwd"});
     ws.remote_perform(1, invalid, &mut tx);
-    let refused = reply(&rx);
-    assert!(
-        matches!(refused, Outcome::Error { code: "refused", message }
-        if message.contains("HTTP or HTTPS") && !message.contains("/etc/passwd"))
-    );
+    let outcome = reply(&rx);
+    if crate::app::platform::open::URL_SUPPORTED {
+        assert!(
+            matches!(outcome, Outcome::Error { code: "refused", message }
+            if message.contains("HTTP or HTTPS") && !message.contains("/etc/passwd"))
+        );
+    } else {
+        code(outcome, "not_supported");
+    }
     assert!(ws.opened_links.is_empty());
 
     ws.remote_perform(1, request, &mut tx);
@@ -218,6 +227,7 @@ fn open_url_uses_requesting_host_consent_and_connection_epoch() {
         );
         assert_eq!(ws.opened_links, [url]);
     } else {
+        // An unsolicited event still gets a reply even without the keymap declaration.
         code(reply(&rx), "not_supported");
         assert!(ws.opened_links.is_empty());
     }

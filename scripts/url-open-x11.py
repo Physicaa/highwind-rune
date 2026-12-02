@@ -157,16 +157,17 @@ def exercise(root, rex, binary):
             check_result(result, refusal)
 
         expected = [[URL]]
+        for c in ("\u202e", "\u200b", "\ufeff"):
+            perform(f"https://example.com/a{c}b", "Only well-formed absolute HTTP or HTTPS")
+        assert argv() == expected, "a literal Unicode format character reached xdg-open"
         for sent, canonical in (
             ("HTTPS://EXAMPLE.COM", "https://example.com/"),
             ("HTTPS://bücher.example/é", "https://xn--bcher-kva.example/%C3%A9"),
             ("http://example.com/%2F?q=some%20text&a=2", "http://example.com/%2F?q=some%20text&a=2"),
         ):
-            time.sleep(1.05)  # Leave each opener busy, but replenish this host's rate budget.
             perform(sent)
             expected.append([canonical])
             wait(lambda: argv() == expected, f"expected one canonical argument: {canonical}")
-        time.sleep(1.05)
         perform("http://example.com/overflow", "Too many desktop URL openers")
         assert argv() == expected, "a fifth opener was launched"
         release_openers.touch()
@@ -181,7 +182,9 @@ def exercise(root, rex, binary):
         wait(reopened, "no opener slot returned after the fake openers exited")
         expected.append(["http://example.com/reopened"])
         wait(lambda: argv() == expected, "reopened URL did not reach the opener")
-        print("PASS schema, consent, file: refusal, canonical argv, four busy openers and slot recovery")
+        perform("http://example.com/rate-limited", "This host has opened five links in 30 seconds")
+        assert argv() == expected, "the per-host limiter let a sixth URL through"
+        print("PASS schema, consent, URL refusals, canonical argv, busy cap, slot recovery and host rate")
 
 
 def main():

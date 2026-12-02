@@ -4,7 +4,7 @@
 
 ### Added
 
-- **Open web links with `rex open` (#231):** Hosts with Remote control enabled can open HTTP and HTTPS links in the client's default browser on Linux, BSD, and macOS. Other schemes and file opening are unsupported.
+- **Open web links with `rex open` (#231):** Hosts that already have Remote control on can now open web links. `rex open` uses the client's default browser on Linux, BSD, and macOS and accepts HTTP and HTTPS only. File opening is unsupported.
 
 ## 0.15.1 - 2026-12-01
 
