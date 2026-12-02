@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.16.1 - 2026-12-02
+
+Rex Server API 31 and snapshot 2870 support (#238), plus Rune upgrade to `a3a375c8` (#239) with explicit X11 feature, lock-key and Hyper/Meta guards, and fill-tab sizing fix.
+
+### Added
+
 - **Rex Server API 31:** Rex Rune negotiates revisions 0 through 31, including Rex snapshot 2870. Program Resume keeps its metadata-only display and discards the new environment field. [Compatibility record](docs/server-api28.md).
 
 ### Changed
