@@ -346,7 +346,7 @@ fn interface(s: &Workspace) -> El {
                 ),
                 setting(
                     "Number tabs",
-                    "Show each tab's position, the number Go to tab takes.",
+                    "Each tab's position, as Go to tab counts it.",
                     Switch::new(s.settings.interface.tab_numbers)
                         .label("Number tabs")
                         .hide_label()

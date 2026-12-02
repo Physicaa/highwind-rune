@@ -41,7 +41,8 @@ client, launcher and icons, never the `rex` server.
   history, server-side focus history (API 19+, across panes, tabs and sessions)
   and a `<tab> - <session> · <host>` window title.
 - **Tab management.** Close, rename, mute, reorder in server order, close other
-  tabs or fill the toolbar; optional generated program and directory titles.
+  tabs or fill the toolbar; optional generated program and directory titles, and
+  optional tab numbers (each tab's position, the index **Go to tab** takes).
   Close confirmation defaults to **Always**. Choose **Never** under Settings →
   Interface → Closing to close captured panes, tabs, sessions and floating
   layers without asking.

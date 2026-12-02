@@ -6,7 +6,7 @@ use super::{
     panel::Intent,
     panes::divider_handle,
     tab_icons,
-    tabs::{TabAction, muted_mark, target_ring},
+    tabs::{TabAction, muted_mark, number_digits, tab_number, target_ring},
     theme::*,
     widgets::{SESSION_TILE, chrome_button, glyph, program_tile},
     workspace::Workspace,
@@ -263,7 +263,7 @@ fn window_row(
     index: usize,
     session: &str,
     tab: &rexrs::api::session::Window,
-    tab_number: Option<usize>,
+    number: Option<(usize, usize)>,
 ) -> El {
     use super::drag::{self, Item, Rail};
     let Some(id) = tab.window_id.as_deref() else {
@@ -323,13 +323,12 @@ fn window_row(
         .on_secondary_press(move |s: &mut Workspace, p, _| {
             s.tab_menu(index, &menu_session, &menu_window, (p.x, p.y))
         });
-    if let Some(tab_number) = tab_number {
-        row = row.child(
-            text(tab_number.to_string())
-                .key(format!("sidebar-tab-number:{index}:{session}:{id}"))
-                .font(medium(11.5))
-                .color(rgb(muted())),
-        );
+    if let Some((position, digits)) = number {
+        row = row.child(tab_number(
+            format!("sidebar-tab-number:{index}:{session}:{id}"),
+            position,
+            Some(digits),
+        ));
     }
     let icons = tab_icons::icons_of(
         &tab_programs(model, tab),
@@ -448,17 +447,17 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                 if s.settings.vertical_tabs
                     && let Some(view) = host.model.views.get(&session.session_id)
                 {
+                    // Every row keeps room for the session's highest number.
+                    let digits = number_digits(view.windows.len());
                     for (position, tab) in view.windows.iter().enumerate() {
                         if tab.window_id.is_some() {
-                            let tab_number =
-                                s.settings.interface.tab_numbers.then_some(position + 1);
-                            group = group.child(window_row(
-                                s,
-                                index,
-                                &session.session_id,
-                                tab,
-                                tab_number,
-                            ));
+                            let number = s
+                                .settings
+                                .interface
+                                .tab_numbers
+                                .then_some((position + 1, digits));
+                            group =
+                                group.child(window_row(s, index, &session.session_id, tab, number));
                             height += 34.;
                         }
                     }
