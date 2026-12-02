@@ -619,32 +619,43 @@ fn escape_and_changes_under_a_switcher_drag_cancel_it_before_release() {
 
 #[test]
 fn a_switcher_list_that_reorders_under_a_held_row_drops_nothing() {
-    let (s, rx) = workspace_for_drag(false, false);
-    let mut rt = runtime(s);
-    open_switcher(&mut rt);
-    let from = at(&rt, &switcher_row(&rt, 0, "third"), 0.4, 0.5);
-    let to = at(&rt, &switcher_row(&rt, 0, "s"), 0.4, 0.22);
-    down(&mut rt, from);
-    motion(&mut rt, to);
-    assert!(has(&rt, "drag-insertion"));
-    // Another client moves a session: the switcher's rows are keyed by position, so the
-    // pressed element now draws a different session.
-    rt.update(|s, tx| {
-        let mut model = s.hosts[0].model.clone();
-        model.sessions.swap(1, 2);
-        *s.hosts[0].connection.model.lock().unwrap() = model;
-        s.sync(0, tx);
-    });
-    settle(&mut rt);
-    up(&mut rt, to);
-    assert!(commands(&rx).is_empty());
-    assert!(rt.state.rearrange.gesture.is_none());
-    assert!(!has(&rt, "drag-insertion"));
-    assert!(switcher_open(&rt));
-    // The list is usable again at once: the highlight follows the pointer.
-    let over = at(&rt, &switcher_row(&rt, 0, "second"), 0.4, 0.5);
-    motion(&mut rt, over);
-    assert_eq!(lit(&rt), switcher_row(&rt, 0, "second"));
+    // The pointer either moves again before it is released, or is released where it is.
+    for moves in [true, false] {
+        let (s, rx) = workspace_for_drag(false, false);
+        let mut rt = runtime(s);
+        open_switcher(&mut rt);
+        let from = at(&rt, &switcher_row(&rt, 0, "third"), 0.4, 0.5);
+        let to = at(&rt, &switcher_row(&rt, 0, "s"), 0.4, 0.22);
+        down(&mut rt, from);
+        motion(&mut rt, to);
+        assert!(has(&rt, "drag-insertion"));
+        // Another client moves a session: the switcher's rows are keyed by position, so the
+        // pressed element now draws a different session.
+        rt.update(|s, tx| {
+            let mut model = s.hosts[0].model.clone();
+            model.sessions.swap(1, 2);
+            *s.hosts[0].connection.model.lock().unwrap() = model;
+            s.sync(0, tx);
+        });
+        settle(&mut rt);
+        // The carried session is still listed and the point is still a gap for it.
+        assert!(rt.state.rearrange.gesture.is_some());
+        if moves {
+            // The next motion ends the drag at once; the cue does not stand until release.
+            motion(&mut rt, (to.0 + 1., to.1));
+            assert!(rt.state.rearrange.gesture.is_none());
+            assert!(!has(&rt, "drag-insertion"));
+        }
+        up(&mut rt, to);
+        assert!(commands(&rx).is_empty(), "moves={moves}");
+        assert!(rt.state.rearrange.gesture.is_none(), "moves={moves}");
+        assert!(!has(&rt, "drag-insertion"), "moves={moves}");
+        assert!(switcher_open(&rt), "moves={moves}");
+        // The list is usable again at once: the highlight follows the pointer.
+        let over = at(&rt, &switcher_row(&rt, 0, "second"), 0.4, 0.5);
+        motion(&mut rt, over);
+        assert_eq!(lit(&rt), switcher_row(&rt, 0, "second"), "moves={moves}");
+    }
 }
 
 #[test]

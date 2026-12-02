@@ -566,8 +566,15 @@ pub(super) fn attach(e: El, item: Item) -> El {
                 let Some(g) = &mut s.rearrange.gesture else {
                     return;
                 };
+                // A list keyed by position (the switcher) redrew another row in the pressed
+                // element: the drag is over now, as at the release, not a cue left standing.
+                if g.item != item {
+                    s.cancel_rearrange();
+                    tx.instant();
+                    return;
+                }
                 // Match Rune's per-axis click slop, so a release can't be both a click and a drop.
-                if g.item != item || (g.point.is_none() && d.dx.abs().max(d.dy.abs()) <= SLOP) {
+                if g.point.is_none() && d.dx.abs().max(d.dy.abs()) <= SLOP {
                     return;
                 }
                 g.point = Some(d.window_point());
