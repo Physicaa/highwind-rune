@@ -18,6 +18,7 @@ pub(in crate::runtime) enum Action {
     /// `El::on_selection_change`.
     SelectionChange(String, crate::SelectionChange),
     AtBottom(String, bool),
+    GrowthSettled(String),
     FarFromBottom(String, bool),
     VisibleRows(String, std::ops::Range<usize>),
     Layout(String, [f32; 4]),
@@ -137,7 +138,7 @@ impl ActionQueue {
         // other hand, don't become input just because they have a queued callback.
         let at = crate::input::time::current();
         let input = !matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
-            | Action::Visible(..) | Action::VisibleRows(..) | Action::AtBottom(..) | Action::FarFromBottom(..)
+            | Action::Visible(..) | Action::VisibleRows(..) | Action::AtBottom(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..)
             | Action::WindowFocus(_) | Action::Physical(crate::PhysicalInput::FocusLost, _, _) | Action::FinishIme { reset_ime: true }
             | Action::ClipboardRead(..) | Action::PrimarySelectionRead(..) | Action::CopyImageDone(..) | Action::UrlOpened(..) | Action::FrameCaptured(..) | Action::SelectionChange(..)) || at.is_some();
         self.0.push(Queued { action, at, input });
@@ -256,6 +257,7 @@ fn handler_name(action: &Action) -> &'static str {
         Action::Dismiss(_) | Action::ScrimWheelDismiss(_) => "a modal's dismiss",
         Action::SecondaryRepost { .. } => "a modal's secondary repost",
         Action::AtBottom(..) => "on_at_bottom",
+        Action::GrowthSettled(..) => "on_growth_settled",
         Action::FarFromBottom(..) => "on_far_from_bottom",
         Action::VisibleRows(..) => "on_visible_rows",
         Action::ScreenLayout(..) => "on_screen_layout",
@@ -277,7 +279,7 @@ fn handler_name(action: &Action) -> &'static str {
 #[cfg(debug_assertions)]
 fn stall_path(action: &Action) -> Option<&str> {
     match action {
-        Action::Dismiss(path) | Action::ScrimWheelDismiss(path) | Action::AtBottom(path, _) | Action::FarFromBottom(path, _) | Action::VisibleRows(path, _)
+        Action::Dismiss(path) | Action::ScrimWheelDismiss(path) | Action::AtBottom(path, _) | Action::GrowthSettled(path) | Action::FarFromBottom(path, _) | Action::VisibleRows(path, _)
         | Action::Layout(path, _) | Action::ScreenLayout(path, _) | Action::Focus(path, ..) | Action::FocusControl(path) => Some(path),
         _ => action_path(action),
     }
@@ -464,6 +466,11 @@ impl RuntimeCore {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_at_bottom.clone()) else { return false };
                 f(app.states(), at)
             }
+            Action::GrowthSettled(path) => {
+                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_growth_settled.clone()) else { return false };
+                f(app.states(), one);
+                true
+            }
             Action::FarFromBottom(path, far) => {
                 let Some((_, _, f)) = self.node(&path).and_then(|n| n.handlers.on_far_from_bottom.clone()) else { return false };
                 f(app.states(), far)
@@ -626,9 +633,9 @@ impl RuntimeCore {
                     return false;
                 }
                 if ! matches!(ev.key, crate::Key::Modifier { .. }) { self.note_key_down(app, repeat); }
-                let ran = if stage { self.route_stage_key(app, &ev, one) } else { self.route_key(app, &ev, repeat, one) };
-                self.kbd.note_key_consumed(ran);
-                ran
+                let outcome = if stage { self.route_stage_key(app, &ev, one) } else { self.route_key(app, &ev, repeat, one) };
+                self.kbd.note_key_consumed(outcome.consumed());
+                outcome.commits()
             }
             Action::KeyUp(ev) => self.route_key_up(app, &ev, one),
             Action::Wheel { gesture, chain, ev, phased } => self.run_wheel(app, gesture, chain, ev, phased, one),

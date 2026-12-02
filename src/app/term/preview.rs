@@ -5,7 +5,7 @@ use super::{
     Marks, Metrics, RowBg, RowPass, RunStyle, TermColors, cursor_el, glyph_run, row_pass,
     selection_corners,
 };
-use crate::app::theme::rgb;
+use crate::app::theme::{STILL, rgb};
 use rex_rune::terminal::{Cell, CursorShape};
 use rune::{El, el};
 
@@ -83,7 +83,8 @@ pub fn sample(key: &str, sample: &Sample<'_>, m: &Metrics, colors: &TermColors) 
     let mut grid = el()
         .key(key.to_owned())
         .size(width, height)
-        .instant_changes();
+        .instant_changes()
+        .motion(STILL);
     let mut rows: Vec<Vec<Cell>> = Vec::new();
     for line in &sample.lines {
         let mut cells = Vec::new();

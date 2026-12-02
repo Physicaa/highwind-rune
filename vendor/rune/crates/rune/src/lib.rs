@@ -369,6 +369,8 @@ pub use platform::app_icon::set_app_icon;
 pub use platform::app_icon::set_app_icon_choice;
 #[cfg(target_os = "windows")]
 pub use platform::app_icon::set_app_icon_resource;
+#[cfg(target_os = "windows")]
+pub use gpu::dx12_compiler::set_dxc_path;
 pub use platform::desktop_settings::DesktopSetting;
 pub use platform::desktop_settings::DesktopSettingWatch;
 pub use platform::desktop_settings::desktop_setting;
@@ -610,7 +612,6 @@ pub use tooling::Chrome;
 pub use tooling::RELAUNCH_DROPS;
 pub use tooling::extra_args;
 pub use tooling::is_headless;
-#[cfg(not(target_arch = "wasm32"))]
 pub use tooling::process_age;
 pub use tooling::run;
 pub use tooling::run_windows;

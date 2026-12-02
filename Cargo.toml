@@ -63,9 +63,9 @@ rexrs = { git = "https://github.com/a10y/rexrs", rev = "780be3f9f0455c758273e571
 # No Hunspell or Rune default fonts. Rex supplies its own fonts, so rune-text
 # does not need sibling assets that are absent from Nix's flat Cargo vendor tree.
 # Defaults are off, so `x11` (a default upstream) is named to keep X11 windows.
-rune = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728", default-features = false, features = ["accessibility", "dbus", "metal-backend", "ogg-audio", "svg", "tooling", "x11"], optional = true }
-rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728", optional = true }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728", optional = true }
+rune = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b", default-features = false, features = ["accessibility", "dbus", "metal-backend", "ogg-audio", "svg", "tooling", "x11"], optional = true }
+rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b", optional = true }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -125,15 +125,15 @@ rexrs = { path = "vendor/rexrs" }
 
 [patch.crates-io]
 # Rune's upstream workspace patches must also apply in its consumers.
-winit = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
-parley_engine = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
-naga = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
+winit = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
+parley_engine = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
+naga = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
 # The pinned C image iterator exposed through a safe Rust render wrapper.
 ghostty-vt = { path = "vendor/ghostty-vt" }
 

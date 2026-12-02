@@ -140,19 +140,19 @@ test-gpu-noop = ["wgpu/noop"]
 [dependencies]
 # The accessibility tree's types; the platform adapters below come with `accessibility`.
 accesskit = "0.25.2"
-procwatch = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728", optional = true }
+procwatch = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b", optional = true }
 subsecond = { version = "=0.7.10", optional = true }
 dioxus-devtools = { version = "=0.7.10", optional = true }
-rune-core = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
-rune-edit = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
-rune-gpu = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728", default-features = false }
-rune-image = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728", default-features = false }
-rune-media = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728", default-features = false }
-rune-motion = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
-rune-spell = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728", default-features = false }
-rune-staging = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
-rune-taffy = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
-rune-text = { git = "https://github.com/anomalyco/rune.git", rev = "a3a375c81847042d1310409d5a563c3176d23728", default-features = false }
+rune-core = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
+rune-edit = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
+rune-gpu = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b", default-features = false }
+rune-image = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b", default-features = false }
+rune-media = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b", default-features = false }
+rune-motion = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
+rune-spell = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b", default-features = false }
+rune-staging = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
+rune-taffy = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
+rune-text = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b", default-features = false }
 # Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
 wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 # Keep Wayland client-side frames/buttons even with `default-features = false`; the default
