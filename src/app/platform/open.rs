@@ -4,6 +4,7 @@ use std::{
     ffi::OsStr,
     path::Path,
     process::{Command, Stdio},
+    sync::Mutex,
 };
 
 /// The program that opens a link or a path with the user's own handler for it.
@@ -12,6 +13,37 @@ pub const OPENER: &str = if cfg!(target_os = "macos") {
 } else {
     "xdg-open"
 };
+
+pub const URL_SUPPORTED: bool = cfg!(unix);
+
+const MAX_URL_OPENERS: usize = 4;
+
+struct UrlOpenerSlots(Mutex<usize>);
+
+impl UrlOpenerSlots {
+    const fn new() -> Self {
+        Self(Mutex::new(0))
+    }
+
+    fn reserve(&self) -> Option<UrlOpenerSlot<'_>> {
+        let mut active = self.0.lock().expect("URL opener slots");
+        if *active >= MAX_URL_OPENERS {
+            return None;
+        }
+        *active += 1;
+        Some(UrlOpenerSlot { slots: self })
+    }
+}
+
+struct UrlOpenerSlot<'a> {
+    slots: &'a UrlOpenerSlots,
+}
+
+impl Drop for UrlOpenerSlot<'_> {
+    fn drop(&mut self) {
+        *self.slots.0.lock().expect("URL opener slots") -= 1;
+    }
+}
 
 /// The opener's call for one target, which is its only argument, with nothing inherited.
 pub fn command(target: impl AsRef<OsStr>) -> Command {
@@ -22,6 +54,39 @@ pub fn command(target: impl AsRef<OsStr>) -> Command {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     command
+}
+
+pub enum LaunchUrlError {
+    Busy,
+    Io(std::io::Error),
+}
+
+/// Start the desktop opener for a validated URL, or refuse if all four slots are busy.
+/// The opener may wait for the browser, so reap it in the background.
+#[cfg(not(test))]
+pub fn launch_url(url: &url::Url) -> Result<(), LaunchUrlError> {
+    static SLOTS: UrlOpenerSlots = UrlOpenerSlots::new();
+
+    if !URL_SUPPORTED {
+        return Err(LaunchUrlError::Io(std::io::ErrorKind::Unsupported.into()));
+    }
+    let slot = SLOTS.reserve().ok_or(LaunchUrlError::Busy)?;
+    let (send, receive) =
+        std::sync::mpsc::channel::<(std::process::Child, UrlOpenerSlot<'static>)>();
+    std::thread::Builder::new()
+        .name("rex-reap-url-opener".into())
+        .spawn(move || {
+            if let Ok((mut child, _slot)) = receive.recv() {
+                let _ = child.wait();
+            }
+        })
+        .map_err(LaunchUrlError::Io)?;
+    let child = command(url.as_str()).spawn().map_err(LaunchUrlError::Io)?;
+    assert!(
+        send.send((child, slot)).is_ok(),
+        "URL opener reaper is waiting"
+    );
+    Ok(())
 }
 
 /// The opener's call for one absolute path. `None` for a relative path, which the opener
@@ -91,4 +156,22 @@ fn show_items(path: &Path) -> Result<(), String> {
             Err(_) => Err("the file manager did not answer".into()),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UrlOpenerSlots;
+
+    #[test]
+    fn remote_url_slots_cap_at_four_and_release_on_drop() {
+        let slots = UrlOpenerSlots::new();
+        let mut active: Vec<_> = (0..4).map(|_| slots.reserve().unwrap()).collect();
+        assert!(slots.reserve().is_none(), "the fifth slot must be refused");
+        drop(active.pop().unwrap());
+        let replacement = slots.reserve().expect("dropping a slot frees it");
+        assert!(slots.reserve().is_none(), "only one slot was released");
+        drop(replacement);
+        drop(active);
+        let _active: Vec<_> = (0..4).map(|_| slots.reserve().unwrap()).collect();
+    }
 }
