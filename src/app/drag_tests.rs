@@ -648,6 +648,340 @@ fn a_switcher_list_that_reorders_under_a_held_row_drops_nothing() {
 }
 
 #[test]
+fn leaving_the_window_ends_a_switcher_drag_and_a_release_out_there_drops_nothing() {
+    // The platform may report nothing after the leave: the release then arrives at the
+    // last point seen inside, here a valid gap.
+    for polled in [false, true] {
+        let (s, rx) = workspace_for_drag(false, false);
+        let mut rt = runtime(s);
+        open_switcher(&mut rt);
+        let from = at(&rt, &switcher_row(&rt, 0, "third"), 0.4, 0.5);
+        let to = at(&rt, &switcher_row(&rt, 0, "s"), 0.4, 0.22);
+        down(&mut rt, from);
+        motion(&mut rt, to);
+        assert!(has(&rt, "drag-insertion"));
+        // Inside the window the app's poll leaves the drag alone.
+        rt.update(|s, tx| {
+            crate::app::poll(s, 0., tx);
+        });
+        frame(&mut rt);
+        assert!(has(&rt, "drag-insertion"), "polled={polled}");
+        rt.pointer_leave();
+        if polled {
+            rt.update(|s, tx| {
+                crate::app::poll(s, 0., tx);
+            });
+            frame(&mut rt);
+            assert!(rt.state.rearrange.gesture.is_none());
+            assert!(!has(&rt, "drag-insertion"), "the cue goes with the pointer");
+        }
+        up(&mut rt, to);
+        assert!(commands(&rx).is_empty(), "polled={polled}");
+        assert!(rt.state.rearrange.gesture.is_none(), "polled={polled}");
+        assert!(!has(&rt, "drag-insertion"), "polled={polled}");
+        assert!(switcher_open(&rt), "polled={polled}");
+        // Back inside, the next drag works as before.
+        down(&mut rt, from);
+        motion(&mut rt, to);
+        up(&mut rt, to);
+        assert_eq!(
+            commands(&rx),
+            [(
+                EPOCH,
+                "session.move",
+                json!({"session_id":"third", "before_session_id":"s"})
+            )]
+        );
+    }
+}
+
+fn navigated(rx: &flume::Receiver<HostCommand>) -> Vec<String> {
+    rx.try_iter()
+        .filter_map(|c| match c {
+            HostCommand::Navigate { session, .. } => Some(session),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Rex's answer to a drop: `session` now sits before `before`, or last.
+fn rex_moves(rt: &mut Runtime<Workspace>, session: &str, before: Option<&str>) {
+    rt.update(|s, tx| {
+        let mut model = s.hosts[0].model.clone();
+        let from = model
+            .sessions
+            .iter()
+            .position(|x| x.session_id == session)
+            .unwrap();
+        let moved = model.sessions.remove(from);
+        let to = before.map_or(model.sessions.len(), |b| {
+            model
+                .sessions
+                .iter()
+                .position(|x| x.session_id == b)
+                .unwrap()
+        });
+        model.sessions.insert(to, moved);
+        *s.hosts[0].connection.model.lock().unwrap() = model;
+        s.sync(0, tx);
+    });
+    settle(rt);
+}
+
+#[test]
+fn a_session_chosen_by_keyboard_after_a_drop_is_the_one_enter_opens_when_rex_reorders() {
+    let (s, rx) = workspace_for_drag(false, false);
+    let mut rt = runtime(s);
+    open_switcher(&mut rt);
+    let from = at(&rt, &switcher_row(&rt, 0, "third"), 0.4, 0.5);
+    let to = at(&rt, &switcher_row(&rt, 0, "s"), 0.4, 0.22);
+    down(&mut rt, from);
+    motion(&mut rt, to);
+    up(&mut rt, to);
+    assert_eq!(commands(&rx).len(), 1, "the drop was asked for");
+    // Before Rex answers, the keyboard picks the row under the first: "second".
+    press(&mut rt, Key::Down);
+    assert_eq!(lit(&rt), switcher_row(&rt, 0, "second"));
+    // Rex's order puts "third" first, so every row below it moves down one.
+    rex_moves(&mut rt, "third", Some("s"));
+    assert_eq!(
+        lit(&rt),
+        switcher_row(&rt, 0, "second"),
+        "the highlight follows the session, not its old position"
+    );
+    press(&mut rt, Key::Enter);
+    assert_eq!(navigated(&rx), ["second"]);
+
+    // The same for the row the switcher opens on, before any key is pressed.
+    let (s, rx) = workspace_for_drag(false, false);
+    let mut rt = runtime(s);
+    open_switcher(&mut rt);
+    assert_eq!(lit(&rt), switcher_row(&rt, 0, "s"));
+    rex_moves(&mut rt, "s", None);
+    assert_eq!(lit(&rt), switcher_row(&rt, 0, "s"));
+    press(&mut rt, Key::Up);
+    assert_eq!(lit(&rt), switcher_row(&rt, 0, "third"));
+    press(&mut rt, Key::Enter);
+    assert_eq!(navigated(&rx), ["third"]);
+
+    // A session that is gone runs nothing, and never the row that took its place.
+    let (s, rx) = workspace_for_drag(false, false);
+    let mut rt = runtime(s);
+    open_switcher(&mut rt);
+    press(&mut rt, Key::Down);
+    assert_eq!(lit(&rt), switcher_row(&rt, 0, "second"));
+    rt.update(|s, tx| {
+        let mut model = s.hosts[0].model.clone();
+        model.sessions.remove(1);
+        *s.hosts[0].connection.model.lock().unwrap() = model;
+        s.sync(0, tx);
+    });
+    settle(&mut rt);
+    press(&mut rt, Key::Enter);
+    assert!(navigated(&rx).is_empty());
+}
+
+#[test]
+fn a_release_over_a_footer_row_leaves_the_highlight_there_and_enter_runs_it() {
+    let (s, rx) = workspace_for_drag(false, false);
+    let mut rt = runtime(s);
+    open_switcher(&mut rt);
+    let footer = rt
+        .state
+        .entries()
+        .iter()
+        .position(|e| e.footer && matches!(e.action, Intent::CreateOn(0, None)))
+        .expect("New session on this host");
+    let footer = format!("entry:{footer}");
+    let from = at(&rt, &switcher_row(&rt, 0, "third"), 0.4, 0.5);
+    let gap = at(&rt, &switcher_row(&rt, 0, "s"), 0.4, 0.22);
+    let over = at(&rt, &footer, 0.4, 0.5);
+    down(&mut rt, from);
+    motion(&mut rt, gap);
+    assert!(has(&rt, "drag-insertion"));
+    motion(&mut rt, over);
+    assert!(!has(&rt, "drag-insertion"), "the footer is no gap");
+    up(&mut rt, over);
+    assert!(commands(&rx).is_empty());
+    assert!(switcher_open(&rt));
+    assert_eq!(
+        lit(&rt),
+        footer,
+        "the highlight is where the pointer let go"
+    );
+    press(&mut rt, Key::Enter);
+    let sent = rx.try_iter().collect::<Vec<_>>();
+    assert!(
+        sent.iter()
+            .any(|c| matches!(c, HostCommand::CreateSession { label: None, .. })),
+        "Enter ran New session"
+    );
+    assert!(
+        !sent
+            .iter()
+            .any(|c| matches!(c, HostCommand::Navigate { .. })),
+        "and never the session that was carried"
+    );
+}
+
+/// One finger down at `from`, dragged to `to` in steps, and lifted.
+fn swipe(rt: &mut Runtime<Workspace>, from: (f32, f32), to: (f32, f32)) {
+    use rune::TouchPhase::*;
+    rt.touch(1, Started, from.0, from.1, 0.);
+    frame(rt);
+    for step in 1..=8 {
+        let t = step as f32 / 8.;
+        rt.touch(
+            1,
+            Moved,
+            from.0 + (to.0 - from.0) * t,
+            from.1 + (to.1 - from.1) * t,
+            f64::from(step) * 0.016,
+        );
+        frame(rt);
+    }
+    rt.touch(1, Ended, to.0, to.1, 0.2);
+    settle(rt);
+}
+
+#[test]
+fn a_finger_pans_the_switcher_over_rows_that_drag_and_rows_that_do_not_and_a_tap_switches() {
+    for filtered in [false, true] {
+        let (mut s, rx) = workspace_for_drag(false, false);
+        s.hosts[0]
+            .model
+            .sessions
+            .extend((0..30).map(|i| session(&format!("more-{i}"))));
+        let mut rt = runtime_at(s, (640., 480.));
+        open_switcher(&mut rt);
+        if filtered {
+            // Every row still matches, but a filtered list is not an order to drag in.
+            rt.update(|s, _| {
+                s.panel.as_mut().unwrap().inputs[0].text = "label".into();
+                s.query_changed();
+            });
+            settle(&mut rt);
+        }
+        let row = switcher_row(&rt, 0, "more-1");
+        let list = element(&rt, "results-scroll").rect;
+        let before = element(&rt, "results").rect;
+        assert!(before[3] > list[3] + 100., "the list overflows: {before:?}");
+        let from = visible_center(&rt, &row);
+        swipe(&mut rt, from, (from.0, from.1 - 90.));
+        let after = element(&rt, "results").rect;
+        assert!(
+            after[1] < before[1] - 40.,
+            "filtered={filtered}: the list followed the finger: {before:?} -> {after:?}"
+        );
+        assert!(rt.state.rearrange.gesture.is_none(), "filtered={filtered}");
+        assert!(!has(&rt, "drag-insertion"), "filtered={filtered}");
+        assert!(switcher_open(&rt), "a pan is not a tap");
+        assert!(
+            rx.try_iter().all(|c| !matches!(
+                c,
+                HostCommand::LayoutDrop { .. } | HostCommand::Navigate { .. }
+            )),
+            "filtered={filtered}: a pan asks Rex for nothing"
+        );
+
+        // A tap is still a press on the row.
+        use rune::TouchPhase::*;
+        // The second row that is wholly in view after the pan.
+        let drawn = rt.elements();
+        let (tapped, tap) = rt
+            .state
+            .entries()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match &e.action {
+                Intent::Select(0, id) => {
+                    let row = drawn
+                        .iter()
+                        .find(|d| !d.exiting && d.key.as_deref() == Some(&format!("entry:{i}")))?;
+                    let [x, y, w, h] = row.visible;
+                    (h > 0. && (h - row.rect[3]).abs() < 0.5)
+                        .then(|| (id.clone(), (x + w / 2., y + h / 2.)))
+                }
+                _ => None,
+            })
+            .nth(1)
+            .expect("a session row in view");
+        rt.touch(2, Started, tap.0, tap.1, 1.);
+        frame(&mut rt);
+        rt.touch(2, Ended, tap.0, tap.1, 1.05);
+        settle(&mut rt);
+        assert_eq!(navigated(&rx), [tapped], "filtered={filtered}");
+
+        // And a mouse still carries a row, where the list is an order.
+        open_switcher(&mut rt);
+        let from = visible_center(&rt, &switcher_row(&rt, 0, "third"));
+        let to = at(&rt, &switcher_row(&rt, 0, "s"), 0.4, 0.22);
+        down(&mut rt, from);
+        motion(&mut rt, to);
+        up(&mut rt, to);
+        assert_eq!(
+            commands(&rx),
+            [(
+                EPOCH,
+                "session.move",
+                json!({"session_id":"third", "before_session_id":"s"})
+            )]
+        );
+    }
+}
+
+#[test]
+fn a_finger_never_carries_a_switcher_row_even_where_nothing_scrolls() {
+    // Three sessions fit: no viewport pans under the finger, and it still picks nothing up.
+    let (s, rx) = workspace_for_drag(false, false);
+    let mut rt = runtime(s);
+    open_switcher(&mut rt);
+    let from = at(&rt, &switcher_row(&rt, 0, "third"), 0.4, 0.5);
+    let to = at(&rt, &switcher_row(&rt, 0, "s"), 0.4, 0.22);
+    swipe(&mut rt, from, to);
+    assert!(rt.state.rearrange.gesture.is_none());
+    assert!(!has(&rt, "drag-insertion"));
+    assert!(switcher_open(&rt));
+    assert!(
+        rx.try_iter().all(|c| !matches!(
+            c,
+            HostCommand::LayoutDrop { .. } | HostCommand::Navigate { .. }
+        )),
+        "a finger moved across rows asks Rex for nothing"
+    );
+}
+
+#[test]
+fn a_switcher_row_that_cannot_drag_has_no_handler_and_presses_as_it_always_did() {
+    // A press that travels inside its row is still that row's press where the row is not a
+    // handle; on a handle, the same travel is the start of a drag and switches nothing.
+    for filtered in [true, false] {
+        let (s, rx) = workspace_for_drag(false, false);
+        let mut rt = runtime(s);
+        open_switcher(&mut rt);
+        if filtered {
+            rt.update(|s, _| {
+                s.panel.as_mut().unwrap().inputs[0].text = "label".into();
+                s.query_changed();
+            });
+            settle(&mut rt);
+        }
+        let p = at(&rt, &switcher_row(&rt, 0, "third"), 0.3, 0.5);
+        let q = (p.0 + 40., p.1 + 2.);
+        down(&mut rt, p);
+        assert_eq!(rt.state.rearrange.gesture.is_some(), !filtered);
+        motion(&mut rt, q);
+        up(&mut rt, q);
+        assert_eq!(
+            navigated(&rx),
+            if filtered { vec!["third"] } else { vec![] },
+            "filtered={filtered}"
+        );
+        assert_eq!(switcher_open(&rt), !filtered);
+    }
+}
+
+#[test]
 fn pane_header_swaps_tiled_panes_but_buttons_and_floating_headers_do_not_arm_it() {
     let (mut s, rx) = workspace_for_drag(false, false);
     let window = &mut s.hosts[0].model.views.get_mut("s").unwrap().windows[1];

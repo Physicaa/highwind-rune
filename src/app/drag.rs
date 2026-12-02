@@ -1,7 +1,7 @@
 //! Pointer-only rearrangement. Cues are local; order and geometry are always Rex's.
 //! Sessions reorder from the sidebar and from the switcher with the same request.
 use super::{
-    panel::{Intent, PanelKind},
+    panel::PanelKind,
     theme::{STILL, accent, rgb},
     workspace::{HostId, Workspace},
 };
@@ -10,7 +10,7 @@ use rex_rune::{
     layout,
 };
 use rexrs::api::session;
-use rune::{El, Live, Phase, PointerButton, el};
+use rune::{El, Live, Phase, PointerButton, Tx, el};
 use std::{cell::RefCell, collections::HashMap};
 
 const SLOP: f32 = 4.;
@@ -429,25 +429,35 @@ impl Workspace {
 
     /// The switcher's highlight follows the pointer, but stays on the held row for as long
     /// as a drag lasts: lit rows under a carried row would read as drop targets beside the
-    /// insertion bar. At the release it is the pointer's again.
-    fn rehover_switcher(&mut self, point: [f32; 2]) {
-        let state = &self.rearrange;
-        if !state
-            .rect(Measure::Rail(Rail::Switcher))
-            .is_some_and(|r| contains(r, point))
-        {
-            return;
-        }
-        let row = self.entries().iter().position(|e| match &e.action {
-            Intent::Select(host, session) if e.enabled => state
-                .item_rect(Item::Switcher(self.hosts[*host].id, session.clone()))
-                .is_some_and(|r| contains(r, point)),
-            _ => false,
-        });
+    /// insertion bar. At the release it is the pointer's again: whichever enabled row is
+    /// under it, a footer row as much as a session, so Enter runs the row it was let go on.
+    fn rehover_switcher(&mut self, tx: &Tx) {
+        let row = self
+            .entries()
+            .iter()
+            .enumerate()
+            .position(|(i, e)| e.enabled && tx.is_hovered(&format!("entry:{i}")));
         if let (Some(row), Some(panel)) = (row, &mut self.panel) {
             panel.selected = row;
             panel.row = None;
         }
+    }
+
+    /// Whether host `host`'s switcher rows are handles now: the list is the server's whole
+    /// order and the host can be asked. A row that is not one takes no drag handler at all,
+    /// so nothing about it changes for a press, a wheel or a finger.
+    pub(super) fn switcher_drags(&self, host: usize) -> bool {
+        self.switcher_in_order() && self.hosts[host].model.connected
+    }
+
+    /// A switcher drag ends when the pointer leaves the window: the platform may report no
+    /// motion after that, and a release would otherwise drop at the last gap it saw inside.
+    pub(super) fn end_switcher_drag_outside(&mut self, tx: &Tx) -> bool {
+        if !self.rearrange.in_switcher() || pointer_in_window(tx) {
+            return false;
+        }
+        self.cancel_rearrange();
+        true
     }
 
     pub(super) fn cancel_rearrange(&mut self) {
@@ -515,9 +525,22 @@ impl Workspace {
     }
 }
 
+/// The pointer is over the window: outside it, driven by touch or before its first move,
+/// nothing is hovered.
+fn pointer_in_window(tx: &Tx) -> bool {
+    tx.is_hovered(super::input::TERMINAL_FOCUS)
+}
+
 /// Rune suppresses primary press and double-press past the same slop. Leave those handlers
 /// in place for short clicks and keyboard activation; middle and secondary stay independent.
 pub(super) fn attach(e: El, item: Item) -> El {
+    // The switcher's list scrolls, and a finger on a row has always panned it. Only a mouse
+    // picks a row up there.
+    let e = if matches!(item, Item::Switcher(..)) {
+        e.touch_pans()
+    } else {
+        e
+    };
     e.on_drag(move |s: &mut Workspace, d, tx| {
         if tx.button() != PointerButton::Primary {
             return;
@@ -563,14 +586,16 @@ pub(super) fn attach(e: El, item: Item) -> El {
                     return;
                 }
                 let was_armed = g.point.is_some();
-                if d.cancelled() {
+                let switcher = matches!(item, Item::Switcher(..));
+                // A release Rune reports at the last point it saw inside is not a drop there.
+                if d.cancelled() || (switcher && !pointer_in_window(tx)) {
                     s.cancel_rearrange();
                 } else {
                     s.finish_rearrange(d.window_point());
                 }
                 if was_armed {
-                    if matches!(item, Item::Switcher(..)) {
-                        s.rehover_switcher(d.window_point());
+                    if switcher {
+                        s.rehover_switcher(tx);
                     }
                     tx.instant();
                 }

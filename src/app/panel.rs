@@ -1199,6 +1199,9 @@ impl Workspace {
                         e.group_icon = Some(self.host_icon(index));
                         e.group_create = create.clone();
                     }
+                    // The session's own identity, so a keyboard selection follows it when
+                    // Rex reorders the list and Enter never runs the row that took its place.
+                    e.id = Some(format!("session:{}:{}", host.id.0, session.session_id).into());
                     e.current = self.active == index
                         && host.model.selected.as_ref() == Some(&session.session_id);
                     e.program = Some(self.session_icon(index, &session.session_id));

@@ -5,7 +5,7 @@
 ### Added
 
 - **Number tabs (#227):** Settings → Interface → Sidebar and tabs → Number tabs (`interface.tab_numbers`, default off, saved only when on) shows each tab's position before its icons in toolbar and sidebar tabs. It is the number **Go to tab** (`client.tab.goto`) takes, so a tab's number is the one to bind. Sidebar rows keep one column for the numbers, so icons and names stay in line past nine tabs. Thanks to @otocon for the request and the implementation.
-- **Reorder sessions in the switcher (#228):** Drag a session's row in the top-bar session switcher to move it within its host, as in the sidebar: the same 4 pt click slop, dimmed source and `ACCENT` insertion bar, one `session.move` on release, and Escape to cancel. The switcher stays open and lists the new order when Rex answers, and a plain click still switches sessions. A filtered list does not reorder. Thanks to @oriori1703 for the request.
+- **Reorder sessions in the switcher (#228):** Drag a session's row in the top-bar session switcher to move it within its host, as in the sidebar: the same 4 pt click slop, dimmed source and `ACCENT` insertion bar, one `session.move` on release, and Escape to cancel. The switcher stays open and lists the new order when Rex answers, and a plain click still switches sessions. A filtered list does not reorder, and only a mouse picks a row up: a finger still scrolls the list. A session highlighted with the keyboard stays highlighted when the order changes, so Enter opens the session that was chosen. Thanks to @oriori1703 for the request.
 
 ### Changed
 

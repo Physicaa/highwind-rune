@@ -576,15 +576,19 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                 move |s: &mut Workspace, tx: &mut Tx| s.perform(action.clone(), tx),
             );
             if let Some((host, session)) = switcher_session {
-                // Dragged like its sidebar row: the same handle, slop, cues and request.
                 let item = drag::Item::Switcher(s.hosts[host].id, session.clone());
                 r = r.on_secondary_press(move |s: &mut Workspace, _, _| {
                     s.start_rename(host, session.clone())
                 });
-                if s.rearrange.dimmed(&item) {
-                    r = r.opacity(drag::DIM);
+                // Dragged like its sidebar row: the same handle, slop, cues and request.
+                // Only while the list is the order to drag in; otherwise the row is as it
+                // was, with no handler to take a gesture it would refuse.
+                if s.switcher_drags(host) {
+                    if s.rearrange.dimmed(&item) {
+                        r = r.opacity(drag::DIM);
+                    }
+                    r = drag::attach(s.rearrange.measure_item(r, item.clone()), item);
                 }
-                r = drag::attach(s.rearrange.measure_item(r, item.clone()), item);
             }
             r
         };

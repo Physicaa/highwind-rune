@@ -2518,9 +2518,10 @@ impl Workspace {
         );
         if sessions {
             let selected = self.entries().iter().position(|e| e.current).unwrap_or(0);
-            let panel = self.panel.as_mut().unwrap();
-            panel.selected = selected;
-            panel.reveal = true;
+            // By its identity, as the keyboard leaves it: the highlight opens on the session
+            // on screen and stays on it if Rex reorders the list before a key is pressed.
+            self.select_row(selected);
+            self.panel.as_mut().unwrap().reveal = true;
         }
     }
 
