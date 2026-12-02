@@ -235,6 +235,7 @@ fn offline_launch(
                 prefetch: Default::default(),
                 keymap_notices: Default::default(),
                 session_close_checks: Default::default(),
+                url_opens: Default::default(),
             });
         },
     );

@@ -1,4 +1,4 @@
-//! Named workspace actions shared by keyboard, pointer and Commands dispatch.
+//! Named workspace actions and actions offered to other Rex clients.
 //! The registry structure follows Andrea Zito (nivox), commit 8037d78.
 use super::{panel::Intent, splits::SplitWay, workspace::Workspace};
 use rex_rune::connection::Command;
@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 pub const SEARCH: &str = "client.search";
 pub const SELECT_SESSION: &str = "session.select";
 pub const MUTE_TAB: &str = "client.tab.mute";
+pub const OPEN_URL: &str = "client.url.open";
 pub const NEXT_GLOBAL: &str = "client.tab.next_global";
 pub const PREVIOUS_GLOBAL: &str = "client.tab.previous_global";
 pub const HISTORY_BACK: &str = "client.history.back";
@@ -46,6 +47,7 @@ enum Handler {
     PairDevice,
     StopServer,
     SelectSession,
+    OpenUrl,
     NewSession,
     Split,
     ZoomPane,
@@ -238,6 +240,16 @@ pub fn find(name: &str) -> Option<&'static Spec> {
     SPECS.iter().find(|spec| spec.name == name)
 }
 
+// This action has no local shortcut or Commands entry. Only client.perform may open it.
+static OPEN_URL_SPEC: Spec = Spec {
+    name: OPEN_URL,
+    handler: Handler::OpenUrl,
+};
+
+pub(super) fn offered_specs() -> impl Iterator<Item = &'static Spec> {
+    SPECS.iter().chain([&OPEN_URL_SPEC])
+}
+
 /// Exhaustive by handler: new actions require an explicit remote decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Remote {
@@ -246,6 +258,8 @@ pub enum Remote {
     },
     /// Local per-tab presentation/notification state, explicitly targeted and idempotent.
     TabState,
+    /// Hand a validated HTTP(S) URL to the desktop.
+    OpenUrl,
     Never(&'static str),
 }
 
@@ -260,6 +274,7 @@ impl Spec {
                 Remote::View { navigation: true }
             }
             Sidebar | ZoomPane | Scroll => Remote::View { navigation: false },
+            OpenUrl => Remote::OpenUrl,
             Paste => Remote::Never(
                 "Use rex send instead; remote actions cannot read this computer's clipboard.",
             ),
@@ -449,6 +464,7 @@ impl Spec {
             Handler::PairDevice => "Pair device…",
             Handler::StopServer => "Stop server…",
             Handler::SelectSession => "Show session",
+            Handler::OpenUrl => "Open URL",
             Handler::NewSession => "New session",
             Handler::Split => "Split pane",
             Handler::ZoomPane => "Zoom pane",
@@ -519,6 +535,7 @@ impl Spec {
             | Handler::ZoomReset
             | Handler::PaneHeaders
             | Handler::Toolbar
+            | Handler::OpenUrl
             | Handler::Help
             | Handler::CollapseOtherHosts
             | Handler::ChooseTheme
@@ -641,6 +658,7 @@ impl Spec {
             ),
             Handler::GotoTab => ("index", json!({"type":"integer","minimum":-1})),
             Handler::SendKey => ("key", json!({"type":"string"})),
+            Handler::OpenUrl => ("url", json!({"type":"string"})),
             Handler::MoveTab => (
                 "direction",
                 json!({"type":"string","enum":["left","right","backward","forward"]}),
@@ -662,6 +680,7 @@ impl Spec {
                 && !matches!(
                     self.handler,
                     Handler::SelectSession
+                        | Handler::OpenUrl
                         | Handler::Split
                         | Handler::FocusPane
                         | Handler::Scroll
@@ -691,6 +710,7 @@ impl Spec {
                         })
             }
             Handler::Split => object.len() == 1 && split_way(args).is_some(),
+            Handler::OpenUrl => object.len() == 1 && args["url"].is_string(),
             Handler::FocusPane => {
                 object.len() == 1
                     && matches!(
@@ -755,6 +775,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
         s.clear_focus_history_walk();
     }
     match spec.handler {
+        Handler::OpenUrl => unreachable!("remote-only actions are not in the local registry"),
         Handler::Compatibility => super::compatibility::run(s, name, args, tx),
         Handler::Palette => s.picker(false),
         Handler::Settings => s.perform(Intent::Settings, tx),
@@ -1122,8 +1143,8 @@ pub fn binding_title(binding: &rexrs::api::client::Binding) -> String {
 }
 
 pub fn declarations() -> Vec<rexrs::api::client::InspectResponseAction> {
-    SPECS
-        .iter()
+    offered_specs()
+        .filter(|s| s.name != OPEN_URL || super::platform::open::URL_SUPPORTED)
         .map(|s| {
             let mut action = rexrs::api::client::InspectResponseAction::new(s.name)
                 .kind("client")
@@ -1144,6 +1165,12 @@ pub fn declarations() -> Vec<rexrs::api::client::InspectResponseAction> {
                 Remote::TabState => {
                     action.description = Some(
                         "Mute or unmute a tab on this client. Remote calls require Remote control for this host and explicit window_id and muted arguments (session_id is optional)."
+                            .into(),
+                    );
+                }
+                Remote::OpenUrl => {
+                    action.description = Some(
+                        "Open an HTTP or HTTPS URL in this computer's default browser. Requires Remote control for the requesting host."
                             .into(),
                     );
                 }

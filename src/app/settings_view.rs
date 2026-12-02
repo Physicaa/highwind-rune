@@ -711,7 +711,11 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
     }
     rows.push(setting(
         "Remote control",
-        "Let rex do and other clients on this host change the view and mute tabs in this window.",
+        if super::platform::open::URL_SUPPORTED {
+            "Let rex commands and other clients on this host change the view, mute tabs, and open web links on this computer."
+        } else {
+            "Let rex do and other clients on this host change the view and mute tabs in this window."
+        },
         Switch::new(host.remote_control)
             .label(format!("Remote control for {}", host.label))
             .hide_label()
