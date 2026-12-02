@@ -378,7 +378,7 @@ fn creation_keys_preserve_caller_keys_only_on_supported_revisions() {
 
 #[tokio::test]
 async fn creation_requests_send_distinct_keys_from_revision_26() {
-    for revision in [24, 25, 26, 27] {
+    for revision in [24, 25, 26, 27, transport::API_REVISION] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {

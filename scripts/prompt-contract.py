@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Check API 21 rex.ui on a fresh private Unix socket. Requires Python websockets >= 15.
+"""Check rex.ui at a pinned API revision on a private Unix socket (default API 21).
 
 Set REX_SERVER_BIN to override the snapshot binary, and REX_PROMPT_PROBE to a built
 examples/prompt_probe binary to also exercise Rex Rune's real connection worker.
+Requires Python websockets >= 15.
 """
+import argparse
 import json
 import os
 from pathlib import Path
@@ -54,7 +56,7 @@ end)
 
 
 class Control:
-    def __init__(self, stack, path, name):
+    def __init__(self, stack, path, name, revision):
         self.ws = stack.enter_context(unix_connect(
             str(path), uri="ws://localhost/api/control", subprotocols=["rex.control.v1"],
             open_timeout=5, close_timeout=1, proxy=None,
@@ -62,11 +64,11 @@ class Control:
         self.n = 0
         self.queued = []
         self.ws.send(json.dumps({
-            "type": "hello", "api_revision": 21, "api_min_revision": 21,
+            "type": "hello", "api_revision": revision, "api_min_revision": revision,
             "client": {"kind": "app", "name": name, "version": "0"},
         }))
         welcome = json.loads(self.ws.recv(timeout=5))
-        assert welcome["type"] == "welcome" and welcome["api_revision"] == 21, welcome
+        assert welcome["type"] == "welcome" and welcome["api_revision"] == revision, welcome
 
     def send(self, method, **payload):
         self.n += 1
@@ -116,9 +118,9 @@ def request_prompt(client, action):
     return ident, event["call_id"], event["prompt"]
 
 
-def observe(path):
+def observe(path, revision):
     with ExitStack() as stack:
-        a = Control(stack, path, "prompt-contract-a")
+        a = Control(stack, path, "prompt-contract-a", revision)
         ident, call, prompt = request_prompt(a, "ask_input")
         assert prompt == dict(kind="input", title="Enter text", placeholder="Hint",
                               value="Seed", confirm="Send"), prompt
@@ -187,7 +189,7 @@ def observe(path):
         assert result == {"why": "cancelled"}, result
         print("client.key release ran while an action's prompt was open", flush=True)
 
-        b = Control(stack, path, "prompt-contract-b")
+        b = Control(stack, path, "prompt-contract-b", revision)
         ident, call, _ = request_prompt(a, "ask_input")
         second = b.event("client_prompt_requested")["call_id"]
         assert second != call
@@ -201,6 +203,9 @@ def observe(path):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--revision", type=int, default=21)
+    args = parser.parse_args()
     rex = Path(os.environ.get("REX_SERVER_BIN", SNAPSHOT)).resolve(strict=True)
     if rex == Path("/usr/bin/rex"):
         raise ValueError("use a private Rex server binary, not /usr/bin/rex")
@@ -231,10 +236,11 @@ def main():
                     assert server.poll() is None and time.monotonic() < deadline, \
                         "private server did not start"
                     time.sleep(.02)
-                observe(path)
+                observe(path, args.revision)
                 if probe:
-                    subprocess.run([probe, root], env=env, cwd=root, check=True, timeout=15)
-                print("PASS private API 21 rex.ui contract", flush=True)
+                    subprocess.run([probe, root, str(args.revision)], env=env, cwd=root,
+                                   check=True, timeout=15)
+                print(f"PASS private API {args.revision} rex.ui contract", flush=True)
             except Exception:
                 log.seek(0)
                 print(log.read(), flush=True)

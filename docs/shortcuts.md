@@ -345,9 +345,10 @@ and preview.14's `rex` on `PATH`; it owns its servers, sockets, HOME/XDG state a
 Xvfb display under `~/.cache/agent-ws/`, and stops all its processes by PID. It
 also captures Settings → Remote Hosts and the performed-request notice. If a
 private `sshd` cannot run, it reports that and checks two local sockets instead.
-Run `python3 scripts/url-open-x11.py --rex /usr/bin/rex` with `REX_BIN` pointing
-to a built client to check URL opening against a private API 27 server and a
-fake `xdg-open` that records arguments without launching a browser.
+Run `python3 scripts/url-open-x11.py --rex /path/to/extracted/rex` with `REX_BIN`
+pointing to a built client to check URL opening against a private server on
+API 27 or newer and a fake `xdg-open` that records arguments without launching
+a browser.
 
 ## More recipes
 

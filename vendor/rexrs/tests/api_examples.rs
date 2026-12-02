@@ -636,6 +636,148 @@ fn server_config_reload_response() {
 }
 
 #[test]
+fn server_pairing_close_response() {
+    let value: rexrs::api::server::PairingCloseResponse = serde_json::from_str(
+        r##"{
+  "pairing": {
+    "state": "on",
+    "devices": [
+      {
+        "id": "nodekey:7a109845690c9307f1bd670b7e174241b8d395740237fe34abd5d20f010b9d26",
+        "name": "laptop",
+        "paired_at": "2026-11-28T09:12:40Z"
+      }
+    ]
+  }
+}"##,
+    )
+    .unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingCloseResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn server_pairing_confirm_request() {
+    let value: rexrs::api::server::PairingConfirm = serde_json::from_str(r##"{"device_id": "nodekey:2de6d32549084995e0bd5c6a8c0f5b6f6c2f5a8e0d4b7a1c9e3f2a6b8d0c4e71"}"##).unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingConfirm = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn server_pairing_confirm_response() {
+    let value: rexrs::api::server::PairingConfirmResponse = serde_json::from_str(
+        r##"{
+  "pairing": {
+    "state": "on",
+    "devices": [
+      {
+        "id": "nodekey:7a109845690c9307f1bd670b7e174241b8d395740237fe34abd5d20f010b9d26",
+        "name": "laptop",
+        "paired_at": "2026-11-28T09:12:40Z"
+      },
+      {
+        "id": "nodekey:2de6d32549084995e0bd5c6a8c0f5b6f6c2f5a8e0d4b7a1c9e3f2a6b8d0c4e71",
+        "name": "Jack's iPhone",
+        "paired_at": "2026-11-29T17:04:02Z"
+      }
+    ]
+  }
+}"##,
+    )
+    .unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingConfirmResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn server_pairing_open_request() {
+    let value: rexrs::api::server::PairingOpen =
+        serde_json::from_str(r##"{"name": "studio"}"##).unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingOpen = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn server_pairing_open_response() {
+    let value: rexrs::api::server::PairingOpenResponse = serde_json::from_str(r##"{
+  "link": "rex://pair?a=rxAQEgNyZXgtcmVsYXktYS5leGFtcGxlLmNvbTo0NDM&n=studio&t=Xq3vR8pL2mN0aB7cD4eF",
+  "pairing": {
+    "state": "on",
+    "open_until": "2026-11-29T17:07:31Z",
+    "devices": [
+      {
+        "id": "nodekey:7a109845690c9307f1bd670b7e174241b8d395740237fe34abd5d20f010b9d26",
+        "name": "laptop",
+        "paired_at": "2026-11-28T09:12:40Z"
+      }
+    ]
+  }
+}"##).unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingOpenResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn server_pairing_reject_request() {
+    let value: rexrs::api::server::PairingReject = serde_json::from_str(r##"{"device_id": "nodekey:2de6d32549084995e0bd5c6a8c0f5b6f6c2f5a8e0d4b7a1c9e3f2a6b8d0c4e71"}"##).unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingReject = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn server_pairing_reject_response() {
+    let value: rexrs::api::server::PairingRejectResponse = serde_json::from_str(
+        r##"{
+  "pairing": {
+    "state": "on",
+    "open_until": "2026-11-29T17:07:31Z"
+  }
+}"##,
+    )
+    .unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingRejectResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn server_pairing_remove_request() {
+    let value: rexrs::api::server::PairingRemove = serde_json::from_str(r##"{"device_id": "nodekey:2de6d32549084995e0bd5c6a8c0f5b6f6c2f5a8e0d4b7a1c9e3f2a6b8d0c4e71"}"##).unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingRemove = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn server_pairing_remove_response() {
+    let value: rexrs::api::server::PairingRemoveResponse = serde_json::from_str(
+        r##"{
+  "pairing": {
+    "state": "on",
+    "devices": [
+      {
+        "id": "nodekey:7a109845690c9307f1bd670b7e174241b8d395740237fe34abd5d20f010b9d26",
+        "name": "laptop",
+        "paired_at": "2026-11-28T09:12:40Z",
+        "connected": true
+      }
+    ]
+  }
+}"##,
+    )
+    .unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PairingRemoveResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
 fn server_status_response() {
     let value: rexrs::api::server::StatusResponse = serde_json::from_str(
         r##"{
@@ -657,6 +799,24 @@ fn server_status_response() {
       "state": "available",
       "url": "https://rex.tail1234.ts.net"
     }
+  },
+  "pairing": {
+    "state": "on",
+    "open_until": "2026-11-29T17:07:31Z",
+    "request": {
+      "device_id": "nodekey:2de6d32549084995e0bd5c6a8c0f5b6f6c2f5a8e0d4b7a1c9e3f2a6b8d0c4e71",
+      "name": "Jack's iPhone",
+      "code": "493817",
+      "requested_at": "2026-11-29T17:03:12Z"
+    },
+    "devices": [
+      {
+        "id": "nodekey:7a109845690c9307f1bd670b7e174241b8d395740237fe34abd5d20f010b9d26",
+        "name": "laptop",
+        "paired_at": "2026-11-28T09:12:40Z",
+        "connected": true
+      }
+    ]
   },
   "config": {
     "generation": 3,

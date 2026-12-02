@@ -42,8 +42,13 @@ fn completed(host: &HostConnection, generation: u64) -> anyhow::Result<()> {
 }
 
 fn main() -> anyhow::Result<()> {
-    let root =
-        PathBuf::from(std::env::args_os().nth(1).expect("private fixture root")).canonicalize()?;
+    let mut args = std::env::args_os().skip(1);
+    let root = PathBuf::from(args.next().expect("private fixture root")).canonicalize()?;
+    let revision = args
+        .next()
+        .map(|arg| arg.to_string_lossy().parse())
+        .transpose()?
+        .unwrap_or(21);
     anyhow::ensure!(
         root.file_name()
             .and_then(|name| name.to_str())
@@ -51,16 +56,17 @@ fn main() -> anyhow::Result<()> {
             && root.join("probe-fixture").is_file(),
         "only the prompt contract's private scratch socket is accepted"
     );
-    let host = HostConnection::spawn(
+    let host = HostConnection::spawn_with_max_revision(
         format!("unix://{}", root.join("rex.sock").display()),
         None,
         None,
         None,
         false,
         None,
+        revision,
     );
     wait(&host, |m| {
-        (m.connected && m.protocol.api_revision == Some(21)).then_some(())
+        (m.connected && m.protocol.api_revision == Some(revision)).then_some(())
     })?;
     // The shipped behavior must also release a same-client action promptly.
     ask(&host, 41)?;

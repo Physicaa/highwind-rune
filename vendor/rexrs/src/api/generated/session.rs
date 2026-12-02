@@ -191,6 +191,68 @@ pub struct Tailscale {
     pub control_url: Option<String>,
 }
 
+/// The device that has asked to pair and is waiting for an answer. Left out when no device is
+/// waiting. Answer it with server.pairing.confirm or server.pairing.reject.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct Request {
+    /// Identifies the device that asked, such as nodekey:2de6…. Pass it to server.pairing.confirm
+    /// or server.pairing.reject.
+    pub device_id: String,
+    /// What the device calls itself, such as Jack's iPhone. The device chose it, so it proves
+    /// nothing. Left out when the device gave none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Six digits that the device also shows. Confirm only if the device in hand shows the same
+    /// code.
+    pub code: String,
+    /// When the device asked, as an RFC 3339 timestamp.
+    pub requested_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct Device {
+    /// Identifies the device, such as nodekey:7a10…. Pass it to server.pairing.remove.
+    pub id: String,
+    /// What the device called itself when it paired, such as Jack's iPhone. Left out when the
+    /// device gave none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// When the device paired, as an RFC 3339 timestamp. Left out when the server didn't record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_at: Option<String>,
+    /// True while the device has a connection to the server open. Left out when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected: Option<bool>,
+}
+
+/// The status of pairing: whether paired devices can reach the server, a device that is asking to
+/// pair, and the paired devices. Present only when the server can pair and the caller connected
+/// through the server's Unix socket or named pipe, where pairing is managed.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct Pairing {
+    /// 'off' (no device is paired and no pairing window is open), 'starting' (coming online), or
+    /// 'on' (paired devices can connect). Treat a value you don't know as 'starting'.
+    pub state: String,
+    /// Why pairing couldn't come online, such as no network. Left out when there is no problem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Until when a new device can ask to pair, as an RFC 3339 timestamp. Left out when no new
+    /// device can. Allowing a device closes the window early.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_until: Option<String>,
+    /// The device that has asked to pair and is waiting for an answer. Left out when no device is
+    /// waiting. Answer it with server.pairing.confirm or server.pairing.reject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Request>,
+    /// The paired devices, oldest first. Left out when there are none.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub devices: Vec<Device>,
+}
+
 /// The configuration file the server loaded most recently. Always present, even when there is no
 /// file.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
@@ -251,6 +313,11 @@ pub struct ServerStatus {
     /// The status of built-in Tailscale. Present only when the server can run it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<Tailscale>,
+    /// The status of pairing: whether paired devices can reach the server, a device that is asking
+    /// to pair, and the paired devices. Present only when the server can pair and the caller
+    /// connected through the server's Unix socket or named pipe, where pairing is managed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<Pairing>,
     /// The newest revision of the API the server supports. Left out when it is 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_revision: Option<u64>,
@@ -1755,11 +1822,11 @@ impl crate::api::Method for ListBlocks {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct Principal {
     /// How the server identified the client: 'peer' (Unix socket credentials), 'windows_peer'
-    /// (named pipe credentials), 'tailscale' (a Tailscale login), or 'anonymous' (not identified).
-    /// Show a kind you don't know by its name.
+    /// (named pipe credentials), 'tailscale' (a Tailscale login), 'paired_device' (a paired
+    /// device), or 'anonymous' (not identified). Show a kind you don't know by its name.
     pub kind: String,
-    /// How the client first reached Rex: 'unix', 'named_pipe', 'tcp', or 'tailscale'. A login
-    /// server passes it on unchanged.
+    /// How the client first reached Rex: 'unix', 'named_pipe', 'tcp', 'tailscale', or 'pairing'. A
+    /// login server passes it on unchanged. Show a transport you don't know by its name.
     pub transport: String,
     /// A readable name for the client, such as uid 501 or alice@example.com. It can be out of date
     /// or shared, so compare uid, sid, or user_id instead.

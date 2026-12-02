@@ -151,10 +151,11 @@ impl Mock {
     }
 
     async fn send_response(&mut self, req: &Value, seq: u64, mut body: Value) {
-        // Unlike the event, the read carries launch arguments, even if it arrives late.
+        // The read can carry launch arguments and environment, unlike the event.
         if let Some(record) = body["records"].get_mut(0) {
             record["command"] = json!([SENTINEL]);
             record["reported_command"] = json!([SENTINEL]);
+            record["env"] = json!([SENTINEL]);
         }
         send(
             &mut self.ws,
@@ -226,6 +227,34 @@ async fn detected_event_wins_over_an_older_read_and_keeps_only_metadata() {
     assert_eq!(row.source, Source::Detected);
     assert_eq!(row.trust, Trust::Untrusted(Reason::ExtraArgument));
     assert!(!format!("{row:?}").contains(SENTINEL));
+}
+
+#[tokio::test]
+async fn api_31_read_keeps_trusted_metadata_without_launch_environment() {
+    let mut mock = Mock::new(31, &[B1]).await;
+    assert_eq!(mock.control.welcome().api_revision, 31);
+    mock.watch(Some(SESSION)).await;
+    let read = mock.request(SESSION, B1).await;
+    let mut body = snapshot("trusted program");
+    body["records"][0]["trusted"] = json!(true);
+    body["records"][0]["rule"] = json!("fixture");
+    mock.send_response(&read, 2, body).await;
+    mock.finish().await;
+
+    let model = mock.model();
+    assert!(model.connected && model.program_resume_reading.is_empty());
+    let snapshot = &model.program_resume[B1];
+    let [row] = snapshot.records.as_slice() else {
+        panic!("expected one Program Resume record");
+    };
+    assert_eq!(row.program, "trusted program");
+    assert_eq!(
+        row.trust,
+        crate::program_resume::Trust::Trusted {
+            rule: "fixture".into(),
+        }
+    );
+    assert!(!format!("{snapshot:?}").contains(SENTINEL));
 }
 
 #[tokio::test]

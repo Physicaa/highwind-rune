@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Rex Server API 31:** Rex Rune negotiates revisions 0 through 31, including Rex snapshot 2870. Program Resume keeps its metadata-only display and discards the new environment field. [Compatibility record](docs/server-api28.md).
+
 ### Changed
 
 - **Upgraded Rune to `a3a375c8` (#239):** Pins Rune and its nine upstream registry patches to `a3a375c81847042d1310409d5a563c3176d23728`, 120 upstream commits on. X11 support is now a Rune feature, `x11`, on by default; Rex names its Rune features one by one, so it joins the list and X11 windows, the X11 clipboard and the window menu stay. None of the five local patches is upstream yet, so all are kept: `Tx::system_dark`, the top-level `RUNE_PRESENT_MODE` override, the read-only `Runtime::ime_purpose`, the GSettings bus-loss guard (#79) and the 3 pt native titlebar drag threshold. Real-font captures of the toolbar, window buttons, tab numbers and Settings at 1024×700 and 640×480 match the previous Rune's pixel for pixel, apart from differences two runs of the previous Rune show as well.

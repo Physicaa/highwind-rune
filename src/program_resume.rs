@@ -145,7 +145,7 @@ struct Records {
 
 #[derive(Deserialize)]
 struct WireRecord {
-    // Ignore both `command` and `reported_command`, regardless of their shape.
+    // Ignore launch arguments and environment: `command`, `reported_command`, and `env`.
     owner: WireOwner,
     program: String,
     reported_at: String,

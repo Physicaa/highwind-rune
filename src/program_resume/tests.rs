@@ -76,7 +76,7 @@ fn trust_fails_closed() {
 }
 
 #[test]
-fn source_is_metadata_and_neither_command_is_retained() {
+fn source_is_metadata_and_launch_secrets_are_not_retained() {
     let mut base = record();
     base["trusted"] = json!(true);
     base["rule"] = json!("demo");
@@ -92,12 +92,19 @@ fn source_is_metadata_and_neither_command_is_retained() {
         record["source"] = source;
         record["command"] = json!(["command-secret"]);
         record["reported_command"] = json!({"malformed": "command-secret"});
+        record["env"] = json!(["SYNTHETIC=environment-secret"]);
         let parsed = parse(vec![record]);
         let mut expected = expected.clone();
         expected.records[0].source = expected_source;
         assert_eq!(parsed, expected);
         let debug = format!("{parsed:?}");
-        assert!(!debug.contains("command-secret") && !debug.contains("future-source-sentinel"));
+        for sentinel in [
+            "command-secret",
+            "environment-secret",
+            "future-source-sentinel",
+        ] {
+            assert!(!debug.contains(sentinel));
+        }
     }
 }
 

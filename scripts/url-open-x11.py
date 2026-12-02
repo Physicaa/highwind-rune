@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check rex open on API 27 with private Rex, Xvfb and a fake desktop opener.
+"""Check rex open on API 27 or newer with private Rex, Xvfb and a fake desktop opener.
 
 Pass --rex to choose the Rex CLI (default /usr/bin/rex). REX_BIN defaults to
 target/debug/rex-rune. Requires Xvfb, openbox and xdotool. Uses its own socket,
@@ -120,8 +120,8 @@ def exercise(root, rex, binary):
         stack.callback(accept.stop_owned, server)
         wait(sock.is_socket, "private Rex socket did not appear")
         version = json.loads(cli("version", "--json").stdout)
-        assert version["api_revision"] == 27, version
-        print(f"Rex {version['rex_version']} (API 27)", flush=True)
+        assert version["api_revision"] >= 27, version
+        print(f"Rex {version['rex_version']} (server API {version['api_revision']})", flush=True)
         session = api("session.create", label="Private URL open", initial_windows=[{
             "layout": {"type": "block", "block": {
                 "flavor": "com.superlogical.terminal.shell",
