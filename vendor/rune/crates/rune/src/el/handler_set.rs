@@ -56,8 +56,6 @@ pub(crate) struct Handlers {
     pub drag_threshold: Option<f32>,
     /// `El::touch_drags_at_once`.
     pub touch_at_once: bool,
-    /// `El::touch_pans` (Rex Rune patch).
-    pub touch_pans: bool,
     /// `El::on_edge_drag`: per-edge registrations (boxed so elements without one pay 8 bytes).
     pub edge_drags: Option<Box<EdgeDrags>>,
     /// `El::press_on_down`.
@@ -184,7 +182,6 @@ impl Empty for Handlers {
         drag_out: None,
         drag_threshold: None,
         touch_at_once: false,
-        touch_pans: false,
         edge_drags: None,
         press_on_down: false,
         on_drag_start: None,

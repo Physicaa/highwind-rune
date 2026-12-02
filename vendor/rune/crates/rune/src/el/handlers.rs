@@ -133,14 +133,6 @@ impl El {
         self.handlers.touch_at_once = true;
         self
     }
-    /// Rex Rune patch. A finger never drags this [`El::on_drag`] element: past the touch slop
-    /// it pans the scroll viewport under it, as it does over an element with no `on_drag`, and
-    /// a drag the press began hears a cancelled `Phase::Up`. A tap still presses, and a mouse
-    /// is unchanged. For a row in a scrolling list that a mouse may also pick up and carry.
-    pub fn touch_pans(mut self) -> Self {
-        self.handlers.touch_pans = true;
-        self
-    }
     /// A finger that lands within `width` points of the window's `edge` (measured across
     /// `[0, safe_inset + width]` using [`Runtime::set_safe_area`](crate::Runtime::set_safe_area)
     /// or browser safe-area insets) and first moves mostly away from it, past the 8 pt touch slop,
