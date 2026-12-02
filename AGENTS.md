@@ -95,9 +95,13 @@ Some probes connect to the configured Rex server and create sessions there. Of t
     `floating_tests/drag.rs` covers pointer drag/resize, z-order, cancellation and ghost
     captures (`floating_drag_ghost_draw`, `floating_resize_ghost_draw`). `font_size.rs`: terminal font size actions. `help.rs`: Rex help.
   - `drag.rs`: tab and session reordering, same-host tab transfers (API 22+), and tiled-pane swaps.
-    The cues never change server-owned layout. `drag_tests.rs` checks Rune pointer dispatch,
-    cancellation, and saved-download drag-out. `connection/layout_drop_tests.rs` checks the exact
-    requests and the worker's epoch and API gates.
+    Sessions reorder from their sidebar rows and from the switcher's rows (`Item::Switcher`,
+    `Rail::Switcher`; unfiltered list only, the bar over the popup, the highlight held until
+    release) with the one `session.move` request. The cues never change server-owned layout.
+    `drag_tests.rs` checks Rune pointer dispatch, cancellation, and saved-download drag-out;
+    `drag_cues_draw` captures the cues, the switcher's included (`REX_TEST_SNAP_DIR`).
+    `connection/layout_drop_tests.rs` checks the exact requests and the worker's epoch and
+    API gates.
   - `input.rs`, `keys.rs`: workspace shortcuts first, then every other key to the focused pane's PTY; Rune key events to Rex `client.key` payloads; IME. `copy_mode.rs`: local Vim copy-mode UI integration (#149 slice 2) behind a single `pane.copy_mode` action (`Ctrl+Shift+X` / `Cmd+Shift+X`, `Remote::Never`, one Commands row, one Shortcuts row), layout-independent key dispatch, repeat counts (`1..=9999`), `g`/`y` prefixes, `/` & `?` search handoff (`Enter` → `CopyModeOp::ToMatch`, `n`/`N` stepping, search cleanup on exit), zero-PTY-leak guards across keys/IME/mouse/`Term::send`, immediate lifecycle auto-exit, race-free `CopyYank` clipboard/PRIMARY delivery, `ACCENT`/`ON_ACCENT` copy cursor (2-cell wide aware, hollow when unfocused), and `mode_chip` reuse. `copy_mode_tests.rs` covers headless UI behavior and `copy_mode_draw` real-font captures (`REX_TEST_SNAP_DIR`); `scripts/copy-mode-x11.py` verifies zero PTY leaks and real X11 scrollback yank on a private Rex server + Xvfb. Scope and evidence: `docs/parity-2026-11/copy-mode.md`.
   - `term.rs`: one pane's view state and cell grid. Rows are text segments placed at `column × cell width`; a character joins a segment only if it advances exactly one cell; ligatures and kerning are off; rows are memoized by content.
   - `term/preview.rs`: steady Settings previews using the terminal renderer. `select_copy.rs`: release-triggered selection copying and opt-in PRIMARY ownership/paste on a dedicated clipboard worker.

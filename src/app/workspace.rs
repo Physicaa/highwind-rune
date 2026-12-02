@@ -2637,6 +2637,10 @@ impl Workspace {
         if matches!(panel.as_ref().map(|p| &p.kind), Some(PanelKind::Downloads)) {
             self.downloads.dragging = None;
         }
+        // Nor the release of a switcher row's drag, whose rows leave with the switcher.
+        if self.rearrange.in_switcher() {
+            self.cancel_rearrange();
+        }
         panel
     }
 

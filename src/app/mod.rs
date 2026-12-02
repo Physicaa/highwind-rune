@@ -177,9 +177,16 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         None => None,
     };
     s.rearrange.finish_view();
+    // The insertion bar is under a popup, except the switcher's own, which is over it.
+    let (under, over) = if s.rearrange.in_switcher() {
+        (None, s.rearrange.bar(scale))
+    } else {
+        (s.rearrange.bar(scale), None)
+    };
     root = root
-        .children(s.rearrange.bar(scale))
-        .child(open.unwrap_or_else(popups::overlay));
+        .children(under)
+        .child(open.unwrap_or_else(popups::overlay))
+        .children(over);
     let mut window = el()
         .key(input::TERMINAL_FOCUS)
         // Rune delivers physical events only to the focused element. Keep this out of

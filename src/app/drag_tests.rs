@@ -337,6 +337,316 @@ fn session_drag_reorders_only_its_host_under_zoom_and_no_ops_at_origin() {
     assert_eq!(rt.state.model().sessions[1].session_id, "second");
 }
 
+/// The switcher's row for `session` on host `host`, by what it selects.
+fn switcher_row(rt: &Runtime<Workspace>, host: usize, session: &str) -> String {
+    let row = rt
+        .state
+        .entries()
+        .iter()
+        .position(|e| matches!(&e.action, Intent::Select(h, id) if *h == host && id == session))
+        .unwrap_or_else(|| panic!("no switcher row for {session} on host {host}"));
+    format!("entry:{row}")
+}
+
+/// The switcher's highlighted row.
+fn lit(rt: &Runtime<Workspace>) -> String {
+    format!("entry:{}", rt.state.panel.as_ref().unwrap().selected)
+}
+
+fn switcher_open(rt: &Runtime<Workspace>) -> bool {
+    matches!(
+        rt.state.panel.as_ref().map(|p| &p.kind),
+        Some(PanelKind::Picker(true))
+    )
+}
+
+fn open_switcher(rt: &mut Runtime<Workspace>) {
+    rt.update(|s, _| s.picker(true));
+    settle(rt);
+}
+
+#[test]
+fn switcher_rows_reorder_their_hosts_sessions_with_the_sidebars_request_and_stay_open() {
+    for (scale, size) in [(1., (640., 480.)), (1.3, (1200., 800.))] {
+        // The sidebar is closed: the switcher is the only place these sessions are listed.
+        let (mut s, rx) = workspace_for_drag(false, false);
+        s.settings.ui_scale = scale;
+        let mut rt = runtime_at(s, size);
+        open_switcher(&mut rt);
+        let source = switcher_row(&rt, 0, "second");
+        let from = at(&rt, &source, 0.5, 0.5);
+        let first = at(&rt, &switcher_row(&rt, 0, "s"), 0.5, 0.22);
+        let third_top = at(&rt, &switcher_row(&rt, 0, "third"), 0.5, 0.25);
+        let last = at(&rt, &switcher_row(&rt, 0, "third"), 0.5, 0.8);
+        let foreign = at(&rt, &switcher_row(&rt, 1, "second"), 0.5, 0.8);
+        let rows = [element(&rt, &source).rect, element(&rt, "results").rect];
+        for (p, under) in [
+            (third_top, (0, "third")),
+            (from, (0, "second")),
+            (foreign, (1, "second")),
+        ] {
+            down(&mut rt, from);
+            motion(&mut rt, first);
+            let bar = element(&rt, "drag-insertion");
+            let list = element(&rt, "results-scroll").rect;
+            assert!((bar.rect[3] - 2. * scale).abs() < 0.01, "{:?}", bar.rect);
+            assert!(bar.inert);
+            assert!(
+                bar.rect[0] >= list[0] && bar.rect[0] + bar.rect[2] <= list[0] + list[2],
+                "the bar stays inside the list: {:?} in {list:?}",
+                bar.rect
+            );
+            // Over the popup it belongs to, where the pointer is.
+            let drawn = rt.elements();
+            let at = |key: &str| drawn.iter().position(|e| e.key.as_deref() == Some(key));
+            assert!(at("drag-insertion") > at("menu-surface"));
+            assert!((element(&rt, &source).opacity - 0.55).abs() < 0.001);
+            // Cues only: no row moved, and the highlight stays on the row being held, so
+            // no row under the pointer lights up like a drop target.
+            assert_eq!(
+                [element(&rt, &source).rect, element(&rt, "results").rect],
+                rows
+            );
+            assert_eq!(lit(&rt), source);
+            motion(&mut rt, p);
+            assert!(!has(&rt, "drag-insertion"), "{p:?}");
+            up(&mut rt, p);
+            assert!(commands(&rx).is_empty(), "{p:?}");
+            assert!(
+                switcher_open(&rt),
+                "a drop that changes nothing closes nothing"
+            );
+            // Let go, the highlight is the pointer's again: the row it is over.
+            assert_eq!(lit(&rt), switcher_row(&rt, under.0, under.1));
+            assert!((element(&rt, &source).opacity - 1.).abs() < 0.001);
+        }
+        for (p, payload) in [
+            (
+                first,
+                json!({"session_id":"second", "before_session_id":"s"}),
+            ),
+            (last, json!({"session_id":"second"})),
+        ] {
+            down(&mut rt, from);
+            motion(&mut rt, p);
+            assert!(commands(&rx).is_empty(), "no request before release");
+            up(&mut rt, p);
+            assert_eq!(commands(&rx), [(EPOCH, "session.move", payload)]);
+            assert!(switcher_open(&rt), "the list stays to show Rex's new order");
+            assert!(!has(&rt, "drag-insertion"));
+        }
+        // The order is Rex's: nothing moved here, and the session on screen did not change.
+        assert_eq!(rt.state.model().sessions[1].session_id, "second");
+        assert_eq!(rt.state.model().selected.as_deref(), Some("s"));
+
+        // When Rex answers the last drop, the switcher lists its order, and the row that
+        // was let go is the one under the pointer.
+        rt.update(|s, tx| {
+            let mut model = s.hosts[0].model.clone();
+            let moved = model.sessions.remove(1);
+            model.sessions.push(moved);
+            *s.hosts[0].connection.model.lock().unwrap() = model;
+            s.sync(0, tx);
+        });
+        settle(&mut rt);
+        assert!(switcher_open(&rt));
+        let top = |rt: &Runtime<Workspace>, id: &str| element(rt, &switcher_row(rt, 0, id)).rect[1];
+        assert!(top(&rt, "s") < top(&rt, "third") && top(&rt, "third") < top(&rt, "second"));
+        assert_eq!(lit(&rt), switcher_row(&rt, 0, "second"));
+    }
+}
+
+#[test]
+fn a_short_press_in_the_switcher_still_switches_and_its_buttons_never_arm_a_drag() {
+    let (s, rx) = workspace_for_drag(false, false);
+    let mut rt = runtime(s);
+    open_switcher(&mut rt);
+    let row = switcher_row(&rt, 0, "second");
+    let p = at(&rt, &row, 0.4, 0.5);
+    down(&mut rt, p);
+    let short = (p.0 + 4., p.1 + 4.);
+    motion(&mut rt, short);
+    assert!(rt.state.rearrange.cue.is_none());
+    assert!(!has(&rt, "drag-insertion"));
+    assert!((element(&rt, &row).opacity - 1.).abs() < 0.001);
+    up(&mut rt, short);
+    let sent = rx.try_iter().collect::<Vec<_>>();
+    assert!(
+        sent.iter()
+            .any(|c| matches!(c, HostCommand::Navigate { session, .. } if session == "second")),
+        "the press switched to its session"
+    );
+    assert!(
+        !sent
+            .iter()
+            .any(|c| matches!(c, HostCommand::LayoutDrop { .. }))
+    );
+    assert!(rt.state.panel.is_none(), "a click closes the switcher");
+
+    // The highlighted row's pencil and close buttons are buttons, not handles.
+    open_switcher(&mut rt);
+    let row = switcher_row(&rt, 0, "third");
+    let over = at(&rt, &row, 0.4, 0.5);
+    motion(&mut rt, over);
+    let index = row.trim_start_matches("entry:");
+    let pencil = at(&rt, &format!("rename:{index}"), 0.5, 0.5);
+    let above = at(&rt, &switcher_row(&rt, 0, "s"), 0.5, 0.22);
+    down(&mut rt, pencil);
+    assert!(rt.state.rearrange.gesture.is_none());
+    motion(&mut rt, above);
+    assert!(!has(&rt, "drag-insertion"));
+    up(&mut rt, above);
+    assert!(commands(&rx).is_empty());
+}
+
+#[test]
+fn the_switcher_refuses_a_drag_while_filtered_renaming_offline_or_in_commands() {
+    for reason in ["filtered", "renaming", "offline", "commands"] {
+        let (s, rx) = workspace_for_drag(false, false);
+        let mut rt = runtime(s);
+        if reason == "commands" {
+            // Commands lists sessions for a search; that list is matches, not an order.
+            rt.update(|s, _| {
+                s.picker(false);
+                s.panel.as_mut().unwrap().inputs[0].text = "label".into();
+                s.query_changed();
+            });
+            settle(&mut rt);
+        } else {
+            open_switcher(&mut rt);
+        }
+        rt.update(|s, _| match reason {
+            "filtered" => {
+                // Both rows still match and are still drawn, but the list is no longer
+                // the whole order.
+                s.panel.as_mut().unwrap().inputs[0].text = "d".into();
+                s.query_changed();
+            }
+            "renaming" => s.start_rename(0, "s".into()),
+            "offline" => s.hosts[0].model.connected = false,
+            _ => {}
+        });
+        settle(&mut rt);
+        let from = at(&rt, &switcher_row(&rt, 0, "third"), 0.4, 0.5);
+        let to = at(&rt, &switcher_row(&rt, 0, "second"), 0.4, 0.22);
+        down(&mut rt, from);
+        assert!(rt.state.rearrange.gesture.is_none(), "{reason}");
+        motion(&mut rt, to);
+        assert!(!has(&rt, "drag-insertion"), "{reason}");
+        up(&mut rt, to);
+        assert!(
+            !rx.try_iter()
+                .any(|c| matches!(c, HostCommand::LayoutDrop { .. })),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn escape_and_changes_under_a_switcher_drag_cancel_it_before_release() {
+    for reason in [
+        "escape",
+        "epoch",
+        "offline",
+        "source gone",
+        "session switch",
+        "filter",
+        "rename",
+        "closed",
+        "commands",
+        "focus",
+        "pointer",
+    ] {
+        let (s, rx) = workspace_for_drag(false, false);
+        let mut rt = runtime(s);
+        open_switcher(&mut rt);
+        let from = at(&rt, &switcher_row(&rt, 0, "third"), 0.4, 0.5);
+        let to = at(&rt, &switcher_row(&rt, 0, "s"), 0.4, 0.22);
+        down(&mut rt, from);
+        motion(&mut rt, to);
+        assert!(has(&rt, "drag-insertion"), "{reason}");
+        match reason {
+            "escape" => press(&mut rt, Key::Escape),
+            "focus" => rt.window_focus(false),
+            "pointer" => rt.cancel_pointer(),
+            "closed" => rt.update(|s, tx| s.close_panel(tx)),
+            "commands" => rt.update(|s, _| s.picker(false)),
+            // Typing and renaming change the list without a host wake; the app's poll
+            // sees them before the next frame is drawn.
+            "filter" | "rename" => rt.update(|s, tx| {
+                if reason == "filter" {
+                    s.panel.as_mut().unwrap().inputs[0].text = "d".into();
+                    s.query_changed();
+                } else {
+                    s.start_rename(0, "second".into());
+                }
+                crate::app::poll(s, 0., tx);
+            }),
+            _ => rt.update(|s, tx| {
+                let mut model = s.hosts[0].model.clone();
+                match reason {
+                    "epoch" => model.connection_epoch += 1,
+                    "offline" => model.connected = false,
+                    "source gone" => {
+                        model.sessions.pop();
+                    }
+                    "session switch" => model.selected = Some("second".into()),
+                    _ => unreachable!(),
+                }
+                *s.hosts[0].connection.model.lock().unwrap() = model;
+                s.sync(0, tx);
+            }),
+        }
+        frame(&mut rt);
+        assert!(rt.state.rearrange.gesture.is_none(), "{reason}");
+        assert!(!has(&rt, "drag-insertion"), "{reason}");
+        if reason == "escape" {
+            assert!(switcher_open(&rt), "Escape ends the drag, not the switcher");
+        }
+        motion(&mut rt, (to.0 + 1., to.1));
+        up(&mut rt, to);
+        assert!(commands(&rx).is_empty(), "{reason}");
+        if reason == "escape" {
+            assert!(switcher_open(&rt), "and the release is not a click");
+            press(&mut rt, Key::Escape);
+            assert!(
+                rt.state.panel.is_none(),
+                "the next Escape closes it as before"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_switcher_list_that_reorders_under_a_held_row_drops_nothing() {
+    let (s, rx) = workspace_for_drag(false, false);
+    let mut rt = runtime(s);
+    open_switcher(&mut rt);
+    let from = at(&rt, &switcher_row(&rt, 0, "third"), 0.4, 0.5);
+    let to = at(&rt, &switcher_row(&rt, 0, "s"), 0.4, 0.22);
+    down(&mut rt, from);
+    motion(&mut rt, to);
+    assert!(has(&rt, "drag-insertion"));
+    // Another client moves a session: the switcher's rows are keyed by position, so the
+    // pressed element now draws a different session.
+    rt.update(|s, tx| {
+        let mut model = s.hosts[0].model.clone();
+        model.sessions.swap(1, 2);
+        *s.hosts[0].connection.model.lock().unwrap() = model;
+        s.sync(0, tx);
+    });
+    settle(&mut rt);
+    up(&mut rt, to);
+    assert!(commands(&rx).is_empty());
+    assert!(rt.state.rearrange.gesture.is_none());
+    assert!(!has(&rt, "drag-insertion"));
+    assert!(switcher_open(&rt));
+    // The list is usable again at once: the highlight follows the pointer.
+    let over = at(&rt, &switcher_row(&rt, 0, "second"), 0.4, 0.5);
+    motion(&mut rt, over);
+    assert_eq!(lit(&rt), switcher_row(&rt, 0, "second"));
+}
+
 #[test]
 fn pane_header_swaps_tiled_panes_but_buttons_and_floating_headers_do_not_arm_it() {
     let (mut s, rx) = workspace_for_drag(false, false);
@@ -653,4 +963,19 @@ fn drag_cues_draw() {
     settle(&mut rt);
     assert!(has(&rt, "session-target:0:second"));
     camera.snap(&mut rt, "drag-transfer-640");
+    rt.cancel_pointer();
+    rt.update(|s, _| s.sidebar.set_open(false));
+    open_switcher(&mut rt);
+    let from = at(&rt, &switcher_row(&rt, 0, "third"), 0.4, 0.5);
+    let to = at(&rt, &switcher_row(&rt, 0, "s"), 0.4, 0.22);
+    down(&mut rt, from);
+    motion(&mut rt, to);
+    settle(&mut rt);
+    assert!(has(&rt, "drag-insertion"));
+    camera.snap(&mut rt, "drag-switcher-640");
+    let between = at(&rt, &switcher_row(&rt, 0, "second"), 0.4, 0.22);
+    motion(&mut rt, between);
+    settle(&mut rt);
+    assert!(has(&rt, "drag-insertion"));
+    camera.snap(&mut rt, "drag-switcher-between-640");
 }

@@ -4,8 +4,12 @@
 
 ### Added
 
-- **Rename tab… starts from the tab's name (#222):** The rename form opens with the current name selected, so typing replaces it and clicking into the field still places a caret. Thanks to @adrienlemasle for the request and the implementation.
-- **Number tabs (#227):** Settings → Interface → Sidebar and tabs → Number tabs (`interface.tab_numbers`, default off) shows each tab's position, the number Go to tab takes, in toolbar and sidebar tabs. Thanks to @otocon for the request and the implementation.
+- **Number tabs (#227):** Settings → Interface → Sidebar and tabs → Number tabs (`interface.tab_numbers`, default off, saved only when on) shows each tab's position before its icons in toolbar and sidebar tabs. It is the number **Go to tab** (`client.tab.goto`) takes, so a tab's number is the one to bind. Sidebar rows keep one column for the numbers, so icons and names stay in line past nine tabs. Thanks to @otocon for the request and the implementation.
+- **Reorder sessions in the switcher (#228):** Drag a session's row in the top-bar session switcher to move it within its host, as in the sidebar: the same 4 pt click slop, dimmed source and `ACCENT` insertion bar, one `session.move` on release, and Escape to cancel. The switcher stays open and lists the new order when Rex answers, and a plain click still switches sessions. A filtered list does not reorder. Thanks to @oriori1703 for the request.
+
+### Changed
+
+- **Rename tab… starts with the name selected (#222):** The rename form opens with the tab's current name selected, so typing replaces it and clicking into the field still places a caret. Thanks to @adrienlemasle for the request and the implementation.
 
 ## 0.15.1 - 2026-12-01
 
