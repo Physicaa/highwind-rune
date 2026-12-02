@@ -77,6 +77,9 @@ pub(super) struct Gesture {
     // The foreground context is independent of the source: sidebar rows may be off-session.
     foreground: (HostId, Option<String>, Option<String>),
     point: Option<[f32; 2]>,
+    // The press came from a pointer that hovers (a mouse). Only such a pointer can leave the
+    // window while it holds; a finger hovers nothing from the start.
+    hovers: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -142,6 +145,13 @@ impl State {
     /// From the press, not the slop: one fast move can cross the slop and a row together.
     pub(super) fn holding(&self) -> bool {
         self.gesture.is_some()
+    }
+
+    /// The mouse carrying a switcher row is no longer over the window.
+    fn left_window(&self, tx: &Tx) -> bool {
+        self.gesture.as_ref().is_some_and(|g| {
+            matches!(g.item, Item::Switcher(..)) && g.hovers && !pointer_in_window(tx)
+        })
     }
 
     /// The switcher is a popup: its insertion bar is drawn over it, not under.
@@ -453,7 +463,7 @@ impl Workspace {
     /// A switcher drag ends when the pointer leaves the window: the platform may report no
     /// motion after that, and a release would otherwise drop at the last gap it saw inside.
     pub(super) fn end_switcher_drag_outside(&mut self, tx: &Tx) -> bool {
-        if !self.rearrange.in_switcher() || pointer_in_window(tx) {
+        if !self.rearrange.left_window(tx) {
             return false;
         }
         self.cancel_rearrange();
@@ -534,13 +544,6 @@ fn pointer_in_window(tx: &Tx) -> bool {
 /// Rune suppresses primary press and double-press past the same slop. Leave those handlers
 /// in place for short clicks and keyboard activation; middle and secondary stay independent.
 pub(super) fn attach(e: El, item: Item) -> El {
-    // The switcher's list scrolls, and a finger on a row has always panned it. Only a mouse
-    // picks a row up there.
-    let e = if matches!(item, Item::Switcher(..)) {
-        e.touch_pans()
-    } else {
-        e
-    };
     e.on_drag(move |s: &mut Workspace, d, tx| {
         if tx.button() != PointerButton::Primary {
             return;
@@ -556,6 +559,7 @@ pub(super) fn attach(e: El, item: Item) -> El {
                     epoch: s.hosts[host].model.connection_epoch,
                     foreground: s.drag_context(),
                     point: None,
+                    hovers: pointer_in_window(tx),
                 };
                 if s.validate_drag(&gesture).is_some() {
                     s.clear_focus_history_walk();
@@ -595,7 +599,7 @@ pub(super) fn attach(e: El, item: Item) -> El {
                 let was_armed = g.point.is_some();
                 let switcher = matches!(item, Item::Switcher(..));
                 // A release Rune reports at the last point it saw inside is not a drop there.
-                if d.cancelled() || (switcher && !pointer_in_window(tx)) {
+                if d.cancelled() || s.rearrange.left_window(tx) {
                     s.cancel_rearrange();
                 } else {
                     s.finish_rearrange(d.window_point());

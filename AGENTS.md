@@ -96,9 +96,10 @@ Some probes connect to the configured Rex server and create sessions there. Of t
     captures (`floating_drag_ghost_draw`, `floating_resize_ghost_draw`). `font_size.rs`: terminal font size actions. `help.rs`: Rex help.
   - `drag.rs`: tab and session reordering, same-host tab transfers (API 22+), and tiled-pane swaps.
     Sessions reorder from their sidebar rows and from the switcher's rows (`Item::Switcher`,
-    `Rail::Switcher`; unfiltered list only and no handler on any other row, mouse only through
-    the vendored `El::touch_pans`, the bar over the popup, the highlight held until release,
-    ended by a window leave) with the one `session.move` request. Switcher session entries
+    `Rail::Switcher`; unfiltered list only and no handler on any other row, the bar over the
+    popup, the highlight held until release, ended when a mouse leaves the window) with the
+    one `session.move` request. Rune gives a finger's drag to any `on_drag` element, so a
+    finger carries a handle row and pans the list only from rows without the handler. Switcher session entries
     carry an `Entry::id`, so a keyboard selection follows its session across a reorder. The
     cues never change server-owned layout.
     `drag_tests.rs` checks Rune pointer dispatch, cancellation, and saved-download drag-out;

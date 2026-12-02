@@ -856,8 +856,10 @@ fn swipe(rt: &mut Runtime<Workspace>, from: (f32, f32), to: (f32, f32)) {
 }
 
 #[test]
-fn a_finger_pans_the_switcher_over_rows_that_drag_and_rows_that_do_not_and_a_tap_switches() {
-    for filtered in [false, true] {
+fn a_finger_pans_a_filtered_switcher_and_carries_a_row_only_where_rows_drag() {
+    // Rune gives a finger's drag to any element with a drag handler, so only the rows that
+    // are handles stop the list panning under it. Every other row has no handler.
+    for filtered in [true, false] {
         let (mut s, rx) = workspace_for_drag(false, false);
         s.hosts[0]
             .model
@@ -873,31 +875,47 @@ fn a_finger_pans_the_switcher_over_rows_that_drag_and_rows_that_do_not_and_a_tap
             });
             settle(&mut rt);
         }
-        let row = switcher_row(&rt, 0, "more-1");
         let list = element(&rt, "results-scroll").rect;
         let before = element(&rt, "results").rect;
         assert!(before[3] > list[3] + 100., "the list overflows: {before:?}");
-        let from = visible_center(&rt, &row);
-        swipe(&mut rt, from, (from.0, from.1 - 90.));
-        let after = element(&rt, "results").rect;
-        assert!(
-            after[1] < before[1] - 40.,
-            "filtered={filtered}: the list followed the finger: {before:?} -> {after:?}"
-        );
+        if filtered {
+            let from = visible_center(&rt, &switcher_row(&rt, 0, "more-1"));
+            swipe(&mut rt, from, (from.0, from.1 - 90.));
+            let after = element(&rt, "results").rect;
+            assert!(
+                after[1] < before[1] - 40.,
+                "the list followed the finger: {before:?} -> {after:?}"
+            );
+            assert!(
+                rx.try_iter().all(|c| !matches!(
+                    c,
+                    HostCommand::LayoutDrop { .. } | HostCommand::Navigate { .. }
+                )),
+                "a pan asks Rex for nothing"
+            );
+        } else {
+            // A handle: the finger carries the row, the list stays where it was, and the
+            // drop is the mouse's request. (A finger hovers nothing; that is not a window
+            // leave.)
+            let from = visible_center(&rt, &switcher_row(&rt, 0, "third"));
+            let to = at(&rt, &switcher_row(&rt, 0, "s"), 0.4, 0.22);
+            swipe(&mut rt, from, to);
+            assert_eq!(element(&rt, "results").rect, before);
+            assert_eq!(
+                commands(&rx),
+                [(
+                    EPOCH,
+                    "session.move",
+                    json!({"session_id":"third", "before_session_id":"s"})
+                )]
+            );
+        }
         assert!(rt.state.rearrange.gesture.is_none(), "filtered={filtered}");
         assert!(!has(&rt, "drag-insertion"), "filtered={filtered}");
-        assert!(switcher_open(&rt), "a pan is not a tap");
-        assert!(
-            rx.try_iter().all(|c| !matches!(
-                c,
-                HostCommand::LayoutDrop { .. } | HostCommand::Navigate { .. }
-            )),
-            "filtered={filtered}: a pan asks Rex for nothing"
-        );
+        assert!(switcher_open(&rt), "neither a pan nor a drop is a tap");
 
-        // A tap is still a press on the row.
+        // A tap is still a press on the row: the second row wholly in view.
         use rune::TouchPhase::*;
-        // The second row that is wholly in view after the pan.
         let drawn = rt.elements();
         let (tapped, tap) = rt
             .state
@@ -922,44 +940,7 @@ fn a_finger_pans_the_switcher_over_rows_that_drag_and_rows_that_do_not_and_a_tap
         rt.touch(2, Ended, tap.0, tap.1, 1.05);
         settle(&mut rt);
         assert_eq!(navigated(&rx), [tapped], "filtered={filtered}");
-
-        // And a mouse still carries a row, where the list is an order.
-        open_switcher(&mut rt);
-        let from = visible_center(&rt, &switcher_row(&rt, 0, "third"));
-        let to = at(&rt, &switcher_row(&rt, 0, "s"), 0.4, 0.22);
-        down(&mut rt, from);
-        motion(&mut rt, to);
-        up(&mut rt, to);
-        assert_eq!(
-            commands(&rx),
-            [(
-                EPOCH,
-                "session.move",
-                json!({"session_id":"third", "before_session_id":"s"})
-            )]
-        );
     }
-}
-
-#[test]
-fn a_finger_never_carries_a_switcher_row_even_where_nothing_scrolls() {
-    // Three sessions fit: no viewport pans under the finger, and it still picks nothing up.
-    let (s, rx) = workspace_for_drag(false, false);
-    let mut rt = runtime(s);
-    open_switcher(&mut rt);
-    let from = at(&rt, &switcher_row(&rt, 0, "third"), 0.4, 0.5);
-    let to = at(&rt, &switcher_row(&rt, 0, "s"), 0.4, 0.22);
-    swipe(&mut rt, from, to);
-    assert!(rt.state.rearrange.gesture.is_none());
-    assert!(!has(&rt, "drag-insertion"));
-    assert!(switcher_open(&rt));
-    assert!(
-        rx.try_iter().all(|c| !matches!(
-            c,
-            HostCommand::LayoutDrop { .. } | HostCommand::Navigate { .. }
-        )),
-        "a finger moved across rows asks Rex for nothing"
-    );
 }
 
 #[test]
