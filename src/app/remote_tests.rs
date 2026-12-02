@@ -548,14 +548,20 @@ fn remote_control_switch_is_per_host_and_survives_save() {
     code(reply(&rx), "refused");
     ws.perform(Intent::Settings, &mut rune::Tx::default());
     ws.settings_section = crate::app::panel::SettingsSection::Hosts;
-    let mut rt = runtime(ws);
+    let mut rt = runtime_at(ws, (640., 480.));
     assert!(has(&rt, "remote-control:0"));
     assert!(has(&rt, "remote-control:1"));
-    // The root eases to the window's size; the switches sit at the dialog's trailing edge.
+    // Settle the dialog before revealing the switch; mounted rows can still be clipped.
     for _ in 0..60 {
         rt.frame(1. / 60.);
     }
+    rt.update(|_, tx| tx.scroll_center_in_instant("settings-scroll:hosts", "remote-control:0"));
+    rt.frame(1. / 60.);
     click(&mut rt, "remote-control:0");
+    assert!(
+        rt.state.settings.hosts[0].remote_control,
+        "the visible switch toggled"
+    );
     assert!(Settings::load(&rt.state.settings_path).unwrap().hosts[0].remote_control);
     let endpoint = rt.state.settings.hosts[0].endpoint.clone();
     rt.state.edit_host(0, "renamed".into(), endpoint, None);
