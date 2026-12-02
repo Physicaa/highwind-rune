@@ -104,7 +104,9 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
     `Area::new(&path, rule)` triangulates a path once (clones share the triangles) for
     `Shape::fill_area`, so a map kept in state redraws without triangulating again, and
     `Area::contains(point)` hit-tests under the same rule (a point in a hole misses).
-    `Path::polygon(points)` adds a closed subpath.
+    `Path::polygon(points)` adds a closed subpath. `Shape::triangles(points, colors)` paints
+    ready-made triangles directly (three points and one colour per triangle, repeating the last
+    colour when short), antialiasing only unshared outer edges so adjacent triangles meet seamlessly.
     Translucent strokes blend twice where segments overlap at a joint; fills do not overlap.
   - Every instance has a soft-edge clip (`clip_soft`, `clip_fade`). Circular alpha cutouts (`El::cutout_circle` for one hole, `El::cutout_circles` for several intersected holes) isolate the element and its subtree into one layer per hole so backdrops show through without wrappers (`examples/shapes`).
   - Every path blends in sRGB-encoded space by default — `App` windows, overlays, standalone
@@ -222,7 +224,7 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
 - **Cursors**: `.cursor(Cursor::Pointer)` and the other system shapes (including
   `ResizeColumn`, `ResizeRow`, bidirectional `ResizeEw` / `ResizeNs`, diagonal
   `ResizeNwse` / `ResizeNesw`, one-way `ResizeN` / `ResizeE` / `ResizeS` / `ResizeW`,
-  `Alias`, and `Copy`); children inherit their nearest ancestor's. Set
+  `Alias`, `Copy`, `Wait`, and `AllScroll`); children inherit their nearest ancestor's. Set
   `cx.press_cursor(Cursor::Pointer)` on `Cx` for a view-wide opt-in default cursor over pressable
   elements (`on_press` / `on_double_press`) that set no cursor of their own; it wins over
   inherited ancestor cursors while explicit `.cursor(..)`, `disabled`/`aria_disabled` controls
@@ -314,8 +316,9 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
   when a focusable group container itself holds focus, Down/Home/PageUp enter the first item,
   Up/End/PageDown enter the last item, and typeahead jumps directly to the first matching item),
   `.focus_follows()` to press each item it
-  reaches, `.focus_selected(on)` for a group's initial Tab stop, `.press_on_return()` to let an
-  individual focused control activate on Return without enabling `Cx::web_focus`,
+  reaches, `.focus_selected(on)` for a group's initial Tab stop, `.press_on_return()` (or
+  window-wide `Cx::press_on_return()`) to let focused pressable controls activate on unmodified
+  Return without enabling `Cx::web_focus`,
   `.keyboard_focus_only()` for a focusable control reachable via Tab, modal initial focus and
   assistive technology while pointer clicks run `on_press` without taking focus,
   `.focus_ring(width, offset,
@@ -328,39 +331,47 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
   distinguish keyboard modality and scoped subtrees), and `.focus_highlight(color)` for a menu row's shared pointer
   and keyboard highlight. Enter/Space
   activates non-text controls. `.modal(click_outside, close)` traps Tab, handles Escape, makes the
-  background inert and restores the opener, and `.modal_wheel_outside(true)` lets a non-momentum
+  background inert and restores the opener, `.modal_wheel_outside(true)` lets a non-momentum
   outside wheel dismiss the modal and route that wheel to what lies beneath once it closes (off by
   default; ignored on `.modal_trap()`, and dropped if dismissal keeps the modal open or replaces it
-  with another modal). Nested modals restore in stack order. Inspector tree
+  with another modal), and `.modal_secondary_repost(bool)` overrides whether an outside right-click
+  reposts beneath once a `click_outside` modal closes (unset follows Chrome's per-OS policy:
+  repost for Windows menus, swallow elsewhere; `true` opts in on macOS/Linux/web, `false`
+  suppresses even on Windows). Nested modals restore in stack order. Inspector tree
   flags (`focusable`, `focused`, `focusVisible`, `inert`) are the future platform AX hook.
 - **Key routing**: a key the OS delivers to the window goes to the first of these that takes it.
   Global shortcuts and native menu key equivalents are handled before the window sees the key.
   1. Return and Escape while a field composes (IME preedit), or while `App::on_ime`'s editor
      does, go to the composition and no further.
-  2. `El::on_key_preview` handlers on the focused element's allowed ancestors down to the focused
+  2. The window's `App::on_key_capture`, whatever has focus (a modal included), unless an input
+     method is composing: a keymap's first look. `tx.text_focused()` says whether a text field
+     has focus.
+  3. `El::on_key_preview` handlers on the focused element's allowed ancestors down to the focused
      element itself, outermost first (DOM capture-phase `keydown` / WPF `PreviewKeyDown`),
      including while a text field has focus; stops at an active modal or inert boundary, never
      runs on key-up, and does not make a container focusable or a Tab stop.
-  3. `El::on_key` and state-independent `El::on_key_any` handlers on the focused element and
+  4. `El::on_key` and state-independent `El::on_key_any` handlers on the focused element and
      its allowed ancestors, innermost first (skipped while a text field has focus).
-  4. Return, with no modifiers, presses the window's (or open modal's) `default_button()`
+  5. Return, with no modifiers, presses the window's (or open modal's) `default_button()`
      unless the focused element takes Return (see the table below).
-  5. Nothing focused: the window's `on_key`, with `tx.focused()` `None`.
-  6. The focused field's `on_input_key`.
-  7. Focus navigation: Escape dismisses the open modal, Tab and Shift-Tab move focus, a
+  6. Nothing focused: the window's `on_key`, with `tx.focused()` `None`.
+  7. The focused field's `on_input_key`. Then an unmodified Escape closes the topmost open
+     surface with `El::on_escape` (a popover), unless it is behind an open modal.
+  8. Focus navigation: Escape dismisses the open modal, Tab and Shift-Tab move focus (on macOS
+     Option-Tab too with `Cx::option_tab`, through every control whatever Keyboard navigation says), a
      focused slider's arrows and Page Up and Down step it (`on_step`) and Home and End take it
      to its ends (`on_step_limit`), arrows, Home, End, Page Up/Down and type-select move inside
      (or enter from a focused container of) a `focus_group`, Space, `Alt+Down`, or Up and Down
      open a focused popup button (role `combobox`), Space presses the focused control, and Return
-     presses a focused `press_on_return()` control, row or link. Past Tab, keys with Shift do
+     presses a focused `press_on_return()` (or `Cx::press_on_return()`) control, row or link. Past Tab, keys with Shift do
      none of this (typed capitals still type-select); they go on.
-  8. The focused text field's editor.
-  9. The window's `on_key` again, now with `tx.focused()` naming the focused element (or link), for keys
+  9. The focused text field's editor.
+  10. The window's `on_key` again, now with `tx.focused()` naming the focused element (or link), for keys
      the focused control passed on.
-  10. Selected text, for its copy keys (plain Cmd+A and Cmd+C): an app's `on_key` that takes
+  11. Selected text, for its copy keys (plain Cmd+A and Cmd+C): an app's `on_key` that takes
       them wins, as a menu key equivalent wins over an AppKit text view. A focused text field
-      keeps its own at step 8.
-  11. Page Up, Page Down, Home and End scroll the nearest scroll view around the focused
+      keeps its own at step 9.
+  12. Page Up, Page Down, Home and End scroll the nearest scroll view around the focused
      element, else around the pointer, else the first in the tree, skipping any whose content
      fits: a chat's short composer passes them to the message list beside it. A view that
      overflows keeps them, even at the edge a key moves toward (where it does nothing), as an
@@ -375,7 +386,7 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
   | Nothing, a button, checkbox, switch, radio, segment, popup button or slider | The default button, else `on_key` |
   | A text field with `on_submit` | `on_submit` (in a multi-line field Shift- or Option-Return types a newline) |
   | A text field without `on_submit` | The default button |
-  | A focused control with `press_on_return()` (and `on_press`) | Presses the control |
+  | A focused control with `El::press_on_return()` or `Cx::press_on_return()` (and `on_press`) | Presses the control |
   | A row of a `menu`, `listbox`, `list`, `tree` or `grid` group, or a `focus_highlight` row | Presses the row |
   | A link in text | Opens the link |
 
@@ -426,7 +437,8 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
   visual line edges (keeping Cmd+Home/End and Ctrl+Home/End on the document's ends) with
   `El::line_home_end(true)` or `TextEdit::set_line_home_end(true)` / `with_line_home_end(true)`.
 - **Periodic and finite loops**: `.looping(rune_motion::LoopSpec::opacity(..))`, `LoopSpec::rotation(period)`
-  (icon quads), `LoopSpec::slide(period, from, to)` (optionally bounded to `n` sweeps with `.loop_times(n)`,
+  (icon quads; chain `.fps(hz)` to wake on its own timer instead of the display rate, with `Cycle::DISPLAY_RATE`
+  as the default), `LoopSpec::slide(period, from, to)` (optionally bounded to `n` sweeps with `.loop_times(n)`,
   resting at `to` and sleeping once finished), and `El::sequence(Sequence::new(BEATS).repeating())`.
   Tracks use animation time, preserve phase when retimed and only request frames
   while visible through ancestor clips. Removal cools smoothly via amplitude. Reduced
@@ -1597,11 +1609,12 @@ For an app's own perf log, with nothing changed about how its windows draw:
   overlapping the next, which at 120 Hz can show as a dropped frame during fast animation; for a
   rarely animating window or overlay it saves one full window-sized IOSurface.
 - **`App::vsync(enabled)`** (also on `WindowSpec::vsync` and `ConfiguredOverlay::vsync`) controls
-  macOS swap-chain display sync (`CAMetalLayer.displaySyncEnabled`, default `true`). Setting
-  `.vsync(false)` selects `PresentMode::AutoNoVsync` on macOS (both native Metal and wgpu Metal)
-  while `CVDisplayLink` and its half-refresh guard continue to pace submissions to the refresh grid;
-  Apple allows tearing with display sync off, so vsync stays on by default. Ignored on Windows,
-  Linux, iOS, Android, and the web.
+  swap-chain vsync on desktop platforms (macOS, Windows, and Linux/BSD; default `true`). Setting
+  `.vsync(false)` selects `PresentMode::AutoNoVsync` (resolving `Immediate`, then `Mailbox`, then
+  `Fifo` per surface capabilities): on macOS it disables `CAMetalLayer.displaySyncEnabled` while
+  `CVDisplayLink` keeps pacing submissions; on Windows and Linux it presents without waiting for
+  vblank while idle windows still draw nothing. Tearing is allowed with vsync off, so vsync stays on
+  by default. Ignored on iOS, Android, and the web.
 
 ### Compact tray-controlled windows
 
@@ -2201,8 +2214,12 @@ carries only what an input method composed (dead keys, CJK, the emoji picker, di
 macOS, add `.ime_option_as_alt_mode(OptionAsAlt::Left)` (or `Right`, `Both`, `None`; or
 `.ime_option_as_alt(true)` for `Both`) beside `.ime_cursor()` to treat only the chosen Option
 key(s) as Alt while leaving the unselected Option key free to compose layout characters (such as
-`[` or `@` on a German layout). A focused field takes the events instead (and resets Option-as-Alt
-to `OptionAsAlt::None`), and a focused secure field keeps the input method off.
+`[` or `@` on a German layout). On Wayland, add `.ime_purpose(ImePurpose::Terminal)`
+(or `Password`, `Normal`) beside `.ime_cursor()` to publish the input method content purpose
+(for example, letting KDE Plasma Keyboard keep key repeat instead of opening a hold-key accent
+overlay while IME composition stays available). A focused field takes the events instead (and
+resets Option-as-Alt to `OptionAsAlt::None` and IME purpose to `ImePurpose::Normal`), and a
+focused secure field keeps the input method off.
 Model buffers and history wipe on drop; secure edits wipe replaced allocations.
 Use `replace_text(..)` or `clear()` for programmatic replacement. Direct assignment
 to the public `text: String` field bypasses replacement wiping.
@@ -2596,7 +2613,7 @@ stays inside the window, and follows the theme's light or dark appearance.
 Call `cx.help_look(HelpLook::system(dark)...)` to style tooltips and have Rune draw them on every
 platform, macOS included (drawn tooltips stay inside the window, whereas AppKit's native tooltips
 can extend past its edge). `HelpLook` configures colours, ring, corner radius, padding, font, max
-width, shadows, gap, margin, delay, warm `skip_delay`, `on_focus`, fade, keycaps (`El::help_keys`),
+width, shadows, gap, margin, delay (overridden per element by `El::help_delay`), warm `skip_delay`, `on_focus`, fade, keycaps (`El::help_keys`),
 default placement (`HelpLook::side(Side)`, overridden per element by `El::help_side` / `El::help_above`),
 and an optional pointer triangle facing the anchor (`HelpLook::arrow(size)`).
 
@@ -3583,6 +3600,20 @@ and its goldens are unchanged. `examples/lab` uses it to composite `rune-light` 
   logging. On macOS, engines that need render bundles, indirect draws, occlusion queries, or
   other wgpu features beyond Rune's native Metal subset should opt into
   `App::gpu_backend(GpuBackend::Wgpu)` and `prewarm_gpu_on(GpuBackend::Wgpu)`.
+- **Uploading and building from worker threads.** `Frame::gpu_handle()` returns a `GpuHandle`
+  (`Clone`, `Send + Sync`) that lends the frame's device and queue to any thread:
+  `handle.with(|device, queue| ..)` uploads buffers and atlases and builds pipelines ahead of the
+  frame, and returns `None` once `handle.is_lost()`: the device was lost or Rune let it go. A
+  handle holds the device weakly, so it never keeps a lost device alive; drop what was made on it
+  when it's lost, and take a new handle when `Frame::device_key()` changes (`handle.key()` is the
+  key of the frames it draws in).
+- **Pipeline caches.** Rune's native Metal device has `Features::PIPELINE_CACHE`:
+  `device.create_pipeline_cache` with the bytes an earlier `PipelineCache::get_data` returned, passed
+  as a pipeline descriptor's `cache`, makes the pipelines it holds without compiling them for the
+  GPU (vello's: about 7 ms instead of 0.3 to 2 s cold). Data from another GPU, macOS build or format
+  starts an empty cache and compiles as usual; it never fails. Loading and `get_data` go through a
+  temporary file, so make and save caches off the frame (a `GpuHandle` worker). wgpu's Metal
+  backend has no pipeline cache: check the feature and pass `None` there.
 - **Terminal GPU loss policy (`GpuLossPolicy::Terminal`).** Apps embedding a renderer with
   device-bound resources that cannot silently migrate to a replacement device can opt in via
   `App::gpu_loss_policy(GpuLossPolicy::Terminal)` or `WindowSpec::gpu_loss_policy`. The first GPU

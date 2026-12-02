@@ -30,10 +30,7 @@ impl El {
 
     /// [`El::pill`] for several ranges.
     pub fn pills(mut self, pills: impl IntoIterator<Item = (Range<usize>, PillStyle)>) -> Self {
-        if self.cold.input.is_some() {
-            return self;
-        }
-        let Some(t) = &mut self.text else { return self };
+        let Some(t) = self.static_text_mut() else { return self };
         for (r, st) in pills {
             let ok = r.start < r.end && t.content.is_char_boundary(r.start) && t.content.is_char_boundary(r.end) && r.end <= t.content.len();
             let (start, end) = (r.start as u32, r.end as u32);
@@ -78,10 +75,7 @@ impl El {
     /// # ;
     /// ```
     pub fn pill_with_image(mut self, range: Range<usize>, style: PillStyle, image: crate::Pixels) -> Self {
-        if self.cold.input.is_some() {
-            return self;
-        }
-        let Some(t) = &mut self.text else { return self };
+        let Some(t) = self.static_text_mut() else { return self };
         let ok = range.start < range.end
             && t.content.is_char_boundary(range.start)
             && t.content.is_char_boundary(range.end)
@@ -127,10 +121,7 @@ impl El {
     /// # ;
     /// ```
     pub fn inline_icon(mut self, at: usize, icon: InlineIcon) -> Self {
-        if self.cold.input.is_some() {
-            return self;
-        }
-        let Some(t) = &mut self.text else { return self };
+        let Some(t) = self.static_text_mut() else { return self };
         if at >= t.content.len() || !t.content.is_char_boundary(at) {
             return self;
         }
@@ -162,10 +153,7 @@ impl El {
     /// # ;
     /// ```
     pub fn inline_image(mut self, range: Range<usize>, image: InlineImage) -> Self {
-        if self.cold.input.is_some() {
-            return self;
-        }
-        let Some(t) = &mut self.text else { return self };
+        let Some(t) = self.static_text_mut() else { return self };
         let c = &t.content;
         let ok = range.start < range.end
             && range.end <= c.len()
@@ -183,7 +171,7 @@ impl El {
         self
     }
 
-    /// Draws an [`InlineImage`](crate::InlineImage) in place of a [`Mark::Pill`](crate::Mark::Pill)'s
+    /// Draws an [`InlineImage`] in place of a [`Mark::Pill`](crate::Mark::Pill)'s
     /// label inside a [`text_input`](crate::text_input), by the pill's id (`None`: draw the pill
     /// as a regular chip).
     ///
@@ -276,6 +264,52 @@ impl El {
             t.cold.inline_anchors.push(anchor);
         }
         t.shape = None;
+        self
+    }
+
+    /// Places `child` (such as a chat timestamp or read receipt) at the trailing edge of this
+    /// text element's last line when it fits alongside the line's text with at least `gap` points
+    /// between them, or on a new line directly below the text aligned to the trailing edge when it
+    /// does not fit or when the last line is right-to-left.
+    ///
+    /// Measured and placed in the single layout pass with zero extra text shaping, so the element's
+    /// height is exact on frame 1 (growing only when `child` is taller than the last line or moves
+    /// to its own line below). `child` keeps full painting, hit testing, keyboard focus, and
+    /// accessibility; selection and copy over the paragraph do not include it. Calling this again
+    /// replaces the previous trailing element. On a [`text_input`](crate::text_input) or non-text
+    /// element, this is a no-op.
+    ///
+    /// ```
+    /// # use rune::{TextStyle, text};
+    /// let meta = TextStyle::new(11.0, 400.0).lh(14.0);
+    /// let _msg = text("See you at noon!")
+    ///     .w(240.0)
+    ///     .wrap()
+    ///     .trailing_on_last_line(8.0, text("12:34").font(meta));
+    /// ```
+    pub fn trailing_on_last_line(mut self, gap: f32, child: El) -> Self {
+        if self.cold.input.is_some() {
+            return self;
+        }
+        let memo_len = self.memo_children().map_or(0, |m| m.children.len());
+        let has_memo = self.memo.is_some();
+        let Some(t) = self.text.as_mut() else { return self };
+        let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
+        if child.flags.has(crate::el::ElFlags::HAS_VIRTUAL) {
+            self.flags.set(crate::el::ElFlags::HAS_VIRTUAL, true);
+        }
+        if let Some(prev) = t.cold.trailing_last_line
+            && !has_memo
+            && (prev.child as usize) < self.children.len()
+        {
+            self.children[prev.child as usize] = child;
+            t.cold.trailing_last_line = Some(crate::el::TrailingLastLine { gap, child: prev.child });
+        } else {
+            self.flags.set(crate::el::ElFlags::MEMO_EXTENDED, has_memo);
+            let ord = memo_len + self.children.len();
+            self.children.push(child);
+            t.cold.trailing_last_line = Some(crate::el::TrailingLastLine { gap, child: ord as u32 });
+        }
         self
     }
 }

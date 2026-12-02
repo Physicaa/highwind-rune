@@ -3,12 +3,14 @@
 
 use std::sync::atomic::Ordering;
 
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 use winit::dpi::PhysicalPosition;
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::ModifiersState;
 use winit::window::WindowLevel;
 
 use super::{Host, WindowApp};
+use crate::window::DriverBridge;
 use crate::app::{Activation, WindowRequest};
 use crate::el::Shell;
 use crate::window::chrome::{self, sync_chrome_core};
@@ -74,11 +76,12 @@ pub(in crate::window) fn quit_request_core(
     clipboard: &mut crate::clipboard::Client,
     finished: bool,
     exiting: bool,
+    reason: crate::QuitReason,
 ) -> Option<crate::QuitResponse> {
     if finished || exiting {
         return None;
     }
-    let response = app.run_on_quit_request()?;
+    let response = app.run_on_quit_request(reason)?;
     clipboard.flush_core(app.rt_mut());
     Some(response)
 }
@@ -129,6 +132,8 @@ impl Host {
     pub(in crate::window) fn set_position(&mut self, event_loop: &ActiveEventLoop, position: (i32, i32)) {
         self.placement = None;
         self.logical_position = None;
+        self.centered = false;
+        self.app.rt_mut().host.fit.set_center_on_first_fit(false);
         self.options.position = Some(position);
         self.reopen.clear_position();
         if !is_wayland(event_loop) && let Some(w) = &self.win {
@@ -157,6 +162,8 @@ impl Host {
     pub(in crate::window) fn set_logical_position(&mut self, event_loop: &ActiveEventLoop, position: (f64, f64)) {
         self.placement = None;
         self.options.position = None;
+        self.centered = false;
+        self.app.rt_mut().host.fit.set_center_on_first_fit(false);
         self.logical_position = Some(position);
         self.reopen.clear_position();
         if !is_wayland(event_loop) && let Some(w) = &self.win {
@@ -202,6 +209,7 @@ impl Host {
 
     pub(in crate::window) fn set_resize_anchor(&mut self, anchor: crate::ResizeAnchor) {
         self.resize_anchor = anchor;
+        self.app.rt_mut().host.set_resize_anchor(anchor);
         #[cfg(target_os = "macos")]
         if let Some(surface) = self.win.as_ref().and_then(|w| w.surface.as_ref()) {
             crate::platform::macos::set_contents_gravity(surface, anchor);
@@ -355,6 +363,18 @@ impl Host {
         }
     }
 
+    /// Begins programmatic quit (`Windows::exiting` carries out its effects), cancels any open
+    /// pop-up or file dialog (a tracking menu holds the event loop until it ends), and exits the
+    /// event loop unless suppressed.
+    pub(in crate::window::host) fn quit_from(&mut self, event_loop: &ActiveEventLoop, after: crate::quit::After) {
+        let suppress = crate::quit::start_programmatic_quit(after);
+        self.app.popup_cancel(&mut self.popup);
+        self.app.file_dialog_cancel(&mut self.file_dialog);
+        if !suppress {
+            event_loop.exit();
+        }
+    }
+
     /// Applies everything other threads asked for since the last wake-up. A `wake` polls a
     /// hidden window first, so a reveal in the same turn sees what `poll` changed.
     pub(in crate::window) fn drain(&mut self, event_loop: &ActiveEventLoop, wake: bool) {
@@ -377,15 +397,7 @@ impl Host {
         // The next frame polls for the wake.
         if wake && !quiet { self.app.rt_mut().cancel_timer_frame(); }
         if let Some(after) = requests.quit {
-            // Quitting from now on: a close later in this turn closes for the quit.
-            // `Windows::exiting` carries out its effects.
-            let _ = crate::quit::send(crate::quit::Event::Start { ending: false, after });
-            // A tracking menu holds the event loop until it ends.
-            self.app.popup_cancel(&mut self.popup);
-            self.app.file_dialog_cancel(&mut self.file_dialog);
-            if !crate::quit::programmatic_quit() {
-                event_loop.exit();
-            }
+            self.quit_from(event_loop, after);
             return;
         }
         #[cfg(target_os = "macos")]
@@ -505,6 +517,8 @@ impl Host {
     /// Carries out what a handler or update asked with `Tx::close_window` / `Tx::quit`, then
     /// opens the pop-up menu it asked for, if the window is still there to open it over.
     pub(in crate::window) fn shell(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.flush_deferred_open_urls(Some(event_loop));
         self.apply_tx_macos_document();
         self.show_title();
         self.apply_tx_color_scheme();
@@ -512,7 +526,15 @@ impl Host {
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();
 
-        if !self.gpu_loss_failed() { self.apply_tx_window_backdrop(); }
+        if !self.gpu_loss_failed() {
+            self.apply_tx_window_backdrop();
+            if self.life.shown() && let Some(w) = &mut self.win {
+                let focused = w.window.has_focus();
+                let rt = self.app.rt_mut();
+                w.apply_pointer_lock_core(rt, focused);
+                w.apply_cursor_core(rt, focused);
+            }
+        }
         if self.app.rt_mut().take_toggle_maximized() && let Some(w) = self.shown_win() {
             w.toggle_maximized();
             #[cfg(target_os = "windows")]
@@ -542,14 +564,7 @@ impl Host {
         }
         for _ in 0..8 {
             match take_shell_action(self.app.rt_mut()) {
-                ShellCloseAction::Quit(after) => {
-                    let _ = crate::quit::send(crate::quit::Event::Start { ending: false, after });
-                    self.app.popup_cancel(&mut self.popup);
-                    self.app.file_dialog_cancel(&mut self.file_dialog);
-                    if !crate::quit::programmatic_quit() {
-                        event_loop.exit();
-                    }
-                }
+                ShellCloseAction::Quit(after) => self.quit_from(event_loop, after),
                 ShellCloseAction::ProgrammaticClose => self.close(event_loop),
                 ShellCloseAction::UserCloseRequest => self.close_requested(event_loop),
                 ShellCloseAction::Minimize => self.minimize(),
@@ -663,7 +678,7 @@ impl Host {
                 .map(|p| self.pacing_config.apply(p));
         }
         if was {
-            self.app.rt_mut().settle_all();
+            self.app.rt_mut().settle_reveal();
             l.request_redraw();
             self.reset_frame_hold();
         } else if self.app.rt().stale() {
@@ -683,6 +698,16 @@ impl Host {
         }
     }
 
+    /// Runs a due non-blocking retry of what a give-back left in flight; once it retires on a
+    /// rested window, the staging chunks it held are trimmed too.
+    pub(in crate::window) fn retire_due(&mut self, now: crate::time::Instant) {
+        if self.retire.poll_due(now) && self.rest == crate::window::Rest::Rested
+            && let Some((_, renderer)) = &mut self.gpu
+        {
+            renderer.trim_uploads();
+        }
+    }
+
     fn give_back(&mut self, all: bool) {
         if all && !self.launcher() {
             self.app.rt_mut().drop_images();
@@ -690,22 +715,9 @@ impl Host {
         self.app.rt_mut().rest();
         self.app.run_on_rest();
         if let Some((gpu, renderer)) = &mut self.gpu {
-            // Poll once (non-blocking) at idle rest on macOS (retiring completed Metal command
-            // buffers, drawables, and `Keep` texture/buffer references at zero GPU-wait cost) or
-            // when recyclable oversized chunks are in flight; ordinary Windows/Linux windows skip
-            // polling to avoid the 4-9 ms Iris Xe post-poll penalty.
-            if !all && crate::window::rest::should_poll_on_idle_rest(cfg!(target_os = "macos"), renderer.has_oversized_uploads_in_flight()) {
-                rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
-            }
-            let rt = self.app.rt_mut();
-            renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
-            // Out of sight, what the last frame used goes too, and the staging chunks: an empty
-            // submission and a wait land those frees now.
-            if all {
-                gpu.queue.submit(std::iter::empty());
-                rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
-                renderer.trim_uploads();
-            }
+            // Out of sight, what the last frame used goes too, and the staging chunks, without
+            // waiting on the GPU: work still in flight retires on a later turn (`retire_due`).
+            self.retire.give_back(gpu, renderer, self.app.rt_mut(), all, crate::time::now());
         }
         crate::window::rest::maybe_trim_heap();
     }

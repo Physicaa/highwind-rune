@@ -342,6 +342,49 @@ fn ime_anchor_respects_panel_window_focus_find_field_and_split_focus_gates() {
 }
 
 #[test]
+fn terminal_ime_advertises_the_terminal_purpose_and_text_fields_keep_normal() {
+    let (mut ws, _host_rx) = tabbed_workspace("single");
+    let (sender, _sent) = flume::unbounded();
+    let mut terminal = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+        cols: 40,
+        rows: 10,
+        ..Default::default()
+    })
+    .unwrap();
+    terminal.vt_write(b"prompt");
+    attach_terminal(&mut ws, "block:a", &sender, &terminal);
+
+    let mut rt = ime_runtime(ws);
+    let anchor = rt.ime_area.expect("terminal IME area enabled");
+    assert_eq!(rt.ime_purpose(), rune::ImePurpose::Terminal);
+
+    // The find bar's field owns IME while focused, with the ordinary purpose.
+    ctrl_shift(&mut rt, 'f');
+    assert!(rt.ime_area.is_some_and(|area| area != anchor));
+    assert_eq!(rt.ime_purpose(), rune::ImePurpose::Normal);
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.ime_area, Some(anchor));
+    assert_eq!(rt.ime_purpose(), rune::ImePurpose::Terminal);
+
+    // So does Settings search, where a held key may open an accent picker.
+    rt.update(|s, tx| s.perform(Intent::Settings, tx));
+    rt.frame(1. / 60.);
+    click(&mut rt, "settings-search");
+    assert!(focused(&rt).is_some_and(|path| path.contains("settings-search")));
+    assert!(rt.ime_area.is_some_and(|area| area != anchor));
+    assert_eq!(rt.ime_purpose(), rune::ImePurpose::Normal);
+
+    // Closing Settings gives the prompt back its terminal purpose.
+    press(&mut rt, Key::Escape);
+    if rt.state.panel.is_some() {
+        press(&mut rt, Key::Escape);
+    }
+    assert!(rt.state.panel.is_none());
+    assert_eq!(rt.ime_area, Some(anchor));
+    assert_eq!(rt.ime_purpose(), rune::ImePurpose::Terminal);
+}
+
+#[test]
 fn pointer_drag_starting_on_the_ime_anchor_cell_still_selects_text() {
     let (mut ws, _host_rx) = tabbed_workspace("single");
     let (sender, sent) = flume::unbounded();

@@ -34,6 +34,11 @@ pub use window::Shell;
 
 #[cfg(test)]
 mod cold_tests;
+
+#[cfg(test)]
+#[path = "tx/wake_tests.rs"]
+mod wake_tests;
+
 #[cfg(test)]
 mod tests;
 
@@ -55,6 +60,8 @@ pub struct Tx {
     pub(crate) physical_key: Option<crate::PhysicalKeyCode>,
     pub(crate) key_base: Option<char>,
     pub(crate) focused: Option<String>,
+    /// `Tx::text_focused`.
+    pub(crate) text_focused: bool,
     /// Full tree path of the focused element, for [`Tx::focus_within`].
     pub(crate) focused_path: Option<String>,
     /// Focused inline link id (when focus sits on a [`Link`](crate::Link)), for [`Tx::focus_within`].
@@ -113,6 +120,14 @@ pub struct Tx {
     pub(crate) window_hidden: bool,
     /// Confirmed maximized state of the host window (`Tx::window_maximized`).
     pub(crate) window_maximized: bool,
+    /// Platform-applied programmatic pointer mode (`Tx::pointer_mode`).
+    pub(crate) pointer_mode: crate::PointerMode,
+    /// Programmatic pointer mode requested during this handler or `poll` (`Tx::set_pointer_mode`).
+    /// Stored inline (not in `TxCold`) so calling `set_pointer_mode` every frame allocates nothing.
+    pub(crate) pointer_mode_set: Option<crate::PointerMode>,
+    /// Shared raw pointer input buffer when non-empty (`Tx::take_raw_pointer_motion`,
+    /// `Tx::take_raw_pointer_buttons`); `None` when empty so ordinary handlers pay zero cost.
+    pub(crate) raw_pointer: Option<Rc<std::cell::RefCell<crate::runtime::RawPointerInput>>>,
     /// `Tx::by_keys`.
     pub(crate) by_keys: bool,
     /// The text selection as the event arrived (`Tx::text_selection`).
@@ -284,7 +299,7 @@ impl Tx {
     /// `update`—while the window or overlay is idle (not mid-animation). The hold releases
     /// immediately and requests a redraw on any non-quiet off-thread wake
     /// ([`AppHandle::wake`](crate::AppHandle::wake),
-    /// [`OverlayHandle::wake`](crate::OverlayHandle::wake), `update`, or [`Live`](crate::Live)
+    /// [`OverlayHandle::update`](crate::OverlayHandle::update), `update`, or [`Live`](crate::Live)
     /// change), new user input that does not itself re-arm a hold, a resize, scale-factor, focus,
     /// or occlusion change, or when `max` elapses on the host clock.
     ///
@@ -329,15 +344,26 @@ impl Tx {
         if self.scale.is_finite() && self.scale > 0.0 { self.scale } else { 1.0 }
     }
 
+    /// The wait from `clock` to `due`, for a deadline a handler asked for: `None` when `due` is
+    /// infinite or NaN (it never wakes), and a year for a finite deadline past `Duration`'s
+    /// range, so a computed deadline can't panic in the app's handler.
+    pub(crate) fn wake_delay(due: f64, clock: f64) -> Option<std::time::Duration> {
+        if !due.is_finite() { return None; }
+        Some(std::time::Duration::try_from_secs_f64((due - clock).max(0.0)).unwrap_or(std::time::Duration::from_secs(31_536_000)))
+    }
+
     /// Wake the app's poll hook once the clock reaches `due` (seconds on [`Tx::clock`]), as
     /// [`Tx::wake_after`] does for the time left; a deadline already past wakes the next
-    /// frame. A timed state stores its deadline and asks for it here, and its poll checks
-    /// `clock >= due` to fire the timer as an event.
+    /// frame, and an infinite or NaN one never wakes. A timed state stores its deadline and
+    /// asks for it here, and its poll checks `clock >= due` to fire the timer as an event.
     #[cfg_attr(feature = "frame-profile", track_caller)]
     pub fn wake_at(&mut self, due: f64) {
+        // A deadline no clock can reach (infinite or NaN) never wakes, and one past `Duration`'s
+        // range waits a year, rather than panicking in the app's handler.
+        let Some(wake) = Tx::wake_delay(due, self.clock) else { return };
         #[cfg(feature = "frame-profile")]
-        crate::frame::live_log::waker(std::panic::Location::caller(), std::time::Duration::from_secs_f64((due - self.clock).max(0.0)));
-        self.wakes.push(std::time::Duration::from_secs_f64((due - self.clock).max(0.0)));
+        crate::frame::live_log::waker(std::panic::Location::caller(), wake);
+        self.wakes.push(wake);
     }
 
     /// This handler changed only [`Live`](crate::Live) values (a canvas camera's

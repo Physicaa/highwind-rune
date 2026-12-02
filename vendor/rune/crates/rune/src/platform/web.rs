@@ -153,11 +153,12 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     let shared = app.shared.clone();
+    let app_woken = crate::window::WakeGate::new();
     let wake = proxy.clone();
-    shared.connect(Arc::new(move || { wake.send_event(Wake::App).ok(); }));
+    shared.connect(app_woken.waker(move || wake.send_event(Wake::App).is_ok()));
     page::occupy(quitting(&shared), app.same_tab_router.take());
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
-    event_loop.spawn_app(Browser { app: Some(app), shared, proxy, resize_redraw, window: None, embedded: false, document: false, owns_canvas: true,
+    event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, owns_canvas: true,
         borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), warmed: Rc::default(), running: Rc::default(),
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
         on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
@@ -176,6 +177,7 @@ fn warn_native_window(requests: &crate::app::WindowRequests) {
 struct Browser {
     app: Option<PendingApp>,
     shared: Arc<SharedCore>,
+    app_woken: crate::window::WakeGate,
     proxy: EventLoopProxy<Wake>,
     resize_redraw: frame::ResizeRedraw,
     window: Option<Arc<Window>>,
@@ -183,6 +185,8 @@ struct Browser {
     embedded: bool,
     /// The app is the page (`App::web_document`): the browser scrolls it.
     document: bool,
+    /// `WindowOptions::transparent`: transparent canvas composited over the page.
+    transparent: bool,
     /// Rune made the canvas (no `App::canvas_id`), so it removes it when the app ends.
     owns_canvas: bool,
     borrowed: page::Borrowed,
@@ -374,7 +378,7 @@ impl Browser {
         let mut size = winit::dpi::PhysicalSize::new(fixed.0, fixed.1);
         let dark = web_sys::window().and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten()).is_some_and(|q| q.matches());
         let proxy = self.proxy.clone();
-        let wake: crate::Waker = Arc::new(move || { proxy.send_event(Wake::App).ok(); });
+        let wake = self.app_woken.waker(move || proxy.send_event(Wake::App).is_ok());
         let live_proxy = self.proxy.clone();
         let live_wake: crate::Waker = Arc::new(move || { live_proxy.send_event(Wake::Live).ok(); });
         let app::StartedWebApp { mut app, menus, shortcuts, fonts: spec_fonts, observability } = pending.start(
@@ -421,9 +425,10 @@ impl Browser {
         let mut started_webgl = false;
         let draw = match gpu {
             Some(ready) => {
-                match gpu::gpu_side(ready, physical, app.rt_mut(), self.gpu_loss_policy, self.lost.clone(), self.proxy.clone()) {
+                match gpu::gpu_side(ready, physical, app.rt_mut(), self.transparent, self.gpu_loss_policy, self.lost.clone(), self.proxy.clone()) {
                     Ok(side) => {
                         started_webgl = side.backend == wgpu::Backend::Gl;
+                        app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
                         Draw::Gpu(side)
                     }
                     Err(e) => {
@@ -443,13 +448,14 @@ impl Browser {
             None if terminal_init_error.is_some() => Draw::TerminalFailed,
             None => {
                 let Some(canvas) = window.canvas() else { return };
-                let Some(cpu) = cpu_canvas::CpuCanvas::under(&canvas) else {
+                let Some(cpu) = cpu_canvas::CpuCanvas::under(&canvas, self.transparent) else {
                     error("This page couldn't make a canvas to draw in.", Some(&canvas), self.embedded, self.document);
                     self.end(event_loop);
                     return;
                 };
                 // The first frame's glyphs queue fills for the CPU painter.
                 crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
+                app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
                 Draw::Cpu { cpu, reason: web_math::draw_mode::CpuReason::for_start(self.start) }
             }
         };
@@ -479,6 +485,7 @@ impl ApplicationHandler<Wake> for Browser {
         let app = self.app.as_ref().expect("app before canvas");
         self.document = app.document;
         self.embedded = app.embedded;
+        self.transparent = app.transparent;
         self.gpu_loss_policy = app.gpu_loss_policy;
         let existing = match &app.canvas_id {
             Some(id) => {
@@ -581,6 +588,9 @@ impl ApplicationHandler<Wake> for Browser {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Wake) {
+        if matches!(event, Wake::App) {
+            self.app_woken.clear();
+        }
         if self.shared.quitting.load(Ordering::Acquire) { self.end(event_loop); return; }
         if self.lost_device(event_loop) || self.failed_shader(event_loop) { return; }
         if self.terminal.failed() {

@@ -182,9 +182,15 @@ pub(crate) fn cancel(window: &winit::window::Window) {
     }
 }
 
-/// Wayland's and X11's input methods end the composition when winit turns them off, as the
-/// web's text field does when it blurs.
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+/// Linux (Wayland and X11): winit ends the input method when turned off; also reset XKB
+/// dead-key compose state so a pending dead key never carries across focus changes or blur.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) fn cancel(window: &winit::window::Window) {
+    window.reset_dead_keys();
+}
+
+/// Other non-Windows/macOS targets (iOS, Android, web) end composition when focus leaves.
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
 pub(crate) fn cancel(_window: &winit::window::Window) {}
 
 /// Whether a Windows primary language ID (`PRIMARYLANGID(LOWORD(hkl))`) belongs to a
@@ -261,7 +267,7 @@ pub(crate) fn confirm_reconvert_range(
     comp_str_offset_bytes: u32,
     comp_str_len_units: u32,
 ) -> Option<std::ops::Range<usize>> {
-    if comp_str_offset_bytes % 2 != 0 {
+    if !comp_str_offset_bytes.is_multiple_of(2) {
         return None;
     }
     let from_u16 = (comp_str_offset_bytes / 2) as usize;
@@ -290,12 +296,12 @@ pub(crate) fn parse_windows_clauses(
     is_target_attr: impl Fn(u8) -> bool,
 ) -> Option<(String, Vec<crate::edit::Clause>)> {
     let units: Vec<u16> = comp_utf16le
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .collect();
     let text = String::from_utf16(&units).ok()?;
     let bounds: Vec<usize> = clause_u32le
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
         .collect();
     let clauses = bounds

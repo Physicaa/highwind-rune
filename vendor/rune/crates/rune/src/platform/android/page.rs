@@ -99,10 +99,12 @@ impl PageEntry {
         } = spec;
         let handle = handle.unwrap_or_else(|| WindowHandle::new(&key));
         let start_visible = app.open && options.visible;
+        let transparent = options.transparent;
         let keep_running = app.keep_running || secondary;
         let color_scheme = app.color_scheme;
         let compositor = app.compositor.take();
         let on_window = app.on_window.take();
+        let on_window_released = app.on_window_released.take();
         let on_ready = app.on_ready.take();
         let on_close_request = app.on_close_request;
         let on_close = app.on_close;
@@ -111,12 +113,14 @@ impl PageEntry {
             key,
             keep_running,
             start_visible,
+            transparent,
             color_scheme,
             handle,
             shared,
             compositor,
             on_created,
             on_window,
+            on_window_released,
             on_ready,
             on_close_request,
             on_close,
@@ -153,6 +157,7 @@ pub(super) trait AndroidPage {
     fn key(&self) -> &str;
     fn keep_running(&self) -> bool;
     fn start_visible(&self) -> bool;
+    fn transparent(&self) -> bool;
     fn handle(&self) -> &WindowHandle;
     fn connect_shared(&mut self, wake: Waker);
     fn ensure_runtime(&mut self, env: StackEnv, wake: &Waker);
@@ -168,6 +173,7 @@ pub(super) trait AndroidPage {
     fn dispatch_escape(&mut self, env: StackEnv, wake: &Waker) -> bool;
     fn run_on_close_request(&mut self, env: StackEnv, wake: &Waker) -> Option<CloseResponse>;
     fn run_on_close(&mut self, env: StackEnv, wake: &Waker);
+    #[allow(clippy::too_many_arguments)]
     fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64, env: StackEnv, wake: &Waker);
     #[cfg(target_os = "android")]
     fn take_haptics(&mut self) -> Vec<Haptic>;
@@ -244,12 +250,14 @@ struct TypedPage<S: 'static> {
     key: String,
     keep_running: bool,
     start_visible: bool,
+    transparent: bool,
     color_scheme: ColorScheme,
     handle: WindowHandle,
     shared: Arc<Shared<S>>,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_created: Option<Box<dyn FnOnce(WindowHandle)>>,
     on_window: Option<crate::app::OnWindow>,
+    on_window_released: Option<crate::app::OnWindow>,
     on_ready: Option<crate::app::OnWindow>,
     on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     on_close: Option<fn(&mut S, &mut Tx)>,
@@ -270,7 +278,22 @@ struct TypedPage<S: 'static> {
     announced: bool,
 }
 
+impl<S: 'static> Drop for TypedPage<S> {
+    fn drop(&mut self) {
+        self.notify_released();
+    }
+}
+
 impl<S: 'static> TypedPage<S> {
+    fn notify_released(&mut self) {
+        if self.announced {
+            self.announced = false;
+            if let Some(on_released) = self.on_window_released.as_mut() {
+                on_released(&self.handle);
+            }
+        }
+    }
+
     fn notify_ready_after_draw(&mut self) {
         if !self.ready_notified {
             self.ready_notified = true;
@@ -293,6 +316,10 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
 
     fn start_visible(&self) -> bool {
         self.start_visible
+    }
+
+    fn transparent(&self) -> bool {
+        self.transparent
     }
 
     fn handle(&self) -> &WindowHandle {
@@ -321,6 +348,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
             wake.clone(),
             Some(pending.runtime_config),
         );
+        rt.core_mut().transparent = self.transparent;
         rt.set_touch_controls(true);
         rt.set_os_drag(false);
         rt.set_pointer_lock_supported(false);
@@ -417,8 +445,8 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     }
 
     fn mark_closed(&mut self) {
+        self.notify_released();
         self.ready_notified = false;
-        self.announced = false;
         self.handle.set_ready(false);
         self.handle.set_non_winit_scale(None);
         self.shared.set_visible(false);
@@ -697,6 +725,8 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         let Some(rt) = &mut self.rt else {
             return Ok(EmbedFrame::default());
         };
+        let effective_transparent = surface.sync_transparent(self.transparent, rt.core().srgb_blend());
+        rt.core_mut().transparent = effective_transparent;
         let clock = self.clock.get_or_insert_with(|| FrameClock::new(crate::time::now()));
         let generation = surface.generation();
         if self.renderer.is_none() {

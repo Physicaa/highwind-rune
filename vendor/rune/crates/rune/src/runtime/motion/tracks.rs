@@ -269,8 +269,13 @@ impl MotionState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn reveals_is_empty(&self) -> bool {
+        self.reveals.is_empty()
+    }
+
+    #[inline]
     pub(in crate::runtime) fn reveal_fading(&self, id: NodeId) -> bool {
-        self.reveals.get(&id).is_some_and(RevealPhase::fading)
+        !self.reveals.is_empty() && self.reveals.get(&id).is_some_and(RevealPhase::fading)
     }
 
     #[inline]
@@ -551,7 +556,7 @@ impl MotionState {
             self.stacks.retain(|id, stack| {
                 let keep = node_index.contains_key(id) || scene.contains(*id);
                 if !keep {
-                    for row in stack.order.iter().filter(|row| !node_index.contains_key(*row)) { grows.remove(row); }
+                    for row in stack.order.iter().filter(|row| !node_index.contains_key(row)) { grows.remove(row); }
                 }
                 keep
             });
@@ -776,8 +781,7 @@ impl RuntimeCore {
             }
             let held = !self.scroll.requests.is_empty() && {
                 let path = &self.tree.nodes[i].path;
-                self.scroll.requests.owns(path)
-                    && self.scroll_stack(i).and_then(|c| self.motion.stacks.get(&self.tree.nodes[c].id)).is_some_and(|s| s.growing)
+                self.scroll.requests.owns(path) && self.viewport_growing(i)
             };
             let laid = if axes.y() { self.ease_to_shrunk_end(i, overflow) } else { None };
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
@@ -814,7 +818,7 @@ impl RuntimeCore {
                     // An end that shrank under the ease takes its target with it; one that grew does
                     // too when the wheel was sent to the end of a viewport that follows its bottom
                     // (a reply streaming in), so it lands there and pins.
-                    if curve.target() > st.max || (sp.stick_bottom && curve.to_end() && curve.target() < st.max) { curve.retarget(st.max, scale); }
+                    if curve.target() > st.max || (sp.stick_bottom && curve.ends_at_end() && curve.target() < st.max) { curve.retarget(st.max, scale); }
                     if land_wheels { curve.advance(f64::INFINITY, false) } else { curve.advance(f64::from(dt), catch_up) }
                     // On whole device pixels, as Chromium's scroll offsets are: everything inside
                     // moves by the same whole pixels each frame and draws as it did, rather than
@@ -826,7 +830,7 @@ impl RuntimeCore {
                     if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Direct); }
                     // An ease sent to a following viewport's end pins the frame it gets there, though
                     // the end growing under it restarts its segment every frame a reply grows.
-                    let pins = sp.stick_bottom && curve.to_end() && st.offset == st.max;
+                    let pins = sp.stick_bottom && curve.ends_at_end() && st.offset == st.max;
                     if curve.done() || pins { st.land(sp.stick_bottom) } else { st.mode = st.mode.to_wheel(curve); moving = true; }
                 }
                 ScrollMode::Pinned(_) | ScrollMode::Rest(_) => {}

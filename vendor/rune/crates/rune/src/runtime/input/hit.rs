@@ -216,7 +216,7 @@ impl RuntimeCore {
     /// Node `i`'s edges as drawn this frame (points, x0 y0 x1 y1), or its layout box before
     /// it draws.
     pub(in crate::runtime) fn drawn_edges(&self, i: usize) -> [f32; 4] {
-        self.paint.drawn.get(i).map_or(self.tree.nodes[i].target, |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]])
+        self.paint.drawn.get(i).map_or_else(|| self.target_box_in_window(i), |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]])
     }
 
     /// Window point (x, y) as node `i`'s handlers see it.
@@ -239,7 +239,7 @@ impl RuntimeCore {
     /// `El::scale` and `El::rotate`. From its layout box before it draws.
     pub(crate) fn to_local(&self, i: usize, x: f32, y: f32) -> [f32; 2] {
         let Some(d) = self.paint.drawn.get(i) else {
-            let t = self.tree.nodes[i].target;
+            let t = self.target_box_in_window(i);
             return [x - t[0], y - t[1]];
         };
         let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
@@ -343,8 +343,9 @@ impl RuntimeCore {
         }
     }
 
+    #[inline]
     pub(crate) fn is_exiting(&self, id: NodeId) -> bool {
-        matches!(self.scene.phase(id), Some(PresencePhase::Exiting { .. }))
+        !self.scene.exiting().is_empty() && matches!(self.scene.phase(id), Some(PresencePhase::Exiting { .. }))
     }
 
     /// The single reachable editor in a textbox. Only resolve descendants on presses;
@@ -362,21 +363,25 @@ impl RuntimeCore {
     }
 
     /// The topmost live, allowed element in `hits` under (x, y), in paint order.
+    #[inline]
     pub(in crate::runtime) fn top_hit(&self, x: f32, y: f32) -> Option<usize> {
-        self.hit.find_hit(|id, r| {
-            if !self.hit_contains(id, r, x, y) { return None; }
-            let i = *self.tree.node_index.get(&id)?;
-            (!self.subtree_exiting(i) && self.allowed(i)).then_some(i)
-        })
+        self.top_hit_where(x, y, |_| true)
     }
 
     /// [`Self::top_hit`] for hover: a layer that hover passes through (`El::hover_passes_below`)
     /// doesn't count, so what lies under it hovers as with no layer there.
+    #[inline]
     pub(in crate::runtime) fn top_hover_hit(&self, x: f32, y: f32) -> Option<usize> {
+        self.top_hit_where(x, y, |i| !self.tree.nodes[i].focus.hover_below)
+    }
+
+    /// [`Self::top_hit`] taking only elements `accept` allows.
+    #[inline]
+    fn top_hit_where(&self, x: f32, y: f32, accept: impl Fn(usize) -> bool) -> Option<usize> {
         self.hit.find_hit(|id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
-            (!self.subtree_exiting(i) && self.allowed(i) && !self.tree.nodes[i].focus.hover_below).then_some(i)
+            (!self.subtree_exiting(i) && self.allowed(i) && accept(i)).then_some(i)
         })
     }
 
@@ -394,6 +399,19 @@ impl RuntimeCore {
                 && (j == i || self.tree.nodes[j].above.is_some()
                     || self.tree.nodes[j].handlers.get().is_some_and(crate::el::Handlers::takes_hit)
                     || self.tree.nodes[j].focus.get().is_some_and(|f| f.enabled))
+                && self.authored_opaque(j)
+                && self.node_contains(j, x, y)
+        })
+    }
+
+    /// Whether `(x, y)` falls inside a live, allowed, authored-opaque anchored overlay painted
+    /// after `i` (covering frame 0 of an opacity entrance fade before wheel hits register).
+    pub(super) fn covered_by_overlay_above(&self, i: usize, x: f32, y: f32) -> bool {
+        (i + 1..self.tree.nodes.len()).any(|j| {
+            self.allowed(j)
+                && !self.subtree_exiting(j)
+                && !self.subtree_unmounted(j)
+                && self.tree.nodes[j].above.is_some()
                 && self.authored_opaque(j)
                 && self.node_contains(j, x, y)
         })
@@ -469,7 +487,16 @@ impl RuntimeCore {
         let mut p = n.parent;
         while let Some(a) = p {
             if self.subtree_exiting(a) || !self.allowed(a) || self.tree.nodes[a].handlers.modal.is_some() { break; }
-            if handles(&self.tree.nodes[a]) { return a; }
+            if handles(&self.tree.nodes[a]) {
+                // A `claims_drag_axis` container leaves selectable text to select under a mouse
+                // and only claims a finger past touch slop.
+                if self.tree.nodes[a].handlers.claims_drag_axis.is_some()
+                    && self.drags_with(a, crate::PointerButton::Primary)
+                {
+                    break;
+                }
+                return a;
+            }
             p = self.tree.nodes[a].parent;
         }
         i
@@ -597,11 +624,11 @@ impl RuntimeCore {
             // The cold block the test above read: a held-open tooltip costs nothing to find later.
             if self.hit.help_held.is_none() && r[2] > r[0] && r[3] > r[1] && self.tree.nodes[i].cold.get().is_some_and(|c| c.help_open) { self.hit.help_held = Some(self.tree.nodes[i].id); }
         }
-        if self.tree.nodes[i].text.as_ref().is_some_and(|t| t.cold.links.iter().any(|l| l.help.is_some())) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+        if self.tree.has_link_help && self.tree.nodes[i].text.as_ref().and_then(|t| t.cold.get()).is_some_and(|c| c.links.iter().any(|l| l.help.is_some())) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
             let c = if self.tree.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
             self.push_link_help_hits(i, rect_pt, [c[0] / s, c[1] / s, c[2] / s, c[3] / s], hits_before);
         }
-        if self.tree.nodes[i].text.as_ref().is_some_and(|t| t.cold.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some()))) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+        if self.tree.has_icon_help && self.tree.nodes[i].text.as_ref().and_then(|t| t.cold.get()).is_some_and(|c| c.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some()))) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
             let c = if self.tree.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
             self.push_icon_help_hits(i, rect_pt, [c[0] / s, c[1] / s, c[2] / s, c[3] / s], hits_before);
         }

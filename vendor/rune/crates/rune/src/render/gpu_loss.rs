@@ -39,13 +39,15 @@ pub(crate) struct GpuCallbacks {
 
 /// Host GPU handles and callback state attached to a [`Renderer`] for [`crate::compose::Frame`].
 ///
-/// Intentionally holds only `wgpu::Instance`, `wgpu::Adapter`, and [`GpuCallbacks`] — never a
-/// `wgpu::Device` or `Arc<Gpu>` — so dropping `Gpu` and `Renderer` on Windows D3D12 never pins
+/// Intentionally holds only `wgpu::Instance`, `wgpu::Adapter`, [`GpuCallbacks`] and a `Weak` lease
+/// — never a `wgpu::Device` or `Arc<Gpu>` — so dropping `Gpu` and `Renderer` on Windows D3D12 never pins
 /// a removed `ID3D12Device`.
 pub(crate) struct GpuHost {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     callbacks: GpuCallbacks,
+    /// The `Gpu`'s device and queue, weakly: `Frame::gpu_handle` lends them to workers.
+    lease: std::sync::Weak<crate::compose::Lease>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -175,7 +177,6 @@ impl GpuCallbacks {
         self.lost.load(Ordering::Acquire)
     }
 
-    #[cfg(target_arch = "wasm32")]
     pub(crate) fn lost_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.lost)
     }
@@ -276,6 +277,7 @@ impl Gpu {
         let backend = adapter.get_info().backend;
         let callbacks = GpuCallbacks::new(&device, draws_surfaces);
         let removal = rune_gpu::health::Removal::watch(&device);
+        let lease = crate::compose::Lease::new(&device, &queue);
         Gpu {
             instance,
             adapter,
@@ -285,6 +287,7 @@ impl Gpu {
             backend,
             callbacks,
             removal,
+            lease,
         }
     }
 
@@ -363,12 +366,20 @@ impl Gpu {
         }
     }
 
+    /// A handle to this GPU's device for worker threads, for the frames whose key is `key` (the
+    /// renderer drawing them).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn handle(&self, key: crate::compose::DeviceKey) -> crate::compose::GpuHandle {
+        crate::compose::GpuHandle::new(Arc::downgrade(&self.lease), self.callbacks.lost_flag(), key)
+    }
+
     /// Captures the owning instance, adapter, and shared callback state for a [`Renderer`].
     pub(crate) fn host(&self) -> GpuHost {
         GpuHost {
             instance: self.instance.clone(),
             adapter: self.adapter.clone(),
             callbacks: self.callbacks.clone(),
+            lease: Arc::downgrade(&self.lease),
         }
     }
 
@@ -398,6 +409,11 @@ impl Renderer {
         self.gpu_host.as_ref().map(|host| &host.adapter)
     }
 
+    pub(crate) fn gpu_handle(&self) -> Option<crate::compose::GpuHandle> {
+        let host = self.gpu_host.as_ref()?;
+        Some(crate::compose::GpuHandle::new(host.lease.clone(), host.callbacks.lost_flag(), self.device_key()))
+    }
+
     pub(crate) fn restore_device_callbacks(&self, device: &wgpu::Device) {
         if let Some(host) = &self.gpu_host {
             host.callbacks.restore(device);
@@ -412,6 +428,24 @@ impl Renderer {
 struct Printed {
     seen: Vec<String>,
     silenced: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn print_once(printed: &Mutex<Printed>, message: String) {
+    let line = {
+        let mut printed = printed.lock().unwrap_or_else(|e| e.into_inner());
+        if printed.silenced || printed.seen.contains(&message) {
+            None
+        } else if printed.seen.len() < PRINTED {
+            let line = format!("rune: a GPU error went uncaptured: {message}");
+            printed.seen.push(message);
+            Some(line)
+        } else {
+            printed.silenced = true;
+            Some(format!("rune: {PRINTED} distinct GPU errors went uncaptured; further uncaptured GPU errors are not shown"))
+        }
+    };
+    if let Some(line) = line { eprintln!("{line}"); }
 }
 
 /// Prints each uncaptured error once, up to `PRINTED` distinct messages, then one line saying
@@ -438,39 +472,14 @@ fn install_uncaptured_terminal(
                 format!("uncaptured GPU error: {message}"),
             );
         }
-        let line = {
-            let mut printed = printed.lock().unwrap_or_else(|e| e.into_inner());
-            if printed.silenced || printed.seen.contains(&message) {
-                None
-            } else if printed.seen.len() < PRINTED {
-                printed.seen.push(message.clone());
-                Some(format!("rune: a GPU error went uncaptured: {message}"))
-            } else {
-                printed.silenced = true;
-                Some(format!("rune: {PRINTED} distinct GPU errors went uncaptured; further uncaptured GPU errors are not shown"))
-            }
-        };
-        if let Some(line) = line { eprintln!("{line}"); }
+        print_once(&printed, message);
     }));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn log_uncaptured(device: &wgpu::Device, printed: Arc<Mutex<Printed>>) {
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-        let message = error.to_string();
-        let line = {
-            let mut printed = printed.lock().unwrap_or_else(|e| e.into_inner());
-            if printed.silenced || printed.seen.contains(&message) {
-                None
-            } else if printed.seen.len() < PRINTED {
-                printed.seen.push(message.clone());
-                Some(format!("rune: a GPU error went uncaptured: {message}"))
-            } else {
-                printed.silenced = true;
-                Some(format!("rune: {PRINTED} distinct GPU errors went uncaptured; further uncaptured GPU errors are not shown"))
-            }
-        };
-        if let Some(line) = line { eprintln!("{line}"); }
+        print_once(&printed, error.to_string());
     }));
 }
 

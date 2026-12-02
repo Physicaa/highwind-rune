@@ -25,8 +25,8 @@
 //!   again. App state the closure reads (a theme, a locale, a selection) must be part of
 //!   `version`. For a text field that's the
 //!   `TextEdit` itself, which hashes its text, selection, composition and focus.
-//! - **`Cx` reads.** `Cx::layout`, `Cx::layout_with`, `Cx::layout_size`, `Cx::window_layout`,
-//!   `Cx::window_layout_with`, `Cx::anchor_placement`, `Cx::caret`, `Cx::selection_rects` and `Cx::field_selection_rects` called inside the closure are recorded with
+//! - **`Cx` reads.** `Cx::window_size`, `Cx::layout`, `Cx::layout_with`, `Cx::layout_size`, `Cx::window_layout`,
+//!   `Cx::window_layout_with`, their subtree-scoped `*_in` forms, `Cx::anchor_placement`, `Cx::caret`, `Cx::selection_rects` and `Cx::field_selection_rects` called inside the closure are recorded with
 //!   what they returned. A reuse counts them as read
 //!   again, so the view still re-runs when they move, and builds again when one returns
 //!   something else. They needn't be in `version`.
@@ -76,14 +76,20 @@ pub(crate) use reads::read_field_selection;
 pub(crate) use reads::read_layout;
 pub(crate) use reads::read_layout_with;
 pub(crate) use reads::read_selection;
+pub(crate) use reads::read_window_size;
 pub(crate) use reads::recording;
 use reads::{Read, Seen, dedup_states, note_reads, replay_cx};
 
 pub use reads::anchor_placement;
 pub use reads::layout;
+pub use reads::layout_in;
+pub use reads::layout_in_with;
 pub use reads::layout_size;
+pub use reads::layout_size_in;
 pub use reads::layout_with;
 pub use reads::window_layout;
+pub use reads::window_layout_in;
+pub use reads::window_layout_in_with;
 pub use reads::window_layout_with;
 pub use region::region;
 pub use region::region_warnings;
@@ -250,6 +256,7 @@ pub(crate) fn enter(
     languages_gen: u64,
     srgb_blend: bool,
     chrome: [u32; 6],
+    window_size: (f32, f32),
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
@@ -270,7 +277,7 @@ pub(crate) fn enter(
         path: Vec::new(),
         nested: Vec::new(),
         reads: Vec::new(),
-        seen: Seen { caret, layout },
+        seen: Seen { caret, layout, window_size },
         replayed: Replayed::default(),
     };
     SCOPES.with_borrow_mut(|s| s.push(scope));
@@ -320,6 +327,7 @@ pub(crate) fn enter_partial(
     languages_gen: u64,
     srgb_blend: bool,
     chrome: [u32; 6],
+    window_size: (f32, f32),
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
@@ -336,7 +344,7 @@ pub(crate) fn enter_partial(
         keep_nested_rows(&mut cache, &mut nested, next);
     }
     cache.nested_scratch = nested;
-    enter(cache, env, accent, reduced_motion, reduced_transparency, languages_gen, srgb_blend, chrome, caret, layout)
+    enter(cache, env, accent, reduced_motion, reduced_transparency, languages_gen, srgb_blend, chrome, window_size, caret, layout)
 }
 
 /// Ends the view build [`enter`] began; dropped without [`Guard::finish`] (a panicking view),
@@ -420,8 +428,8 @@ pub fn as_next_build<R>(f: impl FnOnce() -> R) -> R {
 /// # }
 /// ```
 ///
-/// Anything the closure reads that can change belongs in `version`, apart from `Cx::layout`,
-/// `Cx::layout_with`, `Cx::layout_size` and `Cx::caret`, which are tracked; see the
+/// Anything the closure reads that can change belongs in `version`, apart from `Cx::window_size`,
+/// `Cx::layout`, `Cx::layout_with`, `Cx::layout_size` and `Cx::caret`, which are tracked; see the
 /// [module docs](mod@crate::memo) for handlers, live values and what else invalidates. Outside a view (a test calling a view function directly)
 /// it just builds.
 #[inline]
@@ -469,23 +477,24 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
         if let Some(e) = s.cache.entries.get_mut(name) {
             if e.pass == pass {
                 store = false;
-            } else if {
+            } else {
                 report_miss(&key, e.version == version, &e.reads, &s.seen);
-                e.version == version
+                let hit = e.version == version
                     && crate::tracked::all_hold(&e.reads.states)
-                    && e.reads.cx.iter().all(|r| s.seen.holds(r))
-            } {
-                e.pass = pass;
-                e.virtual_row = s.virtual_row;
-                replay_cx(&e.reads.cx, &mut s.replayed);
-                note_reads(&mut s.reads, &e.reads.cx, &e.reads.states);
-                if let Some(parent) = s.nested.last_mut() {
-                    parent.push(e.id.clone());
+                    && e.reads.cx.iter().all(|r| s.seen.holds(r));
+                if hit {
+                    e.pass = pass;
+                    e.virtual_row = s.virtual_row;
+                    replay_cx(&e.reads.cx, &mut s.replayed);
+                    note_reads(&mut s.reads, &e.reads.cx, &e.reads.states);
+                    if let Some(parent) = s.nested.last_mut() {
+                        parent.push(e.id.clone());
+                    }
+                    if !e.nested.is_empty() {
+                        s.cache.nested_scratch.extend(e.nested.iter().map(|id| (id.clone(), s.virtual_row)));
+                    }
+                    reused = Some(e.built.clone());
                 }
-                if !e.nested.is_empty() {
-                    s.cache.nested_scratch.extend(e.nested.iter().map(|id| (id.clone(), s.virtual_row)));
-                }
-                reused = Some(e.built.clone());
             }
         }
         if let Some(built) = reused {
@@ -566,6 +575,7 @@ fn report_miss(key: &str, same_version: bool, reads: &Reads, seen: &Seen) {
             Read::AnchorPlacement(k, _) => format!("anchor_placement {k}"),
             Read::Selection(_) => "selection".into(),
             Read::FieldSelection(k, _) => format!("field_selection {k}"),
+            Read::WindowSize(_) => "window_size".into(),
         };
         return eprintln!("rune-miss {key} {why}");
     }
@@ -574,12 +584,49 @@ fn report_miss(key: &str, same_version: bool, reads: &Reads, seen: &Seen) {
     }
 }
 
+static DIGEST_SEEDS: std::sync::LazyLock<(
+    std::collections::hash_map::RandomState,
+    std::collections::hash_map::RandomState,
+)> = std::sync::LazyLock::new(|| {
+    (std::collections::hash_map::RandomState::new(), std::collections::hash_map::RandomState::new())
+});
+
+/// Two independent 128-bit-keyed SipHash-1-3 lanes fed in a single traversal of the input.
+struct PairHasher {
+    a: std::collections::hash_map::DefaultHasher,
+    b: std::collections::hash_map::DefaultHasher,
+}
+
+impl PairHasher {
+    #[inline]
+    fn new() -> Self {
+        use std::hash::BuildHasher;
+        let (sa, sb) = &*DIGEST_SEEDS;
+        Self { a: sa.build_hasher(), b: sb.build_hasher() }
+    }
+    #[inline]
+    fn finish128(&self) -> (u64, u64) {
+        (self.a.finish(), self.b.finish())
+    }
+}
+
+impl Hasher for PairHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.a.finish()
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.a.write(bytes);
+        self.b.write(bytes);
+    }
+}
+
 #[doc(hidden)]
 pub fn digest(input: &(impl Hash + ?Sized)) -> (u64, u64) {
-    let h1 = hash_of(&input);
-    let mut h2 = std::collections::hash_map::DefaultHasher::new();
-    input.hash(&mut h2);
-    (h1, h2.finish())
+    let mut h = PairHasher::new();
+    input.hash(&mut h);
+    h.finish128()
 }
 
 /// Caches a pure-data subtree by a 128-bit [`digest`] and its occurrence ordinal in the

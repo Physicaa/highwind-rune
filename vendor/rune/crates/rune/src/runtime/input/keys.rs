@@ -20,7 +20,15 @@ impl RuntimeCore {
         let app_first = self.kbd.focus.path().is_none();
         // Return and Escape that reach a field mid-composition belong to the input method: they
         // confirm or cancel it, and submit, blur and press nothing.
-        if matches!(ev.key, crate::Key::Enter | crate::Key::Escape) && self.composing(app) { return true; }
+        let composing = self.composing(app);
+        if matches!(ev.key, crate::Key::Enter | crate::Key::Escape) && composing { return true; }
+        // The window's keymap, before anything that has focus (`App::on_key_capture`).
+        if app.has_on_key_capture() && !composing && !app.playground_typing() {
+            one.text_focused = self.focused_input().is_some() && !self.focused_input_read_only() && !self.focused_input_disabled();
+            let took = Tx::took(app.on_key_capture(ev, one), one);
+            one.text_focused = false;
+            if took { return true; }
+        }
         if self.element_key_preview(app, ev, one) { return true; }
         if self.element_key(app, ev, one) { return true; }
         one.physical_key = None;
@@ -34,6 +42,9 @@ impl RuntimeCore {
         if self.run_input_key(app, ev, one) {
             return true;
         }
+        // Escape the focused element passed on closes the topmost open surface that asks
+        // (`El::on_escape`), wherever focus is, before a field's blur or a modal's dismissal.
+        if ev.key == crate::Key::Escape && ev.mods == crate::Mods::default() && self.escape_surface(app, one) { return true; }
         one.physical_key = None;
         let read_only = self.focused_input_read_only();
         // Inside a list item or code block, Tab (and Shift+Tab in lists) edits the document by default.
@@ -191,10 +202,7 @@ impl RuntimeCore {
                             .is_rich()
                             .then(|| edit.selected_html())
                             .filter(|h| !h.is_empty());
-                        match html {
-                            Some(html) => tx.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
-                            None => tx.copy(text),
-                        }
+                        tx.copy_text_or_html(text, html);
                     }
                 }
             }
@@ -235,6 +243,7 @@ impl RuntimeCore {
         if !one.live_only && let Some(check) = before {
             self.edit.caret_follow_check = Some(check);
         }
+        self.edit.caret_blink.activity();
         true
     }
 
@@ -361,7 +370,7 @@ impl RuntimeCore {
     ) -> bool {
         if self.focused_input_disabled() { return false; }
         let Some(path) = self.kbd.focus.owned() else { return false };
-        let Some((access, submit, change, selection_change, animate_layout, single_line, secure, revealed_override, line_home_end_override)) =
+        let Some((access, submit, change, selection_change, animate_layout, single_line, max_len, secure, revealed_override, line_home_end_override)) =
             self.focused_input().map(|i| (
                 i.access.clone(),
                 i.submit.clone(),
@@ -369,6 +378,7 @@ impl RuntimeCore {
                 i.selection_change.clone(),
                 i.animate_layout,
                 i.single_line,
+                i.max_len,
                 i.edit.is_secure(),
                 i.revealed_override,
                 i.line_home_end_override,
@@ -381,6 +391,7 @@ impl RuntimeCore {
         {
             let edit = access(app.states());
             edit.set_single_line(single_line);
+            edit.set_max_len(max_len);
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
             if let Some(line_home_end) = line_home_end_override { edit.set_line_home_end(line_home_end); }
@@ -396,6 +407,7 @@ impl RuntimeCore {
         // Typing is the user's own hand: no animation.
         tx.commit = tx.commit.snap(!animate_layout);
         self.edit.caret_follow = true;
+        self.edit.caret_blink.activity();
         if let Some(change) = change
             && before.as_ref().map(|s| s.as_str()) != Some(access(app.states()).text.as_str())
         {

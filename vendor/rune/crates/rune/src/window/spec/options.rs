@@ -8,6 +8,14 @@ pub(crate) const DEFAULT_MIN_SIZE: (f32, f32) = (420.0, 400.0);
 
 #[derive(Clone, Debug)]
 pub struct WindowOptions {
+    /// Allow the window, Android `RuneView` surface, or web canvas to composite translucent pixels
+    /// over what sits behind it (desktop windows on native, translucent Android windows/overlays,
+    /// or page backgrounds such as CSS/WebGL canvases on web). Defaults to `false` (opaque). When
+    /// `true` and the root element has no opaque fill, Rune clears to transparent black
+    /// (`[0, 0, 0, 0]`); on Android, configures `RuneView`'s `SurfaceHolder` for
+    /// `PixelFormat.TRANSLUCENT` and selects a translucent swapchain composite alpha mode; on web,
+    /// configures WebGPU with premultiplied alpha, uses WebGL2's premultiplied alpha canvas, and
+    /// enables alpha on the CPU 2D canvas.
     pub transparent: bool,
     /// A bare window without OS decorations: for HUDs, launchers, overlays and tray pop-ups.
     /// On Windows, borderless windows stay bare with no outer resize borders or edge hit-test
@@ -620,12 +628,13 @@ pub struct WindowsWindowOptions {
     pub(crate) no_activate: bool,
     pub(crate) tool_window: bool,
     pub(crate) undecorated_shadow: Option<bool>,
+    pub(crate) composition_topmost: bool,
 }
 
 impl WindowsWindowOptions {
     /// Requests `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` (`true`) or `WDA_NONE`
     /// (`false`) before the window shows. Unset leaves Windows' default affinity unchanged.
-    /// Portable [`App::exclude_from_capture`] and
+    /// Portable [`App::exclude_from_capture`](crate::App::exclude_from_capture) and
     /// [`WindowHandle::set_exclude_from_capture`](crate::WindowHandle::set_exclude_from_capture)
     /// override this when set. Capture exclusion is native best effort, not a security boundary.
     ///
@@ -687,6 +696,29 @@ impl WindowsWindowOptions {
     /// ```
     pub fn undecorated_shadow(mut self, enabled: bool) -> Self {
         self.undecorated_shadow = Some(enabled);
+        self
+    }
+
+    /// Places a transparent DX12 DirectComposition window's swap chain in the HWND's
+    /// `topmost = true` target slot (`IDCompositionDevice::CreateTargetForHwnd(hwnd, true)`),
+    /// leaving the `topmost = false` slot exclusively free for an external
+    /// `Windows.UI.Composition` `DesktopWindowTarget` to render underneath Rune's premultiplied
+    /// UI surface.
+    ///
+    /// When enabled, Rune's built-in `windows-system-material` compositor is explicitly disabled
+    /// on this window so the two targets never collide on the `topmost = false` slot. Defaults to
+    /// `false`. Ignored for opaque windows, non-DirectComposition swap chains, and non-Windows
+    /// platforms.
+    ///
+    /// ```no_run
+    /// use rune::{WindowOptions, WindowsWindowOptions};
+    ///
+    /// let opts = WindowOptions { transparent: true, ..Default::default() }
+    ///     .windows(WindowsWindowOptions::default().composition_topmost(true));
+    /// let _ = opts;
+    /// ```
+    pub fn composition_topmost(mut self, enabled: bool) -> Self {
+        self.composition_topmost = enabled;
         self
     }
 

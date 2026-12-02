@@ -6,8 +6,8 @@ use winit::{event_loop::ActiveEventLoop, platform::web::WindowExtWebSys};
 use crate::time::Instant;
 use super::{
     Browser, Start, Wake, after, error,
-    gpu::{self, CpuFallbackOutcome, Draw, Loss},
-    health, pipelines, web_math, yield_turn,
+    gpu::{self, Draw, Loss},
+    health, pipelines, recovery::CpuCanvasFallback, web_math, yield_turn,
 };
 
 impl Browser {
@@ -94,35 +94,24 @@ impl Browser {
             }
             web_math::LossAction::FallbackToCpu { .. } => {}
         }
-        let mut running = self.running.borrow_mut();
-        let Some(r) = &mut *running else { return false };
-        let side = match r.draw.fallback_to_cpu(canvas.as_ref(), |has_cpu_canvas| {
-            web_math::draw_mode::WebDrawEvent::WebGlLostFallback { has_cpu_canvas }
-        }) {
-            CpuFallbackOutcome::Switched { side, clear_last_presented } => {
-                if clear_last_presented { r.last_presented = None; }
-                side
+        let warn = format!("rune: the GPU device was lost ({why}); the page draws on the CPU");
+        match self.fall_back_to_cpu_canvas(
+            Some(&window),
+            |has_cpu_canvas| web_math::draw_mode::WebDrawEvent::WebGlLostFallback { has_cpu_canvas },
+            Some(&warn),
+            Some("web.gpu.lost"),
+        ) {
+            CpuCanvasFallback::Switched => {
+                self.webgl_restoring = false;
+                false
             }
-            CpuFallbackOutcome::NoCpuCanvas => {
-                drop(running);
+            CpuCanvasFallback::NoCpuCanvas => {
                 error(&format!("The GPU device was lost ({why}). Reload the page to draw again."), canvas.as_ref(), self.embedded, self.document);
                 self.end(event_loop);
-                return true;
+                true
             }
-            CpuFallbackOutcome::UpdatedReason | CpuFallbackOutcome::Unchanged => return false,
-        };
-        self.webgl_restoring = false;
-        web_sys::console::warn_1(&format!("rune: the GPU device was lost ({why}); the page draws on the CPU").into());
-        crate::marks::mark("web.gpu.lost");
-        side.gpu.device.destroy();
-        drop(side);
-        r.app.release_compositor_gpu();
-        let atlas = &mut r.app.rt_mut().text.atlas;
-        crate::render::cpu_boot::attach_text(atlas);
-        atlas.refill_gpu_masks();
-        if let Some(c) = &canvas { c.style().set_property("opacity", "0").ok(); }
-        window.request_redraw();
-        false
+            CpuCanvasFallback::UpdatedReason | CpuCanvasFallback::Unchanged => false,
+        }
     }
 
     /// Handles an async browser WebGPU error-scope rejection of the primary uber shader or
@@ -152,42 +141,27 @@ impl Browser {
             self.end(event_loop);
             return true;
         }
-        let fell_back = {
-            let mut running = self.running.borrow_mut();
-            let Some(r) = &mut *running else { return false };
-            let side = match r.draw.fallback_to_cpu(canvas.as_ref(), |has_cpu_canvas| {
-                web_math::draw_mode::WebDrawEvent::ShaderFailedFallback { has_cpu_canvas }
-            }) {
-                CpuFallbackOutcome::Switched { side, clear_last_presented } => {
-                    if clear_last_presented { r.last_presented = None; }
-                    side
-                }
-                CpuFallbackOutcome::NoCpuCanvas => {
-                    drop(running);
-                    let message = format!("The GPU rejected Rune's shader ({why}).");
-                    self.shared.set_window_error(Some(message.clone()));
-                    self.notify_gpu_fallback(crate::GpuFallbackStage::Shader, &why);
-                    error(&message, canvas.as_ref(), self.embedded, self.document);
-                    self.end(event_loop);
-                    return true;
-                }
-                CpuFallbackOutcome::UpdatedReason | CpuFallbackOutcome::Unchanged => return false,
-            };
-            web_sys::console::warn_1(&format!("rune: the GPU rejected the renderer shader ({why}); the page draws on the CPU").into());
-            crate::marks::mark("web.gpu.failed");
-            side.gpu.device.destroy();
-            drop(side);
-            let atlas = &mut r.app.rt_mut().text.atlas;
-            crate::render::cpu_boot::attach_text(atlas);
-            atlas.refill_gpu_masks();
-            if let Some(c) = &canvas { c.style().set_property("opacity", "0").ok(); }
-            window.request_redraw();
-            true
-        };
-        if fell_back {
-            self.notify_gpu_fallback(crate::GpuFallbackStage::Shader, &why);
+        let warn = format!("rune: the GPU rejected the renderer shader ({why}); the page draws on the CPU");
+        match self.fall_back_to_cpu_canvas(
+            Some(&window),
+            |has_cpu_canvas| web_math::draw_mode::WebDrawEvent::ShaderFailedFallback { has_cpu_canvas },
+            Some(&warn),
+            Some("web.gpu.failed"),
+        ) {
+            CpuCanvasFallback::Switched => {
+                self.notify_gpu_fallback(crate::GpuFallbackStage::Shader, &why);
+                false
+            }
+            CpuCanvasFallback::NoCpuCanvas => {
+                let message = format!("The GPU rejected Rune's shader ({why}).");
+                self.shared.set_window_error(Some(message.clone()));
+                self.notify_gpu_fallback(crate::GpuFallbackStage::Shader, &why);
+                error(&message, canvas.as_ref(), self.embedded, self.document);
+                self.end(event_loop);
+                true
+            }
+            CpuCanvasFallback::UpdatedReason | CpuCanvasFallback::Unchanged => false,
         }
-        false
     }
 
     /// Rebuilds the WebGL2 `GpuSide` after `webglcontextrestored` fires on the canvas.
@@ -206,10 +180,12 @@ impl Browser {
         self.webgl_restoring = false;
         self.shared.set_window_error(Some(bounded));
         crate::marks::mark("web.gpu.lost");
+        let window = self.window.clone();
         if let Some(r) = &mut *self.running.borrow_mut() {
             r.last_presented = None;
             r.draw.enter_terminal_failed();
             r.app.release_compositor_gpu();
+            r.teardown_terminal_input(window.as_ref());
         }
         self.proxy.send_event(Wake::App).ok();
     }
@@ -298,7 +274,7 @@ impl Browser {
                 let _ = startup.step(seq, web_math::GpuStartupEvent::WebGpuSucceeded);
             }
             let side = made.and_then(|ready| {
-                gpu::gpu_side(ready, r.size, r.app.rt_mut(), self.gpu_loss_policy, self.lost.clone(), self.proxy.clone())
+                gpu::gpu_side(ready, r.size, r.app.rt_mut(), self.transparent, self.gpu_loss_policy, self.lost.clone(), self.proxy.clone())
             });
             // The renderer is made: the pipelines compiled ahead for it can go.
             self.warmed.borrow_mut().take();
@@ -318,7 +294,9 @@ impl Browser {
                     match mode.step(WebDrawEvent::PendingGpuReady { restoring }).into_iter().next() {
                         Some(WebDrawEffect::InstallGpu) => {
                             r.draw = Draw::Gpu(side);
-                            r.app.rt_mut().invalidate();
+                            let rt = r.app.rt_mut();
+                            rt.set_renderer_kind(crate::RendererKind::Gpu);
+                            rt.invalidate();
                             crate::marks::mark("web.gpu.restored");
                             if let Some(window) = &self.window { window.request_redraw(); }
                         }
@@ -327,8 +305,7 @@ impl Browser {
                             // made after them is answered once they're built.
                             side.gpu.queue.submit([]);
                             let barrier = gpu::when_done(&side, &self.proxy, Wake::HandoverBuilt);
-                            let Draw::Cpu { mut cpu, .. } = std::mem::replace(&mut r.draw, Draw::Moving) else { unreachable!("checked above") };
-                            cpu.half = crate::render::cpu_boot::HalfRounding::of_vendor(side.gpu.adapter.get_info().vendor);
+                            let Draw::Cpu { cpu, .. } = std::mem::replace(&mut r.draw, Draw::Moving) else { unreachable!("checked above") };
                             r.draw = Draw::HandingOver {
                                 cpu,
                                 side,
@@ -479,22 +456,14 @@ impl Browser {
 
     /// Destroys the timed-out GPU device and falls back to the CPU canvas after `FINISH_LIMIT`.
     fn fail_handover_timeout(&mut self) {
-        {
-            let mut running = self.running.borrow_mut();
-            let Some(r) = &mut *running else { return };
-            let CpuFallbackOutcome::Switched { side, .. } = r.draw.fallback_to_cpu(None, |_| {
-                web_math::draw_mode::WebDrawEvent::HandoverTimedOut
-            }) else {
-                return;
-            };
-            web_sys::console::warn_1(&"rune: the GPU didn't finish its first frame; the page draws on the CPU".into());
-            crate::marks::mark("web.handover.failed");
-            side.gpu.device.destroy();
-            drop(side);
-            r.app.release_compositor_gpu();
-            let atlas = &mut r.app.rt_mut().text.atlas;
-            crate::render::cpu_boot::attach_text(atlas);
-            atlas.refill_gpu_masks();
+        let outcome = self.fall_back_to_cpu_canvas(
+            None,
+            |_| web_math::draw_mode::WebDrawEvent::HandoverTimedOut,
+            Some("rune: the GPU didn't finish its first frame; the page draws on the CPU"),
+            Some("web.handover.failed"),
+        );
+        if !matches!(outcome, CpuCanvasFallback::Switched) {
+            return;
         }
         self.cancel_webgpu_recovery();
         self.notify_gpu_fallback(
@@ -706,7 +675,7 @@ async fn deliver_gpu(
                 #[cfg(feature = "webgl")]
                 {
                     let size = canvas_now.map_or((1, 1), |(s, _)| s);
-                    if let Some((_, format)) = gpu::canvas_config(&gpu, &surface, size, srgb_blend) {
+                    if let Some((_, format, _)) = gpu::canvas_config(&gpu, &surface, size, srgb_blend, false) {
                         match pipelines::warm_webgl2(&gpu.device, format, &shared.quitting).await {
                             pipelines::WebGlWarm::Ready(renderer) => {
                                 Ok(gpu::ReadyGpu { gpu, surface, renderer: Some(renderer) })
@@ -743,7 +712,7 @@ async fn deliver_gpu(
                 }
             } else {
                 if let (Some((size, srgb)), Some(warmed_slot)) = (canvas_now, &warmed)
-                    && let Some((_, format)) = gpu::canvas_config(&gpu, &surface, size, srgb)
+                    && let Some((_, format, _)) = gpu::canvas_config(&gpu, &surface, size, srgb, false)
                     && let Some(w) = pipelines::warm(&gpu.device, format).await
                 {
                     crate::marks::mark("web.gpu.warmed");

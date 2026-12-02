@@ -14,22 +14,22 @@ use crate::{App, AppSpec, Color, Cx, El, col, el};
 fn wait_realtime_tick_wakes_before_deadline_and_finishes_at_deadline() {
     let wake = HeadlessWake::default();
     let waker = wake.waker();
-    let start = Instant::now();
+    let start = crate::time::now();
     let deadline = start + Duration::from_millis(800);
 
     let sent_at = Arc::new(Mutex::new(None::<Instant>));
     let sent_worker = Arc::clone(&sent_at);
     let worker = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(20));
-        *sent_worker.lock().unwrap() = Some(Instant::now());
+        *sent_worker.lock().unwrap() = Some(crate::time::now());
         waker();
     });
 
     let mut received_at = None;
     wait_realtime_tick(&wake, deadline, || {
-        received_at = Some(Instant::now());
+        received_at = Some(crate::time::now());
     });
-    let finished_at = Instant::now();
+    let finished_at = crate::time::now();
     worker.join().unwrap();
 
     let sent = sent_at.lock().unwrap().expect("worker sent wake");
@@ -57,13 +57,13 @@ fn wait_realtime_tick_drains_pre_notified_wake_before_sleeping() {
     let wake = HeadlessWake::default();
     wake.waker()();
 
-    let start = Instant::now();
+    let start = crate::time::now();
     let deadline = start + Duration::from_millis(400);
     let mut received_at = None;
     wait_realtime_tick(&wake, deadline, || {
-        received_at = Some(Instant::now());
+        received_at = Some(crate::time::now());
     });
-    let finished_at = Instant::now();
+    let finished_at = crate::time::now();
 
     let received = received_at.expect("pending notification must drain immediately");
     assert!(
@@ -78,7 +78,7 @@ fn wait_realtime_tick_drains_pre_notified_wake_before_sleeping() {
 fn wait_realtime_tick_handles_multiple_wakes_without_drifting_deadline() {
     let wake = HeadlessWake::default();
     let waker = wake.waker();
-    let start = Instant::now();
+    let start = crate::time::now();
     let deadline = start + Duration::from_millis(800);
 
     // Wakes at about 100, 200 and 300 ms: restarting the interval after each would overshoot
@@ -89,16 +89,16 @@ fn wait_realtime_tick_handles_multiple_wakes_without_drifting_deadline() {
     let worker = std::thread::spawn(move || {
         for _ in 0..3 {
             std::thread::sleep(Duration::from_millis(100));
-            sent_worker.lock().unwrap().push(Instant::now());
+            sent_worker.lock().unwrap().push(crate::time::now());
             waker();
         }
     });
 
     let mut wakes = Vec::new();
     wait_realtime_tick(&wake, deadline, || {
-        wakes.push(Instant::now());
+        wakes.push(crate::time::now());
     });
-    let finished_at = Instant::now();
+    let finished_at = crate::time::now();
     worker.join().unwrap();
 
     let sent = std::mem::take(&mut *sent.lock().unwrap());
@@ -127,7 +127,7 @@ fn wait_realtime_tick_handles_multiple_wakes_without_drifting_deadline() {
 #[test]
 fn wait_realtime_tick_returns_immediately_when_deadline_already_passed() {
     let wake = HeadlessWake::default();
-    let deadline = Instant::now();
+    let deadline = crate::time::now();
     let mut called = false;
     wait_realtime_tick(&wake, deadline, || called = true);
     assert!(!called, "already-reached deadline must not sleep or invoke on_wake");
@@ -136,25 +136,27 @@ fn wait_realtime_tick_returns_immediately_when_deadline_already_passed() {
 #[test]
 fn wait_realtime_tick_multi_frame_cadence_stays_anchored_to_wall_clock() {
     let wake = HeadlessWake::default();
-    let wall = Instant::now();
-    let dt = Duration::from_millis(250);
+    let wall = crate::time::now();
+    let dt = Duration::from_millis(400);
     let frames = 4u32;
 
-    // Each frame's worker wakes the loop halfway through it; a busy machine can oversleep that
-    // by tens of milliseconds, so any wake that ran before its deadline counts. A late wake
-    // (past its frame's deadline) stays pending and drains at the start of the next frame;
-    // restarting the interval on a wake would add about dt / 2 per frame.
+    // Each frame's worker wakes the loop a quarter of the way through it, leaving 300 ms before
+    // the deadline: a saturated machine has overslept a 125 ms sleep past its frame's end, so the
+    // wake comes early and any wake that ran before its deadline counts. A late wake (past its
+    // frame's deadline) stays pending and drains at the start of the next frame. Restarting the
+    // interval on a wake would add the wake's offset, dt / 4, per frame: 400 ms over four frames,
+    // past the 300 ms drift bound.
     let mut early_margins = Vec::new();
     for k in 1..=frames {
         let deadline = wall + dt * k;
         let waker = wake.waker();
         let worker = std::thread::spawn(move || {
-            std::thread::sleep(dt / 2);
+            std::thread::sleep(dt / 4);
             waker();
         });
         let mut woken_at = None;
         wait_realtime_tick(&wake, deadline, || {
-            woken_at = Some(Instant::now());
+            woken_at = Some(crate::time::now());
         });
         worker.join().unwrap();
         if let Some(woken) = woken_at {
@@ -245,9 +247,9 @@ fn realtime_wake_run() -> RealtimeWakeRun {
         let recv_worker = Arc::clone(&recv_hook);
         *worker_slot.lock().unwrap() = Some(std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
-            *sent_worker.lock().unwrap() = Some(Instant::now());
+            *sent_worker.lock().unwrap() = Some(crate::time::now());
             handle.update_if(move |s, _| {
-                *recv_worker.lock().unwrap() = Some(Instant::now());
+                *recv_worker.lock().unwrap() = Some(crate::time::now());
                 s.delivered = true;
                 true
             });

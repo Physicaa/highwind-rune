@@ -68,6 +68,60 @@ impl El {
         }
         self
     }
+    /// Prevent soft line breaks strictly inside UTF-8 byte `range` of a wrapped [`text`] or
+    /// [`rich`] element, matching CSS `white-space: nowrap` on an inline span without mutating the
+    /// string (unlike inserting U+00A0 non-breaking spaces, copied text and the accessible name
+    /// stay byte-for-byte identical to the authored string).
+    ///
+    /// Soft breaks before `range.start` and after `range.end` remain active, explicit `\n` hard
+    /// breaks inside `range` still break, and a range wider than the container overflows cleanly.
+    /// Out-of-bounds ends clamp to the text length; empty or non-char-boundary ranges are skipped.
+    /// Overlapping ranges merge while touching adjacent ranges stay separate so a break at their
+    /// shared boundary remains allowed. Ignored on [`text_input`] fields.
+    ///
+    /// ```
+    /// # use rune::{El, text};
+    /// let s = "A long paragraph (Edit description)";
+    /// let suffix = s.find("(Edit").unwrap()..s.len();
+    /// let el: El = text(s).wrap().no_wrap_range(suffix);
+    /// assert!(el.wraps());
+    /// ```
+    pub fn no_wrap_range(self, range: std::ops::Range<usize>) -> Self {
+        self.no_wrap_ranges([range])
+    }
+    /// Prevent soft line breaks strictly inside each UTF-8 byte range in `ranges` (see
+    /// [`El::no_wrap_range`]).
+    pub fn no_wrap_ranges(mut self, ranges: impl IntoIterator<Item = std::ops::Range<usize>>) -> Self {
+        if self.cold.input.is_some() {
+            return self;
+        }
+        let Some(t) = &mut self.text else { return self };
+        let len = t.content.len();
+        let mut added = false;
+        for r in ranges {
+            let start = r.start.min(len);
+            let end = r.end.min(len);
+            if start >= end || !t.content.is_char_boundary(start) || !t.content.is_char_boundary(end) {
+                continue;
+            }
+            t.cold.no_wrap_ranges.push((start as u32, end as u32));
+            added = true;
+        }
+        if added {
+            let list = &mut t.cold.no_wrap_ranges;
+            list.sort_unstable();
+            list.dedup_by(|next, prev| {
+                if next.0 < prev.1 {
+                    prev.1 = prev.1.max(next.1);
+                    true
+                } else {
+                    false
+                }
+            });
+            t.shape = None;
+        }
+        self
+    }
     /// Whether this is text that wraps (`.wrap()`), for containers that let such text shrink
     /// to their width.
     pub fn wraps(&self) -> bool {
@@ -213,6 +267,24 @@ impl El {
     pub fn reveal(mut self, word_fade: f32) -> Self {
         if let Some(t) = &mut self.text {
             t.reveal = word_fade.max(0.0);
+        }
+        self
+    }
+    /// A field whose text the app lays out and draws itself (its own font, wrapping or zoom, the
+    /// field's own text and caret made clear): `lines` say where its characters are, and the input
+    /// method's candidate window, the caret screen readers report and their per-character boxes
+    /// follow them rather than the field's own layout. Give them again when the text or its layout
+    /// changes, for the field's shown text (with a composition, as the composition shows).
+    ///
+    /// ```
+    /// # use rune::{TextEdit, TextGeometryLine, TextStyle, text_input};
+    /// let edit = TextEdit::new("Hi".to_string());
+    /// let line = TextGeometryLine { range: 0..2, rect: [4.0, 2.0, 20.0, 16.0], carets: vec![4.0, 13.0, 18.0] };
+    /// let _ = text_input(&edit, TextStyle::new(14.0, 400.0)).text_geometry(vec![line]);
+    /// ```
+    pub fn text_geometry(mut self, lines: impl Into<std::sync::Arc<[crate::el::TextGeometryLine]>>) -> Self {
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.geometry = Some(lines.into());
         }
         self
     }

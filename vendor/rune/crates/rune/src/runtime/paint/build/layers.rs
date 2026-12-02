@@ -18,6 +18,62 @@ pub(super) struct LayerScope {
     pub(super) surface_start: usize,
 }
 
+/// What closing a paint layer writes: the frame's instance, surface and mark streams, the text
+/// system a cached layer rasterizes with, and the build loop's open layers and cache.
+pub(super) struct LayerSink<'a> {
+    nodes: &'a [Node],
+    instances: &'a mut Vec<Instance>,
+    surfaces: &'a mut [crate::native_surface::SurfaceDraw],
+    marks: &'a mut Vec<u32>,
+    track_marks: bool,
+    text: &'a mut TextSystem,
+    commit_gen: u64,
+    layers: &'a mut Vec<(usize, usize, usize)>,
+    active_cache: &'a mut Option<ActiveCache>,
+    glyph_count: &'a mut usize,
+}
+
+/// Everything `RuntimeCore::open_node_layers` reads and updates when opening one node's paint
+/// scopes: its pose, opacity, cache/clip state and the build loop's open layers and active cache.
+pub(super) struct NodeLayers<'a> {
+    pub(super) i: usize,
+    pub(super) s: f32,
+    pub(super) now: f64,
+    pub(super) p: &'a rune_motion::Presented,
+    pub(super) pinh: &'a Inh,
+    pub(super) pcold: &'a InhCold,
+    pub(super) r: [f32; 4],
+    pub(super) r_exact: [f32; 4],
+    pub(super) radii: [f32; 4],
+    pub(super) w: f32,
+    pub(super) h: f32,
+    pub(super) sc: f32,
+    pub(super) scale_target: Option<f32>,
+    pub(super) m: f32,
+    pub(super) effective_opacity: f32,
+    pub(super) paint_own: f32,
+    pub(super) hairline_alpha: f32,
+    pub(super) mark: u32,
+    pub(super) visible: bool,
+    pub(super) dissolve: bool,
+    pub(super) additive_parent: bool,
+    pub(super) is_flight: bool,
+    pub(super) own_turn: Option<f32>,
+    pub(super) node_turn: Option<&'a Turn>,
+    pub(super) next: Option<usize>,
+    pub(super) scale_motion: ScaleMotion,
+    pub(super) vp: [f32; 4],
+    pub(super) paint_state_hash: u64,
+    pub(super) glyph_count: usize,
+    pub(super) clip: &'a mut [f32; 4],
+    pub(super) fade: &'a mut [f32; 4],
+    pub(super) fade_origin: &'a mut [f32; 4],
+    pub(super) rounded: &'a mut Option<([f32; 4], [f32; 4])>,
+    pub(super) isolate: &'a mut bool,
+    pub(super) layers: &'a mut Vec<(usize, usize, usize)>,
+    pub(super) active_cache: &'a mut Option<ActiveCache>,
+}
+
 #[inline(always)]
 fn strip_round_mask(clip: &mut [f32; 4], round: &mut Option<([f32; 4], [f32; 4])>) {
     if let Some((mask, radii)) = *round {
@@ -37,41 +93,6 @@ fn strip_round_mask(clip: &mut [f32; 4], round: &mut Option<([f32; 4], [f32; 4])
 impl paint_state::PaintState {
     // Phases of `build`'s single paint loop; keep them inlined into it.
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare_dissolve(
-        &mut self,
-        tree: &types::TreeState,
-        scene: &Scene,
-        motion: &crate::runtime::tracks::MotionState,
-        clock: f64,
-        reduced_motion: bool,
-        focus_keyboard: bool,
-        focus_path: Option<&str>,
-    ) {
-        let n_nodes = tree.nodes.len();
-        // One linear pass, including retained exits, Live opacity, presence and loops. Reuse
-        // inherited scratch for hover groups so activation samples exactly the paint values.
-        self.dissolve_scratch.clear();
-        if tree.has_dissolve { self.dissolve_scratch.resize(n_nodes, false); }
-        for index in 0..if tree.has_dissolve { n_nodes } else { 0 } {
-            let i = self.layer_paint_order.get(index).copied().unwrap_or(index);
-            let n = &tree.nodes[i];
-            let inherited_group = n.parent.map_or(0.0, |p| self.inh_scratch[p].group);
-            self.inh_scratch[i].group = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
-                scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
-            } else { inherited_group };
-            let Some(parent) = n.parent.filter(|&p| tree.nodes[p].vis_flags.blend() == crate::render::Blend::PlusLighter) else { continue };
-            let Some(p) = scene.presented(n.id) else { continue };
-            let mut opacity = p.opacity * n.vis.layer_opacity;
-            opacity *= group_factor(scene, focus_keyboard, focus_path, n, group_lit(scene, n, inherited_group));
-            if fades(n.looping.as_deref().copied()) && let Some(track) = motion.loop_track(n.id) {
-                opacity *= track.sample_at(scene.store().node_time(n.id), clock, reduced_motion);
-            }
-            self.dissolve_scratch[parent] |= opacity > 0.001 && opacity < 1.0;
-        }
-    }
-
-    #[inline(always)]
     pub(super) fn needs_tree_order(&self, tree: &types::TreeState, scene: &Scene, flying: bool) -> bool {
         // Exiting descendants are appended to storage. Bring them back into their subtree
         // only when isolation requires it; the ordinary painter stream stays byte-identical.
@@ -85,68 +106,77 @@ impl paint_state::PaintState {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn close_all_layers(
-        &mut self,
-        nodes: &[Node],
-        instances: &mut Vec<Instance>,
-        surfaces: &mut [crate::native_surface::SurfaceDraw],
-        marks: &mut Vec<u32>,
-        track_marks: bool,
-        text: &mut TextSystem,
-        commit_gen: u64,
-        layers: &mut Vec<(usize, usize, usize)>,
-        active_cache: &mut Option<ActiveCache>,
-        glyph_count: &mut usize,
-    ) {
-        while let Some((_, start, surface_start)) = layers.pop() {
-            if active_cache.is_some_and(|ac| ac.instance_start == start) {
-                let ac = active_cache.take().unwrap();
-                self.close_cached_layer(nodes, instances, surfaces, marks, track_marks, text, commit_gen, ac, start, surface_start, glyph_count);
-            } else {
-                crate::render::end_layer(instances, surfaces, marks, start, surface_start);
-            }
+    pub(super) fn close_all_layers(&mut self, sink: &mut LayerSink<'_>) {
+        while let Some((_, start, surface_start)) = sink.layers.pop() {
+            self.close_one_layer(sink, start, surface_start);
         }
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn close_layers_to_parent(
-        &mut self,
-        nodes: &[Node],
-        instances: &mut Vec<Instance>,
-        surfaces: &mut [crate::native_surface::SurfaceDraw],
-        marks: &mut Vec<u32>,
-        track_marks: bool,
-        text: &mut TextSystem,
-        commit_gen: u64,
-        node_parent: Option<usize>,
-        layers: &mut Vec<(usize, usize, usize)>,
-        active_cache: &mut Option<ActiveCache>,
-        glyph_count: &mut usize,
-    ) {
-        while let Some(&(ancestor, start, surface_start)) = layers.last() {
+    pub(super) fn close_layers_to_parent(&mut self, sink: &mut LayerSink<'_>, node_parent: Option<usize>) {
+        while let Some(&(ancestor, start, surface_start)) = sink.layers.last() {
             let mut parent = node_parent;
-            while parent.is_some_and(|p| p != ancestor) { parent = nodes[parent.unwrap()].parent; }
+            while parent.is_some_and(|p| p != ancestor) { parent = sink.nodes[parent.unwrap()].parent; }
             if parent == Some(ancestor) { break; }
-            if active_cache.is_some_and(|ac| ac.instance_start == start) {
-                let ac = active_cache.take().unwrap();
-                self.close_cached_layer(nodes, instances, surfaces, marks, track_marks, text, commit_gen, ac, start, surface_start, glyph_count);
-            } else {
-                crate::render::end_layer(instances, surfaces, marks, start, surface_start);
+            self.close_one_layer(sink, start, surface_start);
+            sink.layers.pop();
+        }
+    }
+
+    /// Ends the layer opened at instance `start`: rasterized into its `El::cache` when it is the
+    /// open cache's, else closed in the stream.
+    #[inline(always)]
+    fn close_one_layer(&mut self, sink: &mut LayerSink<'_>, start: usize, surface_start: usize) {
+        if sink.active_cache.is_some_and(|ac| ac.instance_start == start) {
+            let ac = sink.active_cache.take().unwrap();
+            self.close_cached_layer(
+                sink.nodes, sink.instances, sink.surfaces, sink.marks, sink.track_marks, sink.text,
+                sink.commit_gen, ac, start, surface_start, sink.glyph_count,
+            );
+        } else {
+            let before = sink.instances.len();
+            let opacity = sink.instances[start].fill[3];
+            crate::render::end_layer(sink.instances, sink.surfaces, sink.marks, start, surface_start);
+            if sink.instances.len() < before {
+                self.keep.cycles.layer_folded(start, opacity);
             }
-            layers.pop();
+        }
+    }
+
+}
+
+impl RuntimeCore {
+    // Phases of `build`'s single paint loop; keep them inlined into it.
+    #[inline(always)]
+    pub(super) fn prepare_dissolve(&mut self) {
+        let n_nodes = self.tree.nodes.len();
+        // One linear pass, including retained exits, Live opacity, presence and loops. Reuse
+        // inherited scratch for hover groups so activation samples exactly the paint values.
+        self.paint.dissolve_scratch.clear();
+        if self.tree.has_dissolve { self.paint.dissolve_scratch.resize(n_nodes, false); }
+        let focus_keyboard = self.kbd.focus.keyboard();
+        let focus_path = self.kbd.focus.path();
+        for index in 0..if self.tree.has_dissolve { n_nodes } else { 0 } {
+            let i = self.paint.layer_paint_order.get(index).copied().unwrap_or(index);
+            let n = &self.tree.nodes[i];
+            let inherited_group = n.parent.map_or(0.0, |p| self.paint.inh_scratch[p].group);
+            self.paint.inh_scratch[i].group = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
+                self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+            } else { inherited_group };
+            let Some(parent) = n.parent.filter(|&p| self.tree.nodes[p].vis_flags.blend() == crate::render::Blend::PlusLighter) else { continue };
+            let Some(p) = self.scene.presented(n.id) else { continue };
+            let mut opacity = p.opacity * n.vis.layer_opacity;
+            opacity *= group_factor(&self.scene, focus_keyboard, focus_path, n, group_lit(&self.scene, n, inherited_group));
+            if fades(n.looping.as_deref().copied()) && let Some(track) = self.motion.loop_track(n.id) {
+                opacity *= track.sample_at(self.scene.store().node_time(n.id), self.clock, self.reduced_motion);
+            }
+            self.paint.dissolve_scratch[parent] |= opacity > 0.001 && opacity < 1.0;
         }
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn reopen_raised_layers(
-        &self,
-        nodes: &[Node],
-        scene: &Scene,
-        instances: &mut Vec<Instance>,
-        surfaces_len: usize,
+        &mut self,
         node_parent: Option<usize>,
         pinh: &mut Inh,
         pcold: &mut InhCold,
@@ -163,91 +193,85 @@ impl paint_state::PaintState {
         // Rounded clips and turns consumed by an ancestor's layer must be reapplied
         // outside that layer too. Reopen only the masks and turns, not opacity or blur.
         pcold.rounded = None;
+        let surfaces_len = self.surfaces.len();
         let mut chain = Vec::new();
         let mut parent = node_parent;
         while let Some(p) = parent {
             chain.push(p);
-            parent = nodes[p].parent;
+            parent = self.tree.nodes[p].parent;
         }
         for &p in chain.iter().rev() {
-            let ancestor = &nodes[p];
-            let k = self.inh_scratch[p].turn;
-            if k != 0 && ancestor.parent.map_or(0, |pp| self.inh_scratch[pp].turn) != k {
-                let t = self.turn_scratch[k as usize - 1];
-                let start = instances.len();
+            let ancestor = &self.tree.nodes[p];
+            let k = self.paint.inh_scratch[p].turn;
+            if k != 0 && ancestor.parent.map_or(0, |pp| self.paint.inh_scratch[pp].turn) != k {
+                let t = self.paint.turn_scratch[k as usize - 1];
+                let start = self.instances.len();
                 let marker = Instance::begin_layer(t.rect, t.outer_clip, Default::default()).turned(t.angle, t.pivot);
-                instances.push(marker);
+                self.instances.push(marker);
                 layers.push((p, start, surfaces_len));
             }
             if let Some(radius) = ancestor.vis.clip_radius {
-                let [x, y, w, h] = self.unturned_drawn.get(p).filter(|_| k != 0)
-                    .map_or_else(|| self.drawn[p].map(|v| v * s), |&(b, _)| [b[0] * s, b[1] * s, (b[2] - b[0]) * s, (b[3] - b[1]) * s]);
+                let [x, y, w, h] = self.paint.unturned_drawn.get(p).filter(|_| k != 0)
+                    .map_or_else(|| self.paint.drawn[p].map(|v| v * s), |&(b, _)| [b[0] * s, b[1] * s, (b[2] - b[0]) * s, (b[3] - b[1]) * s]);
                 let radii = ancestor.vis.clip_corners.unwrap_or_else(|| {
                     if ancestor.vis.radii() != [0.0; 4] {
-                        scene.presented(ancestor.id).map_or(ancestor.vis.radii(), |p| p.radius.0)
+                        self.scene.presented(ancestor.id).map_or(ancestor.vis.radii(), |p| p.radius.0)
                     } else { [radius; 4] }
                 }).map(|radius| {
-                    let radius = (radius.max(0.0) * self.inh_scratch[p].scale * s).min(w.min(h) * 0.5);
+                    let radius = (radius.max(0.0) * self.paint.inh_scratch[p].scale * s).min(w.min(h) * 0.5);
                     if ancestor.vis_flags.continuous_corners() { -radius } else { radius }
                 });
-                let start = instances.len();
+                let start = self.instances.len();
                 let mut marker = Instance::begin_layer([x, y, w, h], [x, y, x + w, y + h], Default::default());
                 marker.round_clip_corners(radii);
-                instances.push(marker);
+                self.instances.push(marker);
                 layers.push((p, start, surfaces_len));
             }
         }
     }
-}
 
-impl RuntimeCore {
-
+    /// Closes every open paint layer (`to_parent: None`), or those outside node parent
+    /// `Some(p)`'s ancestors.
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn open_node_layers(
+    pub(super) fn close_layers(
         &mut self,
-        i: usize,
-        s: f32,
-        now: f64,
-        p: &rune_motion::Presented,
-        pinh: &Inh,
-        pcold: &InhCold,
-        r: [f32; 4],
-        r_exact: [f32; 4],
-        radii: [f32; 4],
-        w: f32,
-        h: f32,
-        sc: f32,
-        scale_target: Option<f32>,
-        m: f32,
-        effective_opacity: f32,
-        paint_own: f32,
-        hairline_alpha: f32,
-        mark: u32,
-        visible: bool,
-        dissolve: bool,
-        additive_parent: bool,
-        lift: bool,
-        own_turn: Option<f32>,
-        node_turn: Option<&Turn>,
-        next: Option<usize>,
-        scale_motion: ScaleMotion,
-        vp: [f32; 4],
-        paint_state_hash: u64,
-        glyph_count: usize,
-        clip: &mut [f32; 4],
-        fade: &mut [f32; 4],
-        fade_origin: &mut [f32; 4],
-        rounded: &mut Option<([f32; 4], [f32; 4])>,
-        isolate: &mut bool,
+        to_parent: Option<Option<usize>>,
         layers: &mut Vec<(usize, usize, usize)>,
         active_cache: &mut Option<ActiveCache>,
-    ) -> LayerScope {
+        glyph_count: &mut usize,
+    ) {
+        let mut sink = LayerSink {
+            nodes: &self.tree.nodes,
+            instances: &mut self.instances,
+            surfaces: &mut self.surfaces,
+            marks: &mut self.marks,
+            track_marks: self.track_marks,
+            text: &mut self.text,
+            commit_gen: self.commit.commit_gen(),
+            layers,
+            active_cache,
+            glyph_count,
+        };
+        match to_parent {
+            None => self.paint.close_all_layers(&mut sink),
+            Some(node_parent) => self.paint.close_layers_to_parent(&mut sink, node_parent),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn open_node_layers(&mut self, node: NodeLayers<'_>) -> LayerScope {
+        let NodeLayers {
+            i, s, now, p, pinh, pcold, r, r_exact, radii, w, h, sc, scale_target, m,
+            effective_opacity, paint_own, hairline_alpha, mark, visible, dissolve,
+            additive_parent, is_flight, own_turn, node_turn, next, scale_motion, vp,
+            paint_state_hash, glyph_count, clip, fade, fade_origin, rounded, isolate,
+            layers, active_cache,
+        } = node;
         let n = &self.tree.nodes[i];
-        if n.vis_flags.cache() && self.paint.cache_live_scratch[i] {
-            if let Some(entry) = self.paint.node_caches.get_mut(&n.id) {
-                entry.phase = RasterPhase::Live;
-            }
+        if n.vis_flags.cache() && self.paint.cache_live_scratch[i]
+            && let Some(entry) = self.paint.node_caches.get_mut(&n.id)
+        {
+            entry.phase = RasterPhase::Live;
         }
         let mut skip_paint = pinh.skip_paint();
         let mut in_cache = pinh.in_cache();
@@ -268,7 +292,7 @@ impl RuntimeCore {
                 self.paint.scale_frame = Some(frame);
             }
         }
-        if n.vis_flags.cache() && active_cache.is_none() && !lift && !skip_paint && !self.paint.cache_live_scratch[i]
+        if n.vis_flags.cache() && active_cache.is_none() && !is_flight && !skip_paint && !self.paint.cache_live_scratch[i]
             && !committed_scale_moving && own_turn.is_none()
             && effective_opacity > 0.001 && w > 0.0 && h > 0.0
         {

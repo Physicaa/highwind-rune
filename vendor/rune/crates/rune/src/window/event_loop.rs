@@ -151,11 +151,16 @@ fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), S
         }
         builder.with_activate_ignoring_other_apps(false);
     }
-    // The first window is made and drawn as AppKit starts to launch, not after it has finished:
-    // on macOS 27 AppKit's own launch work takes 30,000 to 55,000 µs after
-    // `applicationWillFinishLaunching:`. `RUNE_WINDOW_AFTER_LAUNCH` keeps the old order.
+    // Create the first window in `applicationDidFinishLaunching:` by default so AppKit finishes
+    // Launch Services and Dock handoff before windows, delegate hooks, and winit's running state
+    // initialize. `RUNE_WINDOW_BEFORE_LAUNCH` opts back into `applicationWillFinishLaunching:`;
+    // `RUNE_WINDOW_AFTER_LAUNCH` always keeps post-launch order.
     #[cfg(target_os = "macos")]
-    if !accessory && std::env::var_os("RUNE_WINDOW_AFTER_LAUNCH").is_none() {
+    if crate::platform::macos::launch_policy::should_init_before_finish_launching(
+        accessory,
+        std::env::var_os("RUNE_WINDOW_AFTER_LAUNCH").is_some(),
+        std::env::var_os("RUNE_WINDOW_BEFORE_LAUNCH").is_some(),
+    ) {
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_init_before_finish_launching(true);
     }
@@ -179,11 +184,6 @@ fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), S
         return Err("event loop: no window server session (no one is logged in to this Mac)".into());
     }
     crate::marks::mark("loop.built");
-    // While the app sets up, after winit's first window: the first CPU frame's rounding needs it.
-    // Beside `EventLoop::new` it waited on the window manager's lock that window takes, and made
-    // it 1,134 µs slower.
-    #[cfg(target_os = "windows")]
-    crate::gpu::pick::find_display_vendor_soon();
     // winit's table for the keyboard layout, which the first key or mouse message would build on
     // this thread (8-10 ms, every virtual key through `ToUnicodeEx`): built beside the launch.
     #[cfg(target_os = "windows")]
@@ -216,6 +216,7 @@ fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), S
         wayland_wake: super::wayland_wake::State::default(),
         on_display_close: Vec::new(),
         display_watch: super::displays::DisplayWatch::default(),
+        power_watch: crate::power::PowerWatch::default(),
         free_overlay_slots: Vec::new(),
     };
     crate::open_url::incoming::prepare();

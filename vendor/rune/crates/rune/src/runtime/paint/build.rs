@@ -41,7 +41,11 @@ impl RuntimeCore {
         self.paint.animated_icons = false;
         self.paint.animated_icons_shown = false;
         self.paint.node_animated_icon = false;
+        self.paint.caret_blink_seen = false;
         self.paint.icon_anim_wake = None;
+        if self.host.window_focused == Some(true) && self.frame.live.visible() && !self.reduced_motion && self.time_scale > 0.0 {
+            self.edit.caret_blink.tick_if_due(self.clock, self.host.system_caret_blink);
+        }
         let now = crate::time::now();
         let video_clock = match self.wall_start {
             None => crate::video::Clock::Virtual(self.clock),
@@ -73,6 +77,7 @@ impl RuntimeCore {
         let mark_ranges = self.mark_ranges();
         self.ime_area = None;
         self.edit.ime_option_as_alt = crate::OptionAsAlt::None;
+        self.edit.ime_purpose = crate::ImePurpose::Normal;
         let now = self.t;
         let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
         let mut glyph_count = 0usize;
@@ -82,7 +87,7 @@ impl RuntimeCore {
         let mut layers = std::mem::take(&mut self.paint.layer_scratch);
         layers.clear();
 
-        self.paint.prepare_dissolve(&self.tree, &self.scene, &self.motion, self.clock, self.reduced_motion, self.kbd.focus.keyboard(), self.kbd.focus.path());
+        self.prepare_dissolve();
 
         let paint_state_hash = self.prepare_cache_layers(&sel_ranges, &mark_ranges);
 
@@ -113,17 +118,21 @@ impl RuntimeCore {
             let lift = is_flight && !flight_in_place;
             let raised = (self.tree.nodes[i].vis_flags.raise() || (tree_order && self.paint.is_lifted_anchor(i))) && !lift;
             if lift || raised {
-                self.paint.close_all_layers(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, self.commit.commit_gen(), &mut layers, &mut active_cache, &mut glyph_count);
+                self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
             }
             self.keep_close(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count);
-            self.paint.close_layers_to_parent(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, self.commit.commit_gen(), node_parent, &mut layers, &mut active_cache, &mut glyph_count);
+            self.close_layers(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count);
             self.keep_open(i, glyph_count);
             let n = &self.tree.nodes[i];
             if n.material.is_some() {
                 self.paint.has_materials = true;
             }
-            let Some(p) = self.scene.presented(n.id) else { continue };
+            let Some(mut p) = self.scene.presented(n.id) else { continue };
             let mut pinh = n.parent.map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
+            let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
+            if snap_disabled && let Some(exact) = self.scene.exact_rect(n.id) {
+                p.rect = exact;
+            }
             let parent_cold = pinh.cold;
             if pinh.anchor_hidden() || super::super::commit::inline::is_elided_inline_child(&self.tree.nodes, i) {
                 pinh.set_anchor_hidden(true);
@@ -172,8 +181,9 @@ impl RuntimeCore {
                     pcold_buf = Some(pc);
                 } else {
                     // Never draw an anchored overlay at (0, 0) when its anchor cannot be resolved.
-                    let path = self.tree.nodes[i].path.clone();
-                    if self.paint.unresolved_anchor_warnings.insert((path.clone(), a.key.clone())) {
+                    let path = &self.tree.nodes[i].path;
+                    if !self.paint.unresolved_anchor_warnings.iter().any(|(p, k)| p == path && k == &a.key) {
+                        self.paint.unresolved_anchor_warnings.insert((path.clone(), a.key.clone()));
                         eprintln!("rune: anchored overlay {path:?} could not resolve anchor {:?}; suppressed (never drawn at origin)", a.key);
                     }
                     pinh.set_anchor_hidden(true);
@@ -195,25 +205,19 @@ impl RuntimeCore {
             } else {
                 1.0
             };
-            if let Some(len) = {
-                let (cold_ref, is_default) = match &pcold_buf {
-                    Some(c) => (c, *c == InhCold::DEFAULT),
-                    None => (self.paint.inh_cold_of(&pinh), pinh.cold == 0),
-                };
-                let cold_copy = *cold_ref;
-                self.keep_or_paint(i, &pinh, &cold_copy, is_default, &mut glyph_count)
-            } {
+            if let Some(len) = self.keep_or_paint(i, &pinh, pcold_buf.as_ref(), &mut glyph_count) {
                 skip_to = paint_index + len;
                 continue;
             }
             if raised {
                 let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                self.paint.reopen_raised_layers(&self.tree.nodes, &self.scene, &mut self.instances, self.surfaces.len(), node_parent, &mut pinh, &mut pc, &mut layers, s);
+                self.reopen_raised_layers(node_parent, &mut pinh, &mut pc, &mut layers, s);
                 pcold_buf = Some(pc);
             }
             let flight_dest = if is_flight {
                 let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                let dest = self.motion.flight_inh(&self.tree.nodes, &self.paint, &self.scene, self.commit.commit_gen(), node_id, node_parent, !flight_in_place, &mut pinh, &mut pc);
+                let root_dy = self.root_y_offset();
+                let dest = self.motion.flight_inh(&self.tree.nodes, &self.paint, &self.scene, self.commit.commit_gen(), node_id, node_parent, !flight_in_place, root_dy, &mut pinh, &mut pc);
                 pcold_buf = Some(pc);
                 dest
             } else {
@@ -397,10 +401,12 @@ impl RuntimeCore {
             };
             // Land a sub-quantum size residual before snapping both edges. Otherwise a
             // translating/scaling box can alternate between neighbouring widths at rest.
-            for (axis, target) in [n.local.w, n.local.h].into_iter().enumerate() {
-                let target = grid(target, s);
-                if ((rect_pt[axis + 2] - rect_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
-                    rect_pt[axis + 2] = rect_pt[axis] + target;
+            if !snap_disabled {
+                for (axis, target) in [n.local.w, n.local.h].into_iter().enumerate() {
+                    let target = grid(target, s);
+                    if ((rect_pt[axis + 2] - rect_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
+                        rect_pt[axis + 2] = rect_pt[axis] + target;
+                    }
                 }
             }
             // A matched flight scales its laid-out content uniformly to cover the moving rect,
@@ -408,11 +414,11 @@ impl RuntimeCore {
             let cover = if is_flight && n.local.w > 0.0 && n.local.h > 0.0 {
                 pose::flight_cover(self.motion.launches(), node_id, n, rect_pt, sc)
             } else { None };
-            let r_exact = rect_pt.map(snap_px);
+            let r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
             // A node the visibility test below culls paints nothing, and any clip it hands down is
             // off screen too, so it keeps its exact edges.
-            let rigid = pinh.rigid.map(|v| v * s);
-            let can_snap = !pinh.snap_off() && !n.vis_flags.no_pixel_snap() && p.transform.rotate == 0.0
+            let rigid = [pinh.rigid[0] * s, pinh.rigid[1] * s + pcold.snap_phase];
+            let can_snap = !snap_disabled && p.transform.rotate == 0.0
                 && !(paint_state::PaintState::slide_glides(&self.tree.nodes, &self.motion, self.reduced_motion, i)
                     && !paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i));
             let snaps = can_snap && (pinh.in_cache() || {
@@ -553,44 +559,21 @@ impl RuntimeCore {
                 mut hit_origin,
                 primitive_start,
                 surface_start,
-            } = self.open_node_layers(
-                i,
-                s,
-                now,
-                &p,
-                &pinh,
-                &pcold,
-                r,
-                r_exact,
-                radii,
-                w,
-                h,
-                sc,
-                p_scale_tracked.then_some(scale_target),
-                m,
-                effective_opacity,
-                paint_own,
-                hairline_alpha,
-                mark,
-                visible,
-                dissolve,
-                additive_parent,
-                is_flight,
-                own_turn,
-                node_turn.as_ref(),
-                next,
-                scale_motion,
-                vp,
-                paint_state_hash,
-                glyph_count,
-                &mut clip,
-                &mut fade,
-                &mut fade_origin,
-                &mut rounded,
-                &mut isolate,
-                &mut layers,
-                &mut active_cache,
-            );
+            } = self.open_node_layers(layers::NodeLayers {
+                i, s, now, p: &p, pinh: &pinh, pcold: &pcold, r, r_exact, radii, w, h, sc,
+                scale_target: p_scale_tracked.then_some(scale_target),
+                m, effective_opacity, paint_own, hairline_alpha, mark, visible, dissolve,
+                additive_parent, is_flight, own_turn,
+                node_turn: node_turn.as_ref(),
+                next, scale_motion, vp, paint_state_hash, glyph_count,
+                clip: &mut clip,
+                fade: &mut fade,
+                fade_origin: &mut fade_origin,
+                rounded: &mut rounded,
+                isolate: &mut isolate,
+                layers: &mut layers,
+                active_cache: &mut active_cache,
+            });
 
             let first_instance = self.instances.len();
             let n = &self.tree.nodes[i];
@@ -604,10 +587,12 @@ impl RuntimeCore {
                 if n.input.as_ref().is_some_and(|input| !input.edit.is_secure()) && !self.is_node_read_only(i) {
                     self.ime_area = Some(area);
                     self.edit.ime_option_as_alt = crate::OptionAsAlt::None;
+                    self.edit.ime_purpose = crate::ImePurpose::Normal;
                 }
             } else if n.ime_cursor && self.ime_area.is_none() && self.allowed(i) && !self.subtree_exiting(i) {
                 self.ime_area = Some(app_ime::area(r, s));
                 self.edit.ime_option_as_alt = n.ime_option_as_alt;
+                self.edit.ime_purpose = n.ime_purpose;
             }
             let paint_visible = if in_cache {
                 r[2] >= clip[0] - filter_margin - 2.0
@@ -623,56 +608,27 @@ impl RuntimeCore {
             if !painted && let Some((surface, _)) = &n.vis.surface { video_signature = crate::video::fold_unpulled(video_signature, surface); }
             self.paint.node_animated_icon = false;
             let (faded_slot, text_start) = if painted {
-                self.paint_node_box(
-                    i,
-                    s,
-                    now,
-                    &pinh,
-                    &pcold,
-                    r,
-                    r_exact,
-                    raw_edges,
-                    (snaps, [rect_pt[0], rect_pt[1]], shape_size),
-                    radii,
-                    w,
-                    h,
-                    sc,
-                    o * hairline_alpha,
-                    effective_opacity,
-                    base_opacity,
-                    p.draw,
-                    m,
-                    clip,
-                    fade,
-                    fade_origin,
-                    vp,
-                    pressed,
-                    press_to,
-                    loop_value,
-                    blur_hole,
-                    effect_emitted,
-                    cover,
-                    scale_motion,
-                    snap_rest.as_ref(),
-                    next,
-                    default_ring,
-                    primitive_start,
-                    mark,
-                    isolate,
-                    in_cache,
-                    skip_paint,
-                    loop_vis,
-                    gliding,
-                    turn_index,
+                self.paint_node_box(primitives::NodePaint {
+                    i, s, now, pinh: &pinh, pcold: &pcold, r, r_exact, raw_edges,
+                    shape: (snaps, [rect_pt[0], rect_pt[1]], shape_size),
+                    radii, w, h, sc,
+                    o: o * hairline_alpha,
+                    effective_opacity, base_opacity,
+                    draw: p.draw,
+                    m, clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
+                    effect_emitted, cover, scale_motion,
+                    snap_rest: snap_rest.as_ref(),
+                    next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
+                    loop_vis, gliding, turn_index,
                     // An inactive window's field keeps its focus and its IME area but draws no
                     // caret, as a native field and a browser's: keys go to another window.
-                    input_caret.map(|(caret, _)| caret).filter(|_| self.host.window_focused != Some(false)),
+                    caret: input_caret.map(|(caret, _)| caret).filter(|_| self.host.window_focused != Some(false)),
                     video_clock,
-                    &sel_ranges,
-                    &mark_ranges,
-                    &mut video_signature,
-                    &mut glyph_count,
-                )
+                    sel_ranges: &sel_ranges,
+                    mark_ranges: &mark_ranges,
+                    video_signature: &mut video_signature,
+                    glyph_count: &mut glyph_count,
+                })
             } else {
                 (None, None)
             };
@@ -731,7 +687,7 @@ impl RuntimeCore {
                 inherit_fade(&mut fade, &mut fade_origin, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
             }
             let mut dy = pinh.dy;
-            let snap_off = pinh.snap_off() || n.vis_flags.no_pixel_snap() || turn_index != 0;
+            let snap_off = snap_disabled || turn_index != 0;
             let mut next_rigid = pinh.rigid;
             let mut next_cold = pcold;
             if let Some(o) = n.vis.cold.get().and_then(|c| c.paint_contain) {
@@ -743,10 +699,24 @@ impl RuntimeCore {
                 let offset = self.stuck_offset(i, p.rect.edges()[3]).unwrap_or(st.offset);
                 let held = self.bottom_offset(i, p.rect.edges()[3]).is_some_and(|b| (offset - b).abs() < 0.5);
                 let exact = offset as f32 + st.slack.height();
-                let (drawn, hold) = st.drawn.draw(exact, st.offset as f32, st.pinned(), s);
+                let pinned = st.pinned();
+                let (drawn, hold) = st.drawn.draw(exact, st.offset as f32, pinned, s);
+                let commit_gen = self.commit.commit_gen();
+                let sample = st.snap_phase.needs_sample(commit_gen, pinned, s).then(|| self.scroll_snap_sample(i));
+                let phase_px = if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
+                    (st.held, st.drawn) = (held, hold);
+                    match sample {
+                        Some((tail, tail_settled, virtual_before)) => st.snap_phase.step(SnapEvent::Paint {
+                            commit_gen, drawn, pinned, tail, tail_settled, virtual_before, scale: s,
+                        }),
+                        None => st.snap_phase.step(SnapEvent::Still { drawn }),
+                    }
+                } else {
+                    0.0
+                };
                 dy -= drawn;
                 next_rigid[1] -= drawn;
-                if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) { (st.held, st.drawn) = (held, hold); }
+                next_cold.snap_phase = scroll::drawn::wrap_phase_px(f64::from(next_cold.snap_phase) + f64::from(phase_px));
             }
             let (mut scale, mut anchor, mut anchor_to, mut dx) = (sc, anchor, anchor_to, pinh.dx);
             if n.scroll_axes.x() && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
@@ -805,6 +775,7 @@ impl RuntimeCore {
             next_cold.snap_parent = snap_rest.filter(|_| {
                 cover.is_none()
                     && next_rigid == pinh.rigid
+                    && next_cold.snap_phase == pcold.snap_phase
                     && pixel_snap::frames(&n.vis)
                     && (self.tree.nodes.get(i + 1).is_some_and(|c| c.parent == Some(i))
                         || self.scene.exiting().iter().any(|&eid| {
@@ -850,6 +821,9 @@ impl RuntimeCore {
             }
             self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && !opens_snap_layer && snap_layer == 0 && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, effective_opacity }));
         }
+        if !self.paint.caret_blink_seen {
+            self.edit.caret_blink.deactivate();
+        }
         if !self.paint.icon_anim_mounts.is_empty() {
             self.paint.icon_anim_mounts.retain(|(id, _), _| self.tree.node_index.contains_key(id));
         }
@@ -867,12 +841,12 @@ impl RuntimeCore {
             let total = self.paint.materials.len() + fallen;
             eprintln!("{}", crate::system_material::fallback_notice(fallen, total, self.paint.max_native_materials));
         }
-        self.paint.close_all_layers(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, self.commit.commit_gen(), &mut layers, &mut active_cache, &mut glyph_count);
+        self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
         // A moving chip can enter a stationary pointer. Re-evaluate against this frame's
         // geometry without inventing pointer-move or drag events on animation frames. Tooltips
         // follow the hold this decides.
         let queued = self.frame.queue.len();
-        let held = self.pointer.pos.map(|(x, y)| self.refresh_hover(x, y));
+        let held = self.pointer.pos.map(|(x, y)| self.refresh_hover_for_build(x, y));
         self.frame.queue.observe_since(queued);
         self.update_help();
         self.paint.layer_scratch = layers;
@@ -893,7 +867,7 @@ impl RuntimeCore {
         // Retarget from the new geometry and schedule the frame that samples that paint. A
         // commit that moved the indices left keyboard focus hover (`El::hover_group`) to
         // this pass too.
-        let interaction = (self.pointer.pos.is_some() || self.kbd.focus.keyboard()) && self.update_interaction(held);
+        let interaction = (self.pointer.pos.is_some() || self.kbd.focus.keyboard() || !self.pointer.active_tracks_empty() || self.pointer.captured()) && self.update_interaction(held);
         self.frame.queue.len() > queued || interaction
     }
 }

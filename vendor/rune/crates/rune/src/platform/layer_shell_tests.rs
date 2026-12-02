@@ -1,5 +1,6 @@
 use super::{feed_compose, named_keysym, read_keymap_fd};
 use crate::platform::layer_shell_machine::keyboard::MAX_KEYMAP_BYTES;
+use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push_u32, send_msg, u32_at};
 use crate::{Key, MediaKey};
 
 #[test]
@@ -222,9 +223,50 @@ fn xkb_compose_table_is_cached_per_locale_and_states_reset_independently() {
 }
 
 #[test]
+fn xkb_compose_table_compilations_tracks_only_calling_thread_and_its_workers() {
+    // This thread's off-thread warm worker must count into this thread's total once.
+    super::compose::clear_cache_for_test();
+    let before_warm = super::compose::table_compilations();
+    super::compose::warm_for_test("C");
+    let _ = super::compose::state_for_locale("C");
+    let after_warm = super::compose::table_compilations();
+    assert_eq!(after_warm, before_warm + 1, "calling thread's warm worker must count once");
+
+    // Compilations on another thread (both sync and off-thread warm) must not move this thread's count.
+    std::thread::spawn(|| {
+        super::compose::clear_cache_for_test();
+        let start = super::compose::table_compilations();
+        super::compose::warm_for_test("C");
+        let _ = super::compose::state_for_locale("C");
+        assert_eq!(super::compose::table_compilations(), start + 1);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        super::compose::table_compilations(),
+        after_warm,
+        "another thread's warm worker must not increment this thread's count",
+    );
+
+    std::thread::spawn(|| {
+        super::compose::clear_cache_for_test();
+        let start = super::compose::table_compilations();
+        let _ = super::compose::state_for_locale("C");
+        assert_eq!(super::compose::table_compilations(), start + 1);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        super::compose::table_compilations(),
+        after_warm,
+        "another thread's synchronous compile must not increment this thread's count",
+    );
+}
+
+#[test]
 #[allow(unsafe_code)]
 fn has_pending_events_tracks_foreign_queue_until_dispatched_and_false_when_closed() -> std::io::Result<()> {
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::os::unix::net::UnixStream;
     use std::ptr::NonNull;
     use wayland_backend::client::Backend;
@@ -240,39 +282,6 @@ fn has_pending_events_tracks_foreign_queue_until_dispatched_and_false_when_close
     impl Dispatch<WlCallback, ()> for CbState {
         fn event(state: &mut Self, _: &WlCallback, _: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
             state.0 += 1;
-        }
-    }
-
-    fn push_u32(buf: &mut Vec<u8>, v: u32) {
-        buf.extend_from_slice(&v.to_ne_bytes());
-    }
-    fn push_str(buf: &mut Vec<u8>, s: &str) {
-        let bytes = s.as_bytes();
-        push_u32(buf, (bytes.len() + 1) as u32);
-        buf.extend_from_slice(bytes);
-        buf.push(0);
-        while buf.len() % 4 != 0 {
-            buf.push(0);
-        }
-    }
-    fn send_msg(stream: &mut UnixStream, sender_id: u32, opcode: u16, payload: &[u8]) -> std::io::Result<()> {
-        let total = 8 + payload.len();
-        let mut msg = Vec::with_capacity(total);
-        push_u32(&mut msg, sender_id);
-        push_u32(&mut msg, ((total as u32) << 16) | u32::from(opcode));
-        msg.extend_from_slice(payload);
-        stream.write_all(&msg)
-    }
-    fn u32_at(buf: &[u8], offset: usize) -> u32 {
-        u32::from_ne_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
-    }
-    fn host_read_once(host: &Connection) {
-        let guard = host.prepare_read().or_else(|| {
-            host.backend().dispatch_inner_queue().ok();
-            host.prepare_read()
-        });
-        if let Some(guard) = guard {
-            guard.read().ok();
         }
     }
 
@@ -334,15 +343,15 @@ fn has_pending_events_tracks_foreign_queue_until_dispatched_and_false_when_close
                     push_u32(&mut p1, 1);
                     push_str(&mut p1, "wl_compositor");
                     push_u32(&mut p1, 6);
-                    if send_msg(&mut server, registry_id, 0, &p1).is_err() { break; }
+                    send_msg(&mut server, registry_id, 0, &p1).ok();
                     let mut p2 = Vec::new();
                     push_u32(&mut p2, 2);
                     push_str(&mut p2, "zwlr_layer_shell_v1");
                     push_u32(&mut p2, 4);
-                    if send_msg(&mut server, registry_id, 0, &p2).is_err() { break; }
+                    send_msg(&mut server, registry_id, 0, &p2).ok();
                 } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
                     let cb_id = u32_at(&payload, 0);
-                    if send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).is_err() { break; }
+                    send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
                 } else if sender_id == registry_id && registry_id != 0 && opcode == 0 && payload.len() >= 8 {
                     let name = u32_at(&payload, 0);
                     let str_len = u32_at(&payload, 4) as usize;
@@ -357,7 +366,7 @@ fn has_pending_events_tracks_foreign_queue_until_dispatched_and_false_when_close
                     push_u32(&mut cfg, 1);
                     push_u32(&mut cfg, 200);
                     push_u32(&mut cfg, 100);
-                    if send_msg(&mut server, layer_id, 0, &cfg).is_err() { break; }
+                    send_msg(&mut server, layer_id, 0, &cfg).ok();
                 }
             }
         });
@@ -453,9 +462,9 @@ fn display_error_reports_dead_connection_and_none_when_live() -> std::io::Result
     drop(server);
     let Ok(dead) = Connection::from_socket(client) else { return Ok(()); };
     let queue = dead.new_event_queue::<super::State>();
-    let _ = queue.flush();
+    queue.flush().ok();
     if let Some(guard) = queue.prepare_read() {
-        let _ = guard.read();
+        guard.read().ok();
     }
     let dead_ptr = NonNull::new(dead.display().id().as_ptr().cast()).expect("wl_display");
     let err = super::display_error(RawDisplayHandle::Wayland(WaylandDisplayHandle::new(dead_ptr)));
@@ -463,38 +472,11 @@ fn display_error_reports_dead_connection_and_none_when_live() -> std::io::Result
     Ok(())
 }
 
-fn mock_push_u32(buf: &mut Vec<u8>, v: u32) {
-    buf.extend_from_slice(&v.to_ne_bytes());
-}
-
-fn mock_push_str(buf: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    mock_push_u32(buf, (bytes.len() + 1) as u32);
-    buf.extend_from_slice(bytes);
-    buf.push(0);
-    while buf.len() % 4 != 0 {
-        buf.push(0);
-    }
-}
-
-fn mock_send_msg(stream: &mut std::os::unix::net::UnixStream, sender_id: u32, opcode: u16, payload: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let total = 8 + payload.len();
-    let mut msg = Vec::with_capacity(total);
-    mock_push_u32(&mut msg, sender_id);
-    mock_push_u32(&mut msg, ((total as u32) << 16) | u32::from(opcode));
-    msg.extend_from_slice(payload);
-    stream.write_all(&msg)
-}
-
 fn spawn_mock_compositor(mut server: std::os::unix::net::UnixStream) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
     use std::io::Read;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    fn u32_at(buf: &[u8], offset: usize) -> u32 {
-        u32::from_ne_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
-    }
     let shell_destroyed = Arc::new(AtomicBool::new(false));
     let destroyed = shell_destroyed.clone();
     let handle = std::thread::spawn(move || {
@@ -512,18 +494,18 @@ fn spawn_mock_compositor(mut server: std::os::unix::net::UnixStream) -> (std::sy
             if sender_id == 1 && opcode == 1 && payload.len() >= 4 {
                 registry_id = u32_at(&payload, 0);
                 let mut p1 = Vec::new();
-                mock_push_u32(&mut p1, 1);
-                mock_push_str(&mut p1, "wl_compositor");
-                mock_push_u32(&mut p1, 6);
-                if mock_send_msg(&mut server, registry_id, 0, &p1).is_err() { break; }
+                push_u32(&mut p1, 1);
+                push_str(&mut p1, "wl_compositor");
+                push_u32(&mut p1, 6);
+                send_msg(&mut server, registry_id, 0, &p1).ok();
                 let mut p2 = Vec::new();
-                mock_push_u32(&mut p2, 2);
-                mock_push_str(&mut p2, "zwlr_layer_shell_v1");
-                mock_push_u32(&mut p2, 4);
-                if mock_send_msg(&mut server, registry_id, 0, &p2).is_err() { break; }
+                push_u32(&mut p2, 2);
+                push_str(&mut p2, "zwlr_layer_shell_v1");
+                push_u32(&mut p2, 4);
+                send_msg(&mut server, registry_id, 0, &p2).ok();
             } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
                 let cb_id = u32_at(&payload, 0);
-                if mock_send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).is_err() { break; }
+                send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
             } else if sender_id == registry_id && registry_id != 0 && opcode == 0 && payload.len() >= 8 {
                 let name = u32_at(&payload, 0);
                 let str_len = u32_at(&payload, 4) as usize;
@@ -535,10 +517,10 @@ fn spawn_mock_compositor(mut server: std::os::unix::net::UnixStream) -> (std::sy
             } else if sender_id == shell_id && shell_id != 0 && opcode == 0 && payload.len() >= 4 {
                 let layer_id = u32_at(&payload, 0);
                 let mut cfg = Vec::new();
-                mock_push_u32(&mut cfg, 1);
-                mock_push_u32(&mut cfg, 200);
-                mock_push_u32(&mut cfg, 100);
-                if mock_send_msg(&mut server, layer_id, 0, &cfg).is_err() { break; }
+                push_u32(&mut cfg, 1);
+                push_u32(&mut cfg, 200);
+                push_u32(&mut cfg, 100);
+                send_msg(&mut server, layer_id, 0, &cfg).ok();
             } else if sender_id == shell_id && shell_id != 0 && opcode == 1 {
                 destroyed.store(true, Ordering::Release);
             }
@@ -558,7 +540,6 @@ fn drop_destroys_all_proxies_and_drains_queued_events_so_event_queue_does_not_le
     use crate::el::Align;
     use crate::overlay::{Placement, ScreenEdge};
     use crate::OverlayOptions;
-    let send_msg = mock_send_msg;
 
     let placement = Placement { size: (200.0, 100.0), edge: ScreenEdge::Top, margin: 0.0, align: Align::Start, inset: 0.0 };
     let options = OverlayOptions::default();
@@ -576,13 +557,7 @@ fn drop_destroys_all_proxies_and_drains_queued_events_so_event_queue_does_not_le
         let mut layer = super::LayerSurface::new(display, "test-queued", placement, false, &options, None, false)
             .expect("layer surface");
         while !layer.is_configured() && layer.is_live() {
-            let guard = host.prepare_read().or_else(|| {
-                host.backend().dispatch_inner_queue().ok();
-                host.prepare_read()
-            });
-            if let Some(guard) = guard {
-                guard.read().ok();
-            }
+            host_read_once(&host);
             let _ = layer.dispatch();
         }
         let conn_probe = layer.globals.conn().clone();
@@ -603,17 +578,19 @@ fn drop_destroys_all_proxies_and_drains_queued_events_so_event_queue_does_not_le
         let surface_id = layer.surface.id();
         let surface_proto_id = surface_id.protocol_id();
         let layer_id = layer.layer.id();
-        let shell_id = layer.globals.shell().id();
+        let shell = layer.globals.layer_shell().expect("shell");
+        let shell_id = shell.id();
         let compositor_id = layer.globals.compositor().id();
         let registry_id = layer.globals.registry_id();
         let weaks = [
             ("registry", layer.globals.registry_object_data().unwrap()),
             ("compositor", Arc::downgrade(layer.globals.compositor().object_data().unwrap())),
-            ("shell", Arc::downgrade(layer.globals.shell().object_data().unwrap())),
+            ("shell", Arc::downgrade(shell.object_data().unwrap())),
             ("surface", Arc::downgrade(layer.surface.object_data().unwrap())),
             ("layer", Arc::downgrade(layer.layer.object_data().unwrap())),
             ("frame_callback", Arc::downgrade(cb2.object_data().unwrap())),
         ];
+        drop(shell);
         drop(cb2);
 
         // Queue `wl_callback.done` and `wl_surface.preferred_buffer_scale` into `EventQueueInner`
@@ -694,6 +671,8 @@ fn layer_shell_maps_diagonal_and_bidirectional_resize_cursors() {
     assert_eq!(super::shape(Cursor::ResizeW), Shape::WResize);
     assert_eq!(super::shape(Cursor::Alias), Shape::Alias);
     assert_eq!(super::shape(Cursor::Copy), Shape::Copy);
+    assert_eq!(super::shape(Cursor::Wait), Shape::Wait);
+    assert_eq!(super::shape(Cursor::AllScroll), Shape::AllScroll);
 }
 
 #[test]
@@ -740,19 +719,6 @@ fn activation_token_names_keyboard_enter_and_touch_down_serials_on_our_surface()
     use crate::overlay::{Placement, ScreenEdge};
     use crate::{KeyPolicy, OverlayOptions};
 
-    fn u32_at(buf: &[u8], offset: usize) -> u32 {
-        u32::from_ne_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
-    }
-    fn host_read_once(host: &Connection) {
-        let guard = host.prepare_read().or_else(|| {
-            host.backend().dispatch_inner_queue().ok();
-            host.prepare_read()
-        });
-        if let Some(guard) = guard {
-            guard.read().ok();
-        }
-    }
-
     let (client, mut server) = UnixStream::pair()?;
     let mut server_tx = server.try_clone()?;
     let recorded_serials = Arc::new(Mutex::new(Vec::new()));
@@ -782,14 +748,14 @@ fn activation_token_names_keyboard_enter_and_touch_down_serials_on_our_surface()
                     (4, "xdg_activation_v1", 1),
                 ] {
                     let mut p = Vec::new();
-                    mock_push_u32(&mut p, name);
-                    mock_push_str(&mut p, iface);
-                    mock_push_u32(&mut p, ver);
-                    if mock_send_msg(&mut server, registry_id, 0, &p).is_err() { return; }
+                    push_u32(&mut p, name);
+                    push_str(&mut p, iface);
+                    push_u32(&mut p, ver);
+                    send_msg(&mut server, registry_id, 0, &p).ok();
                 }
             } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
                 let cb_id = u32_at(&payload, 0);
-                if mock_send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).is_err() { break; }
+                send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
             } else if sender_id == registry_id && registry_id != 0 && opcode == 0 && payload.len() >= 8 {
                 let name = u32_at(&payload, 0);
                 let str_len = u32_at(&payload, 4) as usize;
@@ -801,7 +767,7 @@ fn activation_token_names_keyboard_enter_and_touch_down_serials_on_our_surface()
                         shell_id = new_id;
                     } else if name == 3 {
                         // Pointer (1) | Keyboard (2) | Touch (4)
-                        if mock_send_msg(&mut server, new_id, 0, &7u32.to_ne_bytes()).is_err() { break; }
+                        send_msg(&mut server, new_id, 0, &7u32.to_ne_bytes()).ok();
                     } else if name == 4 {
                         activation_id = new_id;
                     }
@@ -809,10 +775,10 @@ fn activation_token_names_keyboard_enter_and_touch_down_serials_on_our_surface()
             } else if sender_id == shell_id && shell_id != 0 && opcode == 0 && payload.len() >= 4 {
                 let layer_id = u32_at(&payload, 0);
                 let mut cfg = Vec::new();
-                mock_push_u32(&mut cfg, 1);
-                mock_push_u32(&mut cfg, 200);
-                mock_push_u32(&mut cfg, 100);
-                if mock_send_msg(&mut server, layer_id, 0, &cfg).is_err() { break; }
+                push_u32(&mut cfg, 1);
+                push_u32(&mut cfg, 200);
+                push_u32(&mut cfg, 100);
+                send_msg(&mut server, layer_id, 0, &cfg).ok();
             } else if sender_id == activation_id && activation_id != 0 && opcode == 1 && payload.len() >= 4 {
                 token_id = u32_at(&payload, 0);
                 pending_serial = None;
@@ -821,8 +787,8 @@ fn activation_token_names_keyboard_enter_and_touch_down_serials_on_our_surface()
             } else if sender_id == token_id && token_id != 0 && opcode == 3 {
                 serials_out.lock().unwrap().push(pending_serial.take());
                 let mut done = Vec::new();
-                mock_push_str(&mut done, "mock-token");
-                if mock_send_msg(&mut server, token_id, 0, &done).is_err() { break; }
+                push_str(&mut done, "mock-token");
+                send_msg(&mut server, token_id, 0, &done).ok();
             }
         }
     });
@@ -863,10 +829,10 @@ fn activation_token_names_keyboard_enter_and_touch_down_serials_on_our_surface()
 
     // 2. wl_keyboard.enter on our surface before any press supplies its serial.
     let mut enter_ours = Vec::new();
-    mock_push_u32(&mut enter_ours, 41);
-    mock_push_u32(&mut enter_ours, surface_id);
-    mock_push_u32(&mut enter_ours, 0);
-    mock_send_msg(&mut server_tx, keyboard_id, 1, &enter_ours)?;
+    push_u32(&mut enter_ours, 41);
+    push_u32(&mut enter_ours, surface_id);
+    push_u32(&mut enter_ours, 0);
+    send_msg(&mut server_tx, keyboard_id, 1, &enter_ours)?;
     host_read_once(&host);
     let _ = layer.dispatch();
     let mut t2 = layer.start_activation_token().expect("started");
@@ -874,10 +840,10 @@ fn activation_token_names_keyboard_enter_and_touch_down_serials_on_our_surface()
 
     // 3. wl_keyboard.enter on another surface must not overwrite ours.
     let mut enter_other = Vec::new();
-    mock_push_u32(&mut enter_other, 42);
-    mock_push_u32(&mut enter_other, other_surface_id);
-    mock_push_u32(&mut enter_other, 0);
-    mock_send_msg(&mut server_tx, keyboard_id, 1, &enter_other)?;
+    push_u32(&mut enter_other, 42);
+    push_u32(&mut enter_other, other_surface_id);
+    push_u32(&mut enter_other, 0);
+    send_msg(&mut server_tx, keyboard_id, 1, &enter_other)?;
     host_read_once(&host);
     let _ = layer.dispatch();
     let mut t3 = layer.start_activation_token().expect("started");
@@ -885,13 +851,13 @@ fn activation_token_names_keyboard_enter_and_touch_down_serials_on_our_surface()
 
     // 4. wl_touch.down on our surface updates the activation serial.
     let mut touch_down = Vec::new();
-    mock_push_u32(&mut touch_down, 55);
-    mock_push_u32(&mut touch_down, 100);
-    mock_push_u32(&mut touch_down, surface_id);
-    mock_push_u32(&mut touch_down, 0);
-    mock_push_u32(&mut touch_down, 10 << 8);
-    mock_push_u32(&mut touch_down, 12 << 8);
-    mock_send_msg(&mut server_tx, touch_id, 0, &touch_down)?;
+    push_u32(&mut touch_down, 55);
+    push_u32(&mut touch_down, 100);
+    push_u32(&mut touch_down, surface_id);
+    push_u32(&mut touch_down, 0);
+    push_u32(&mut touch_down, 10 << 8);
+    push_u32(&mut touch_down, 12 << 8);
+    send_msg(&mut server_tx, touch_id, 0, &touch_down)?;
     host_read_once(&host);
     let _ = layer.dispatch();
     let mut t4 = layer.start_activation_token().expect("started");

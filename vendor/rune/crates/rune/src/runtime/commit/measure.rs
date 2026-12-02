@@ -74,6 +74,7 @@ impl RuntimeCore {
             app,
             env: self.env,
             viewport: self.viewport,
+            window_size: self.cx_window_size(),
             content_sizing: self.host.content_sizing,
             content_limits: (
                 self.host.content_limits.0.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
@@ -81,6 +82,7 @@ impl RuntimeCore {
             ),
             system_reduced_motion: self.host.system_reduced_motion,
             pointer_locked: self.pointer_locked(),
+            pointer_mode: self.pointer_mode(),
             // The window's controls are in its points; the view's are over the zoom.
             titlebar_inset: self.host.titlebar_inset / self.host.zoom.k,
             chrome: self.host.titlebar.insets.zoomed(self.host.zoom.k),
@@ -107,6 +109,7 @@ impl RuntimeCore {
             titlebar: self.titlebar_set(),
             caret: self.edit.caret.clone(),
             caret_read: false,
+            window_size_read: false,
             wm_state: self.host.wm_state,
             wm_state_read: false,
             primary_pointer: self.host.primary_pointer,
@@ -193,7 +196,8 @@ impl Measurement<'_> {
             | (u32::from(self.pointer_locked) << 2)
             | (u32::from(self.window_backdrop.to_u8()) << 3)
             | (u32::from(self.renderer_kind.to_u8()) << 6)
-            | (u32::from(self.window_backdrop_supported) << 25);
+            | (u32::from(self.window_backdrop_supported) << 25)
+            | (u32::from(self.pointer_mode.to_u8()) << 26);
         [self.titlebar_inset.to_bits(), leading, trailing, height, top, flags]
     }
 
@@ -221,7 +225,7 @@ impl Measurement<'_> {
             // Degenerate zero-height runs fall back to a full measurement instead of
             // an unbounded retry loop. Normal transcripts need one pass.
             let mut vm = self.measure_view(text, tx, self.pass.forced());
-            if !self.measure_virtuals(&vm.nodes, tx.commit.lands()) { break vm; }
+            if !self.measure_virtuals(&vm.nodes, tx.commit.pins_bottom()) { break vm; }
             memo_reuse::restore_moved_nodes(self.nodes, &mut vm.nodes, &vm.reused, &vm.taken);
             vm.nodes.clear();
             *self.spare_nodes = vm.nodes;
@@ -235,6 +239,7 @@ impl Measurement<'_> {
         // Exiting virtual subtrees still use their origin and measured extent while
         // fading. Runtime prunes this metadata with the retained scene nodes.
         Measured {
+            kind: relayout::CommitKind::Rebuild,
             layout,
             nodes,
             reduced_motion: self.reduced_motion,
@@ -243,6 +248,7 @@ impl Measurement<'_> {
             defaults: self.defaults.clone(),
             titlebar: self.titlebar,
             caret_read: self.caret_read,
+            window_size_read: Some(self.window_size_read),
             wm_state_read: Some(self.wm_state_read),
             primary_pointer_read: Some(self.primary_pointer_read),
             layout_reads: self.layout_reads,
@@ -276,10 +282,13 @@ impl Measurement<'_> {
             system_languages: this.system_languages.clone(),
             system_reduced_motion: this.system_reduced_motion,
             pointer_locked: this.pointer_locked,
+            pointer_mode: this.pointer_mode,
             reduced_motion: this.system_reduced_motion,
             time_scale: this.time_scale,
             zoom: 1.0,
             defaults: Default::default(),
+            window_size: this.window_size,
+            window_size_read: std::cell::Cell::new(false),
             caret: this.caret.clone(),
             caret_read: std::cell::Cell::new(false),
             wm_state: this.wm_state,
@@ -296,7 +305,7 @@ impl Measurement<'_> {
             let cx = fresh_cx(self);
             #[cfg(feature = "hot")]
             let emptied = self.memo.emptied();
-            let memo = crate::memo::enter(std::mem::take(self.memo), self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), cx.caret.clone(), cx.layout.clone());
+            let memo = crate::memo::enter(std::mem::take(self.memo), self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
             let view_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::View);
             // The view and the rows it builds measure text with the window's own text system.
             #[cfg(not(feature = "hot"))]
@@ -322,7 +331,7 @@ impl Measurement<'_> {
                         self.virtual_culled.clear();
                         self.virtual_inputs.clear();
                         let cx = fresh_cx(self);
-                        let memo = crate::memo::enter(emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), cx.caret.clone(), cx.layout.clone());
+                        let memo = crate::memo::enter(emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
                         let (root, cx) = crate::hot::original_only(|| self.root_view(cx));
                         (crate::hot::original_only(|| self.build_tree(root, tx, force_all, keep_windows)), cx, memo)
                     }
@@ -339,6 +348,7 @@ impl Measurement<'_> {
             self.titlebar = cx.titlebar;
             // Reads made by memos this build reused count as made again.
             self.caret_read = cx.caret_read.get() || replayed.caret;
+            self.window_size_read = cx.window_size_read.get() || replayed.window_size;
             self.wm_state_read = cx.wm_state_read.get();
             self.primary_pointer_read = cx.primary_pointer_read.get();
             self.layout_reads = cx.layout_reads.take();
@@ -377,7 +387,11 @@ impl Measurement<'_> {
                     foreground: self.defaults.foreground,
                     missed_virtual_memo: false,
                 };
-                let (root_id, _) = flatten_with_buf(root, None, &mut path_buf, 0, crate::tok::motion::DEFAULT, RowLayout::Free, true, &mut taffy, &mut nodes, scale, &mut memo_ctx);
+                let (root_id, _) = flatten::flatten_with_buf(
+                    root,
+                    flatten::Place::root(),
+                    &mut flatten::FlattenTarget { path_buf: &mut path_buf, taffy: &mut taffy, nodes: &mut nodes, scale, memo_ctx: &mut memo_ctx },
+                );
                 let (pending, reused, taken_paths, missed) = (memo_ctx.pending, memo_ctx.reused, memo_ctx.taken_paths, memo_ctx.missed_virtual_memo);
                 path_buf.clear();
                 self.memo.path_scratch = path_buf;

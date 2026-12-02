@@ -134,7 +134,7 @@ fn hide_while_configuring_advances_after_hidden_and_release_cancels_pending_laye
 fn terminal_gpu_loss_tears_down_a_configuring_layer_and_marks_unavailable() {
     let mut overlay = make_overlay();
     let latch = crate::render::loss_latch::GpuLossLatch::new();
-    overlay.core.gpu_loss_latch = Some(latch.clone());
+    overlay.core.terminal_loss.set_latch(Some(latch.clone()));
     overlay.presence = Presence::Shown { occluded: false };
     let _ = step(&mut overlay.pending_layer.phase, Event::Started { scale: 2 });
     assert!(overlay.has_pending_layer());
@@ -154,11 +154,9 @@ fn display_change_while_configuring_requests_recreation_but_resize_does_not() {
     use crate::overlay::requests::Requests;
 
     let current = DisplayTarget::Native(NativeDisplayId::Wayland(1));
-    let mut resize_req = Requests::default();
-    resize_req.size = Some((300.0, 80.0));
+    let resize_req = Requests { size: Some((300.0, 80.0)), ..Default::default() };
     assert!(!should_recreate_layer(&current, &resize_req, true));
 
-    let mut display_req = Requests::default();
-    display_req.display = Some(DisplayTarget::Native(NativeDisplayId::Wayland(2)));
+    let display_req = Requests { display: Some(DisplayTarget::Native(NativeDisplayId::Wayland(2))), ..Default::default() };
     assert!(should_recreate_layer(&current, &display_req, true));
 }

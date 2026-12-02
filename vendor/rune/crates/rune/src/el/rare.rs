@@ -44,6 +44,34 @@ impl From<bool> for OptionAsAlt {
     }
 }
 
+/// Content purpose hint published to the platform input method while an
+/// [`El::ime_cursor`](crate::El::ime_cursor) caret holds the input method
+/// ([`El::ime_purpose`](crate::El::ime_purpose)).
+///
+/// Mirrors winit's `ImePurpose` (`Normal`, `Password`, `Terminal`). Used on Wayland
+/// (`zwp_text_input_v3.set_content_type`), where compositors and virtual keyboards adapt
+/// their input behaviour to the surface (for example, KDE Plasma Keyboard skips its
+/// hold-key accent popup for `Terminal` so key repeat works while IME composition stays
+/// available). Ignored on platforms where winit does not expose IME purpose.
+///
+/// ```
+/// use rune::{ImePurpose, el};
+///
+/// let caret = el().ime_cursor().ime_purpose(ImePurpose::Terminal);
+/// # let _ = caret;
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ImePurpose {
+    /// Ordinary text input (the default).
+    #[default]
+    Normal,
+    /// Password or secret input.
+    Password,
+    /// Terminal input.
+    Terminal,
+}
+
 /// Element fields most elements leave at their defaults.
 #[derive(Clone)]
 pub(crate) struct ElCold {
@@ -65,8 +93,12 @@ pub(crate) struct ElCold {
     pub(crate) lead: Option<(Spring, Spring)>,
     /// `El::animated_changes`: an ancestor's `El::instant_changes` stops here.
     pub(crate) animated_changes: bool,
+    /// `El::instant_entrances`: what this subtree gains mounts whole.
+    pub(crate) instant_entrances: bool,
     /// `El::ime_option_as_alt` / `El::ime_option_as_alt_mode`.
     pub(crate) option_as_alt: OptionAsAlt,
+    /// `El::ime_purpose`.
+    pub(crate) ime_purpose: ImePurpose,
     /// `El::window_resize` edge, read when `ElFlags` holds the resize tag.
     pub(crate) window_resize: Option<crate::ResizeEdge>,
     pub(crate) transition: Option<Box<Transition>>,
@@ -81,6 +113,7 @@ pub(crate) struct ElCold {
     /// starts on.
     pub(crate) wheel_scrolls: Option<Box<str>>,
     /// `El::bind_path`: runs during flattening once this element's full tree path is known.
+    #[allow(clippy::type_complexity)]
     pub(crate) on_path: Option<Rc<dyn Fn(&str, &mut crate::el::PathBind)>>,
     pub(crate) sticky: Option<Box<Sticky>>,
     pub(crate) scroll_edges: ScrollEdges,
@@ -110,6 +143,10 @@ pub(crate) struct ElCold {
     pub(crate) help_cut: bool,
     /// `El::help_side`: the side the tooltip shows on; None for under the element.
     pub(crate) help_side: Option<crate::Side>,
+    /// `El::help_delay`: seconds before the tooltip shows; None for `HelpLook::delay` / `Runtime::help_delay`.
+    pub(crate) help_delay: Option<f64>,
+    /// `El::help_anchor`: key or key path of the element the tooltip places against; None for this element.
+    pub(crate) help_anchor: Option<String>,
     /// `El::help_open`: the tooltip shows whatever the pointer does.
     pub(crate) help_open: bool,
     pub(crate) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
@@ -152,7 +189,9 @@ impl Empty for ElCold {
         opacity_motion: None,
         lead: None,
         animated_changes: false,
+        instant_entrances: false,
         option_as_alt: OptionAsAlt::None,
+        ime_purpose: ImePurpose::Normal,
         window_resize: None,
         transition: None,
         transition_motion: None,
@@ -181,6 +220,8 @@ impl Empty for ElCold {
         help_icons: Vec::new(),
         help_cut: false,
         help_side: None,
+        help_delay: None,
+        help_anchor: None,
         help_open: false,
         material: None,
         aspect_fit: 0.0,

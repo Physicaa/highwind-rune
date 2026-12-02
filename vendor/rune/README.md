@@ -1,10 +1,10 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`bf546c9688c9d2cdcdb2663c3b6bb258b8419bbe` (MIT, see `LICENSE`). Its `Cargo.toml`
+`8a40d595204b5cdf53dff8306b263856ecee5237` (MIT, see `LICENSE`). Its `Cargo.toml`
 expands inherited package fields and dependencies, pins internal dependencies
 to that revision, and drops the standalone crate's workspace lint reference.
-All other Rune crates and the eight upstream registry patches come from the
+All other Rune crates and the nine upstream registry patches come from the
 same git revision.
 
 Rex Rune enables `accessibility`, `dbus`, `metal-backend`, `ogg-audio`, `svg`,
@@ -24,20 +24,30 @@ both Linux and wasm at this revision.
   `src/el/tx/appearance.rs`, and `src/runtime/frame/latch.rs` populates it.
 - **Presentation override:** upstream [#2681](https://github.com/anomalyco/rune/pull/2681)
   chooses Mailbox when a frame-callback-paced Wayland surface advertises it,
-  including paced overlays, and AutoVsync otherwise by default. Rune's new
-  macOS `App::vsync(false)` still selects AutoNoVsync for an absent, automatic,
-  invalid or unsupported override. `RUNE_PRESENT_MODE`
+  including paced overlays, and AutoVsync otherwise by default. Rune's
+  `App::vsync(false)`, now honoured on every desktop platform, still selects
+  AutoNoVsync for an absent, automatic, invalid or unsupported override.
+  `RUNE_PRESENT_MODE`
   (`auto`, `fifo`, `fifo-relaxed`, `mailbox`, `immediate`) overrides that
   choice only for native top-level windows. Creation, recovery, reattachment
   and Windows CPU-to-GPU handover use the capabilities Rune already queried.
   Embedded surfaces and overlays always keep upstream policy.
   The Rex-only `src/window/present.rs` implements the override;
-  `src/window/surface.rs`, `src/window/host/{create,gpu_loss}.rs` and
-  `src/window/win32/handover.rs` scope it. `src/window.rs` and `src/lib.rs` expose
-  `PresentChoice` and `choose_present` for Rex's tests. `present_mode` and
+  `src/window/surface.rs` and the `top_level` field of upstream's shared
+  `SurfaceParams` in `src/window/surface/setup.rs` scope it: native windows set
+  it in `src/window/host/create/{gpu,surface}.rs` and
+  `src/window/host/gpu_loss.rs`, overlays clear it in `src/overlay/surface.rs`,
+  and `src/window/win32/handover{.rs,/thread.rs}` asks for it directly.
+  `src/window/mod.rs` and `src/lib.rs` expose `PresentChoice` and
+  `choose_present` for Rex's tests. `present_mode` and
   `present_mode_with` are also compiled on wasm so the platform-independent
   test API can reuse Rune's policy. Surface configuration and environment
   reads still compile only on native targets.
+- **IME purpose read-back:** `Runtime::ime_purpose` reports the content purpose
+  sent with the frame's `ime_area` (`El::ime_purpose`), beside the public
+  `ime_area` field, so Rex's headless tests can check that the terminal caret
+  advertises `ImePurpose::Terminal` and text fields keep `Normal`. Read-only;
+  nothing in Rune's behaviour changes. File: `src/runtime/api/elements.rs`.
 - **Optional GSettings session-bus loss ([#79](../../docs/investigations/79-session-bus-loss.md)):**
   clear GIO's exit-on-close flag before creating GSettings in the shared
   preference reader. This now covers animation, double-click interval, contrast,

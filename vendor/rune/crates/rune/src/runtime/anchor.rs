@@ -291,6 +291,7 @@ fn clamp_max_height(style: &mut rune_taffy::CompactStyle, max_h: f32) {
 
 /// Resolved `(Side, Align)` of anchored overlay `i` against anchor `j` and optional boundary `b`,
 /// accounting for inherited zoom when present.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolved_placement(
     nodes: &[Node],
     scrolls: &HashMap<NodeId, ScrollState>,
@@ -614,7 +615,11 @@ impl RuntimeCore {
             [d[0], d[1], d[0] + d[2], d[1] + d[3]]
         } else {
             let t = sticky::anchored_target(&self.tree.nodes, &self.scroll.scrolls, b, vp);
-            node_zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, b, t, vp)
+            let mut r = node_zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, b, t, vp);
+            let dy = self.root_y_offset();
+            r[1] += dy;
+            r[3] += dy;
+            r
         };
         intersect_window(raw, vp)
     }
@@ -631,7 +636,11 @@ impl RuntimeCore {
         let d = self.paint.drawn[j];
         let target = if d != [0.0; 4] { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else {
             let t = sticky::anchored_target(&self.tree.nodes, &self.scroll.scrolls, j, self.viewport);
-            if k == 1.0 { t } else { zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, j, t, self.viewport) }
+            let mut r = if k == 1.0 { t } else { zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, j, t, self.viewport) };
+            let dy = self.root_y_offset();
+            r[1] += dy;
+            r[3] += dy;
+            r
         };
         let bounds = self.anchored_bounds_drawn(i);
         let motion = self.tree.nodes[j].parent.and_then(|jp| self.paint.inh_scratch.get(jp)).map_or(ScaleMotion::Still, |h| h.scale_motion);
@@ -648,7 +657,7 @@ impl RuntimeCore {
         let (ax, ay, _, _) = anchor_position(a, target, (w, h), bounds);
         let pivot = attach_point(a, target, [ax, ay, ax + w, ay + h]);
         let world = self.scene.world(self.tree.nodes[i].id).unwrap_or(p.rect);
-        (pinh.rigid, pcold.snap_steady, pcold.snap_layer) = ([0.0; 2], [0.0; 2], 0);
+        (pinh.rigid, pcold.snap_steady, pcold.snap_phase, pcold.snap_layer) = ([0.0; 2], [0.0; 2], 0.0, 0);
         if k == 1.0 {
             (pinh.dx, pinh.dy) = (ax - world.x, ay - world.y);
             (pinh.scale, pcold.anchor, pcold.anchor_to) = (1.0, [0.0; 2], [0.0; 2]);

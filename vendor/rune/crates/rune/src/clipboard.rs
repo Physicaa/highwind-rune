@@ -269,6 +269,7 @@ struct Notify { changed: Arc<AtomicBool>, wake: Waker }
 impl Notify {
     fn send(&self) { self.changed.store(true, Ordering::SeqCst); (self.wake)(); }
 }
+#[allow(clippy::large_enum_variant, reason = "one request at a time, made and consumed on the clipboard thread")]
 enum Request {
     #[cfg(not(target_arch = "wasm32"))]
     Shutdown,
@@ -352,6 +353,9 @@ impl Client {
     pub(crate) fn receive_core(&self, rt: &mut crate::runtime::RuntimeCore) -> bool {
         let mut received = self.changed.swap(false, Ordering::SeqCst);
         for reply in self.replies.try_iter() { deliver(rt, reply); received = true; }
+        // The primary selection's text is wanted: the next frame builds it (`serve_primary`).
+        #[cfg(target_os = "linux")]
+        { received |= rt.edit.primary.wanted; }
         received
     }
 }
