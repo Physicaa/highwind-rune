@@ -2,7 +2,8 @@
 //! sliding highlight, scroll thumbs and hint lines.
 use super::{keycaps::keycaps, program_icons::ProgramIcon, theme::*, workspace::Workspace};
 use rune::{
-    Color, Cursor, El, Icon, KeyEvent, Live, LiveText, ScrollPos, Tx, col, el, icon, row, text,
+    Color, Cursor, El, Icon, KeyEvent, Live, LiveText, ScrollPos, Span, Tx, col, el, icon, row,
+    text,
 };
 
 pub fn glyph(i: &'static Icon, size: f32, color: Color) -> El {
@@ -178,6 +179,8 @@ pub struct Row<'a> {
     /// The surface's own highlight id, so it slides within one list only.
     pub surface: &'a str,
     pub label: &'a str,
+    /// The bytes of `label` a search matched ([`match_spans`]).
+    pub highlights: &'a [std::ops::Range<usize>],
     pub detail: &'a str,
     /// Optional cap on the detail column width; truncates with a tooltip and drops the empty
     /// chevron column when `followup` is false.
@@ -234,6 +237,38 @@ pub fn highlight(id: &str, radius: f32, destructive: bool) -> El {
         .matched(id.to_owned())
         .transition(no_presence())
         .motion(SNAPPY)
+}
+
+/// The characters of `label` a search matched (`highlights`, byte ranges), heavier than the
+/// rest and in a tone that keeps 4.5:1 on the row: the accent's, or `DANGER`'s on a
+/// destructive row, each moved toward `INK` where the palette needs it. A selected destructive
+/// row keeps them in `INK`, as its label is, and a disabled row in `MUTED`. Ranges that are
+/// not whole characters of `label` are left out.
+pub fn match_spans(
+    label: &str,
+    highlights: &[std::ops::Range<usize>],
+    enabled: bool,
+    danger: bool,
+    selected: bool,
+) -> Vec<Span> {
+    let p = palette();
+    let (weight, color) = match (enabled, danger, selected) {
+        (false, ..) => (600., p.muted),
+        (true, false, false) => (620., p.match_ink),
+        (true, false, true) => (700., p.match_ink_selected),
+        (true, true, false) => (620., p.match_danger),
+        (true, true, true) => (700., p.match_danger_selected),
+    };
+    highlights
+        .iter()
+        .filter(|r| {
+            r.start < r.end
+                && r.end <= label.len()
+                && label.is_char_boundary(r.start)
+                && label.is_char_boundary(r.end)
+        })
+        .map(|r| Span::new(r.start, r.end).weight(weight).color(rgb(color)))
+        .collect()
 }
 
 /// A list row. The keyboard highlight follows the pointer, so exactly one row is lit.
@@ -334,6 +369,13 @@ pub fn list_row(
     let label = text(r.label.to_owned())
         .font(if r.selected { medium(13.) } else { ui(13.) })
         .color(fg)
+        .spans(match_spans(
+            r.label,
+            r.highlights,
+            r.enabled,
+            r.danger,
+            r.selected,
+        ))
         .truncate();
     let (label, columns) = match r.columns {
         // A box as wide as the label, so the row never shrinks it; the label is cut only

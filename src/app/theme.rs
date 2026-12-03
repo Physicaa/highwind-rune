@@ -61,6 +61,14 @@ pub struct Palette {
     kit: OnceLock<Kit>,
     selection_strength: f32,
     pub button_end: u32,
+    /// The characters a search matched in a list row's label, on the popover and on the
+    /// selected row: `ACCENT`, moved toward `INK` until it keeps 4.5:1 on each.
+    pub match_ink: u32,
+    pub match_ink_selected: u32,
+    /// The same on a destructive row: `DANGER` on the popover, and `INK` on its selected
+    /// tint, as the selected row's label is.
+    pub match_danger: u32,
+    pub match_danger_selected: u32,
 }
 impl std::ops::Deref for Palette {
     type Target = PaletteSpec;
@@ -92,8 +100,19 @@ pub fn resolved_palette(id: &ChromeTheme, theme: &ResolvedTheme) -> Arc<Palette>
 
 impl Palette {
     fn new(spec: PaletteSpec) -> Self {
+        use rex_rune::color::{over, readable};
+        let selection_strength = selection_strength(&spec);
+        let selected = over(
+            spec.accent,
+            spec.popover,
+            SELECTION_FILL * selection_strength,
+        );
         Self {
-            selection_strength: selection_strength(&spec),
+            selection_strength,
+            match_ink: readable(spec.accent, spec.popover, spec.ink, 4.55),
+            match_ink_selected: readable(spec.accent, selected, spec.ink, 4.55),
+            match_danger: readable(spec.danger, spec.popover, spec.ink, 4.55),
+            match_danger_selected: spec.ink,
             button_end: rex_rune::color::readable(
                 mix(spec.accent2, spec.accent, 0.55),
                 spec.on_accent,
@@ -655,6 +674,21 @@ mod tests {
                     "{name}: keycaps on the {kind}"
                 );
                 assert!(contrast(tone, p.popover) >= 3., "{name}: {kind} outline");
+            }
+            // The letters a search matched, on a resting and on a selected row.
+            let lit = over(p.accent, p.popover, selection(false).0.a);
+            let lit_danger = over(p.danger, p.popover, selection(true).0.a);
+            for (what, ink, under) in [
+                ("match", p.match_ink, p.popover),
+                ("selected match", p.match_ink_selected, lit),
+                ("destructive match", p.match_danger, p.popover),
+                (
+                    "selected destructive match",
+                    p.match_danger_selected,
+                    lit_danger,
+                ),
+            ] {
+                assert!(contrast(ink, under) >= 4.5, "{name}: {what}");
             }
             // Trouble always carries a word; Gruvbox's brightest red is 4.3:1 on its ground.
             for (word, color) in [("warning", p.warning), ("danger", p.danger)] {

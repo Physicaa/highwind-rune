@@ -28,6 +28,7 @@ mod input;
 mod integrations;
 mod keycaps;
 mod keys;
+mod matching;
 mod navigation;
 mod notify;
 mod server_page;

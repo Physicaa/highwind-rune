@@ -2,6 +2,7 @@
 //! Rex server answers over the tailnet (built-in Tailscale, `tailscale serve`, or a listener on
 //! its tailnet address) is attached to directly; any other is reached by forwarding its Rex
 //! socket over SSH as a user you name (Tailscale SSH needs no keys).
+use super::matching;
 use super::panel::{Entry, Form, Intent, PanelKind};
 use super::theme::*;
 use super::workspace::Workspace;
@@ -389,17 +390,6 @@ impl Workspace {
             if m.this_machine || m.is_ios() {
                 continue;
             }
-            if !format!(
-                "{} {} {}",
-                m.name,
-                m.address,
-                m.host_name.as_deref().unwrap_or("")
-            )
-            .to_lowercase()
-            .contains(lower)
-            {
-                continue;
-            }
             let words = self.machine_words(c);
             let found = Self::found_rex(c);
             let found_saved =
@@ -416,6 +406,18 @@ impl Workspace {
                 _ => &MOON,
             });
             e.current = !words.added.is_empty();
+            // By its name, or by its address or DNS name as typed: letters scattered through
+            // an address are not a search for it.
+            let address = format!("{} {}", m.address, m.host_name.as_deref().unwrap_or(""));
+            let Some(key) = matching::label(lower, &mut e).or_else(|| {
+                format!("{} {address}", m.name)
+                    .to_lowercase()
+                    .contains(lower)
+                    .then_some(matching::UNLIT)
+            }) else {
+                continue;
+            };
+            let e = (e, key);
             match words.group {
                 REX_SERVERS => rex.push(e),
                 TAILNET => online.push(e),
@@ -425,6 +427,7 @@ impl Workspace {
         let mut entries = rex;
         entries.extend(online);
         entries.extend(offline);
+        let mut entries = matching::rank_in_groups(entries);
         let mut manual = Entry::new("Enter an endpoint…", "", "", Intent::AddHostManually);
         manual.footer = true;
         entries.push(manual);

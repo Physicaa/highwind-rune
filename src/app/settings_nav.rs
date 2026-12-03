@@ -2,13 +2,16 @@
 //! Existing sections plus Advanced font settings; no placeholder pages or shortcut action search.
 //! The row registry is read from settings_kit's labelled rows, not a second copy of UI text.
 use super::{
+    matching,
     panel::{PanelKind, SettingsSection},
     theme::*,
     workspace::Workspace,
 };
+use rex_rune::fuzzy;
 use rune::{El, Key, KeyEvent, SpringPair, TextEdit, Transition, Tx, el};
 use std::{
     cell::{Cell, RefCell},
+    ops::Range,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -127,6 +130,8 @@ struct Indexed {
 pub struct Hit {
     pub page: Page,
     pub label: String,
+    /// The bytes of `label` the search matched.
+    pub highlights: Vec<Range<usize>>,
     /// The section containing a row; empty for a page result.
     pub place: String,
     /// The hit is a row of `page`, to mark once the page shows.
@@ -371,36 +376,74 @@ pub fn draw(s: &Workspace, page: Page) -> El {
 }
 
 /// How well `query` (lower case; `words` are its parts) finds something named `label` that
-/// also carries `more`: lower is better, None is no match.
-fn rank(query: &str, words: &[&str], label: &str, more: &str) -> Option<u8> {
+/// also carries `more`: lower is better, None is no match. With it, where a fuzzy match sorts
+/// among equals, and the bytes of `label` to highlight.
+fn rank(
+    query: &str,
+    words: &[&str],
+    label: &str,
+    more: &str,
+) -> Option<(u8, matching::Key, Vec<Range<usize>>)> {
+    let shown = label;
     let label = label.to_lowercase();
     let named: Vec<&str> = label
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .collect();
+    // Settings' labels are long and many: letters scattered after a skip must each start a
+    // word, or a search for one setting lists others.
+    let initials = |query: &str| {
+        fuzzy::match_crisp(query, shown).filter(|found| found.contiguous || found.word_starts)
+    };
+    let whole = initials(query);
+    let each: Vec<Option<fuzzy::Match>> = words.iter().map(|word| initials(word)).collect();
+    let lit = || match &whole {
+        Some(found) => found.ranges(shown),
+        None => fuzzy::merge_ranges(
+            each.iter()
+                .flatten()
+                .flat_map(|f| f.ranges(shown))
+                .collect(),
+        ),
+    };
+    let plain = (std::cmp::Reverse(0), 0, 0);
     // The label begins with the query, or holds its words whole and in order: `font` finds
     // `Terminal font` as well as it finds `Font size`.
-    if label.starts_with(query)
+    let tier = if label.starts_with(query)
         || named
             .windows(words.len())
             .any(|run| run.iter().zip(words).all(|(word, typed)| word == typed))
     {
-        return Some(0);
-    }
-    if named.iter().any(|word| word.starts_with(query)) {
-        return Some(1);
-    }
-    if label.contains(query) {
-        return Some(2);
-    }
-    if words.iter().all(|word| label.contains(word)) {
-        return Some(3);
-    }
-    let more = more.to_lowercase();
-    words
-        .iter()
-        .all(|word| label.contains(word) || more.contains(word))
-        .then_some(4)
+        0
+    } else if named.iter().any(|word| word.starts_with(query)) {
+        1
+    } else if label.contains(query) {
+        2
+    } else if words.iter().all(|word| label.contains(word)) {
+        3
+    } else if let Some(found) = &whole {
+        // The label's letters in order, as an abbreviation: `fsize` finds Font size.
+        let key = fuzzy::rank_key(found, shown.chars().count());
+        return Some((4, key, lit()));
+    } else if each.iter().all(Option::is_some) {
+        let score = each.iter().flatten().map(|f| f.score).sum();
+        let span = each.iter().flatten().map(|f| f.span).sum();
+        let key = (std::cmp::Reverse(score), span, shown.chars().count());
+        return Some((4, key, lit()));
+    } else {
+        // Words the row's helper, section or page hold are not on screen, so they are found
+        // as typed.
+        let more = more.to_lowercase();
+        if !words
+            .iter()
+            .zip(&each)
+            .all(|(word, found)| found.is_some() || more.contains(word))
+        {
+            return None;
+        }
+        5
+    };
+    Some((tier, plain, lit()))
 }
 
 /// Pages by title and keywords, rows by label, helper and section. Best match first;
@@ -413,12 +456,15 @@ fn search(index: &[Indexed], query: &str, ssh_available: bool) -> Vec<Hit> {
     }
     let mut hits = Vec::new();
     for page in Page::all() {
-        if let Some(rank) = rank(&query, &words, page.title(), keywords(page, ssh_available)) {
+        if let Some((rank, key, highlights)) =
+            rank(&query, &words, page.title(), keywords(page, ssh_available))
+        {
             hits.push((
-                rank,
+                (rank, key),
                 Hit {
                     page,
                     label: page.title().into(),
+                    highlights,
                     place: String::new(),
                     row: false,
                 },
@@ -433,12 +479,13 @@ fn search(index: &[Indexed], query: &str, ssh_available: bool) -> Vec<Hit> {
             continue;
         }
         let more = format!("{} {} {}", found.helper, found.heading, found.page.title());
-        if let Some(rank) = rank(&query, &words, &found.label, &more) {
+        if let Some((rank, key, highlights)) = rank(&query, &words, &found.label, &more) {
             hits.push((
-                rank,
+                (rank, key),
                 Hit {
                     page: found.page,
                     label: found.label.clone(),
+                    highlights,
                     place: found.page.title().into(),
                     row: true,
                 },
@@ -771,5 +818,52 @@ mod tests {
             search(&index, "identityagent", false).is_empty(),
             "IdentityAgent alias must not match when SSH is unavailable"
         );
+    }
+
+    #[test]
+    fn search_finds_a_label_by_its_initials_after_the_named_rows() {
+        let index = [
+            Indexed {
+                page: TERMINAL,
+                heading: "Typography".into(),
+                label: "Font size".into(),
+                helper: String::new(),
+            },
+            Indexed {
+                page: TERMINAL,
+                heading: "Selection".into(),
+                label: "Copy on selection".into(),
+                helper: String::new(),
+            },
+            Indexed {
+                page: TERMINAL,
+                heading: "Typography".into(),
+                label: "Fallback order".into(),
+                helper: "Also font size.".into(),
+            },
+        ];
+        let found = search(&index, "fsize", true);
+        let labels: Vec<&str> = found.iter().map(|hit| hit.label.as_str()).collect();
+        assert_eq!(labels, ["Font size"]);
+        let lit: Vec<&str> = found[0]
+            .highlights
+            .iter()
+            .map(|r| &found[0].label[r.clone()])
+            .collect();
+        assert_eq!(lit, ["F", "size"]);
+        // Letters after a skip must start words: osc is not Copy On SeleCtion.
+        assert!(search(&index, "osc", true).is_empty());
+        // A word the label holds is lit; one only the helper holds is not.
+        let found = search(&index, "fallback font", true);
+        let row = found
+            .iter()
+            .find(|hit| hit.label == "Fallback order")
+            .expect("the row");
+        let lit: Vec<&str> = row
+            .highlights
+            .iter()
+            .map(|r| &row.label[r.clone()])
+            .collect();
+        assert_eq!(lit, ["Fallback"]);
     }
 }
