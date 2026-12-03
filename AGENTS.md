@@ -157,9 +157,10 @@ Some probes connect to the configured Rex server and create sessions there. Of t
 
 ## Vendored patches
 
-`vendor/rune`, `vendor/rexrs` and `vendor/ghostty-vt` are upstream snapshots plus small, documented patches, wired in through `[patch]` in `Cargo.toml`. Rules:
+`vendor/rune`, `vendor/rexrs`, `vendor/ghostty-vt`, `vendor/winit` and `vendor/fontique` are upstream snapshots plus small, documented patches, wired in through `[patch]` in `Cargo.toml`. Rules:
 
-- Keep each patch minimal and describe it in the vendor directory's README (`vendor/rune/README.md`, `vendor/rexrs/REX-RUNE.md`, `vendor/ghostty-vt/REX-RUNE.md`). Only the `rune` crate is vendored from Rune; the other crates and nine registry patches use its pinned git revision.
+- Keep each patch minimal and describe it in the vendor directory's [README](vendor/rune/README.md) or `REX-RUNE.md`. Rune's workspace crates and registry patches use its pinned git revision, except for the local `rune` crate and [winit copy](vendor/winit/REX-RUNE.md), which fixes XKB modifiers on libxkbcommon before 1.8.
+- [Fontique](vendor/fontique/REX-RUNE.md) is the pinned crates.io release. Its Linux catalog keeps installed families visible when fontconfig ranks another family first. Remove the path patch once the registry release used by Rune passes the root `installed_family_survives_prepend_first` test.
 - Do not mix unrelated edits into vendored code; changes that could go upstream should.
 - Preserve upstream license files and attribution. When bumping a pinned revision, update `Cargo.toml`, the vendored copy and its README together, then re-run the tests above. Rex turns Rune's default features off and names the ones it uses, so compare upstream's default list too: a feature that becomes a default there (`x11` did) has to be added in `Cargo.toml` to keep what it carries.
 - The Nix package (`nix/package.nix`) pins fetched sources by hash. A Rune bump also means updating the `rune-kit` hash in `cargoLock.outputHashes`; a `ghostty-vt` bump also means updating the Ghostty source archive and the Zig dependency hash there. The Windows CI job reads the Ghostty archive's URL and hash from the crate's `GHOSTTY.lock` by itself, but the README's "Building on Windows" section quotes both: update them there too.

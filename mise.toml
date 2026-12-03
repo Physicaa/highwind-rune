@@ -14,6 +14,10 @@ sources = [
     "vendor/rexrs/Cargo.toml",
     "vendor/rexrs/src/**/*",
     "vendor/ghostty-vt/**/*",
+    "vendor/winit/Cargo.toml",
+    "vendor/winit/src/**/*",
+    "vendor/fontique/Cargo.toml",
+    "vendor/fontique/src/**/*",
 ]
 outputs = ["target/release/rex-rune", "target/release/.rex-rune-build.stamp"]
 

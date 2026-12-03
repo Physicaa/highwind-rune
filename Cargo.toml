@@ -125,7 +125,9 @@ rexrs = { path = "vendor/rexrs" }
 
 [patch.crates-io]
 # Rune's upstream workspace patches must also apply in its consumers.
-winit = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
+# `winit` is Rex's own copy of the same revision: Linux XKB virtual-modifier
+# resolution there needs the pre-1.8 libxkbcommon fix in vendor/winit/REX-RUNE.md.
+winit = { path = "vendor/winit" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
 parley_engine = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
@@ -136,6 +138,8 @@ accesskit_atspi_common = { git = "https://github.com/anomalyco/rune.git", rev = 
 accesskit_unix = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
 # The pinned C image iterator exposed through a safe Rust render wrapper.
 ghostty-vt = { path = "vendor/ghostty-vt" }
+# Installed families must survive fontconfig substitution (vendor/fontique/REX-RUNE.md).
+fontique = { path = "vendor/fontique" }
 
 [[example]]
 name = "chrome_spike"

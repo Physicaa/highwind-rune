@@ -85,6 +85,69 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn installed_family_survives_prepend_first() {
+        const CHILD: &str = "REX_TEST_FONTCONFIG_PREPEND_FIRST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(installed().any(|entry| entry == ("Inter", false)));
+            assert_eq!(
+                resolve("ibm plex mono"),
+                Some(("IBM Plex Mono", "IBM Plex Mono")),
+                "prepend_first must not hide an explicitly requested installed family"
+            );
+            assert!(installed().any(|entry| entry == ("IBM Plex Mono", true)));
+            return;
+        }
+
+        // Start a fresh process before Rune can cache the host's font catalog.
+        let fixture = crate::app::scratch::Folder::new("fontconfig-prepend-first");
+        std::fs::create_dir(fixture.join("fonts")).unwrap();
+        let assets =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/rune/crates/rune/assets");
+        for font in ["IBMPlexMono-Regular.ttf", "Inter-Medium.ttf"] {
+            std::fs::copy(assets.join(font), fixture.join("fonts").join(font)).unwrap();
+        }
+        let config = fixture.join("fonts.conf");
+        // The first rule supplies the generic alias a system config can add to
+        // a named monospace family. The second mirrors Omarchy's preference.
+        std::fs::write(
+            &config,
+            r#"<fontconfig>
+                <dir prefix="relative">fonts</dir>
+                <cachedir prefix="xdg">fontconfig</cachedir>
+                <match target="pattern">
+                    <test name="family"><string>IBM Plex Mono</string></test>
+                    <edit name="family" mode="append"><string>monospace</string></edit>
+                </match>
+                <match target="pattern">
+                    <test name="family" qual="any"><string>monospace</string></test>
+                    <edit name="family" mode="prepend_first" binding="strong"><string>Inter</string></edit>
+                </match>
+            </fontconfig>"#,
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::platform::fonts::tests::installed_family_survives_prepend_first",
+            ])
+            .env(CHILD, "1")
+            .env("FONTCONFIG_FILE", config)
+            .env("FONTCONFIG_PATH", fixture.path())
+            .env_remove("FONTCONFIG_SYSROOT")
+            .env("XDG_CACHE_HOME", fixture.join("cache"))
+            .env("RUNE_SYSTEM_FONTS", "on")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     #[cfg(target_os = "macos")]
     fn core_text_lists_menlo_helvetica_and_the_system_mono_family() {
         let find = |name| installed().find(|(listed, _)| *listed == name);

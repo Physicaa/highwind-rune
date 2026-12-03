@@ -8,6 +8,9 @@
 
 ### Fixed
 
+- **Alt and Super work again on older Linux systems (#252):** Shortcuts and terminal input now recognise Alt and Super on libxkbcommon versions before 1.8, including Ubuntu 24.04. The XKB probe in Rune and its [winit copy](vendor/winit/REX-RUNE.md) now starts from the virtual modifier and reads the real bits it maps to. Fix contributed by [@adrienlemasle](https://github.com/adrienlemasle).
+- **Selecting terminal text no longer flashes under the pointer (#247):** The pane draws only the selection rows confirmed by Ghostty. Previously, its whole-cell preview and Ghostty's 60% cell threshold disagreed, so a cell could repeatedly enter and leave the highlight during the same drag. Fix contributed by [@adrienlemasle](https://github.com/adrienlemasle).
+- **Linux keeps installed font families visible when fontconfig prefers another family (#249):** The font picker and terminal can resolve an explicitly named installed family even when a `prepend_first` rule ranks another font first, as on Omarchy.
 - **A second window no longer puts back preferences changed in another:** Two Rex Rune windows sharing one `workspace.json`, such as a hidden scratchpad window and a foreground one, each wrote the whole file from what it read at launch. A background save in the untouched window (a host reconnecting, the shared host list syncing, a resize settling or a muted tab being pruned) put the other window's chrome theme and last host back to their old values. A save now writes only the fields that changed in that window since it loaded or last saved, over what the file holds now, under a lock on `workspace.json.lock` and through a temporary file of its own, so the other window's changes and keys from newer versions stay. Saved hosts merge one by one by endpoint, so collapsing or renaming a host in one window never brings back Remote control or script prompts another window turned off, or a host another window removed. If a hand-edited file lists two hosts with one endpoint, a window's change to its hosts is reported as not saved instead of written over them. A host's shared host list link changes as one value, and a file with no hosts keeps its implied local host when a window adds one. Muted tabs merge by host and tab. Turning off Show recently used paths in any window removes the path history from the file, and no other window writes it back while it stays off. A file that exists but can't be read is reported instead of being overwritten. A window also no longer counts a host it fell back to or a rounded sidebar width as a change. A merged save writes its keys in alphabetical order.
 
 ## 0.16.2 - 2026-12-02
@@ -199,7 +202,7 @@ Full floating pane support (server actions, pointer drag, and 8-way edge resize)
 
 - **Floating panes, slice 1: server actions and lifecycle (#136).** Float the focused pane, start a new floating pane, minimize, restore-and-focus, bring a layer to front, return a pane to tiles beside the tab's first tiled pane, and close a floating layer after a confirmation that names every pane in it. Each is a Commands row and one row in the pane menu; that row opens a `Floating layer…` list holding the layer's verbs, and each row there shows its effective shortcut when it is bound, as its Commands row does. The list itself fits at 640×480 with the close last; the longer pane menu still scrolls there. A minimized layer is restored from the Commands list by name, and no default key is bound. `New floating pane` from a pane menu starts its terminal in that menu's tab and folder, not in whichever tab or pane has focus, and a menu whose pane, tab or connection has changed since it was opened says so instead of starting anything elsewhere. A Commands row chosen with the keyboard keeps its own identity while a host wake reorders or shortens the list, and a row that disappears runs nothing rather than the row that took its index. The server owns membership, bounds, order and state: the request asks for a centred rectangle, nothing is drawn or applied ahead of the reply, a captured layer that changed or belongs to an earlier connection is reported instead of retargeted, and a refused request is never retried. These verbs are enabled only on a host whose negotiated Rex API revision is 13 (the revision whose live contract was checked); on 10–12 every row is disabled with that reason and nothing is sent, while attachment, tiled rendering and the rest of the client are unchanged. Pointer drag and edge resize ship in slice 2 above. [Scope, contract and checks](docs/parity-2026-11/M4-floating-layers.md).
 
-- **The active key mode is named in a toolbar chip (#129).** A quiet `mode <name>` chip shows the innermost active mode for as long as it lasts, transient and once modes included. It is named from any accepted entry — a key, a local `client.mode.enter` or the same action returned by a host — rather than from the next key, and it leaves at once on Escape, Exit key mode, Exit all key modes, a once mode's own key, Reload config, or where its host, session, keymap or connection changes: a mode ended by switching away stays ended when that host or session comes back. Long names truncate with the whole name in the tooltip, and in a narrow window the chip is the name alone; the live chip row keeps Settings, Close and both tab arrows in place at 640×480. The chip takes no focus, reserves no terminal space, ignores **Show key sequence hints**, and floats at the top left while the toolbar has no row (the title strip on macOS). Entering a mode no longer shows a notice of its own, because the chip now says it for the mode's whole life. Key routing, releases, remote availability and terminal geometry are unchanged. [Scope and checks](docs/parity-2026-11/key-mode-chip.md).
+- **The active key mode is named in a toolbar chip (#129).** A quiet `mode <name>` chip shows the innermost active mode for as long as it lasts, transient and once modes included. It is named from any accepted entry (a key, a local `client.mode.enter` or the same action returned by a host) rather than from the next key, and it leaves at once on Escape, Exit key mode, Exit all key modes, a once mode's own key, Reload config, or where its host, session, keymap or connection changes: a mode ended by switching away stays ended when that host or session comes back. Long names truncate with the whole name in the tooltip, and in a narrow window the chip is the name alone; the live chip row keeps Settings, Close and both tab arrows in place at 640×480. The chip takes no focus, reserves no terminal space, ignores **Show key sequence hints**, and floats at the top left while the toolbar has no row (the title strip on macOS). Entering a mode no longer shows a notice of its own, because the chip now says it for the mode's whole life. Key routing, releases, remote availability and terminal geometry are unchanged. [Scope and checks](docs/parity-2026-11/key-mode-chip.md).
 
 ### Fixed
 
@@ -520,7 +523,7 @@ Verify the metadata signatures before checking package hashes. See the [README's
 
 See [preview.14 compatibility notes](docs/server-preview14.md) for the exact protocol diff, test results and deferred features.
 
-## 0.4.0 — 2026-11-09
+## 0.4.0 - 2026-11-09
 
 Changes since 0.3.2, including work adapted from [Joe Goldin](https://github.com/joegoldin) ([joegoldin/rex-rune](https://github.com/joegoldin/rex-rune)), [Lily](https://github.com/kitten-lily) ([kitten-lily/rex-rune](https://github.com/kitten-lily/rex-rune)) and [Andrea Zito (nivox)](https://github.com/nivox). Thank you; their contributions are credited below and in the commits.
 
@@ -550,16 +553,16 @@ Changes since 0.3.2, including work adapted from [Joe Goldin](https://github.com
 - Terminal sizes, themes and activity are restored before refreshing shortcuts after reconnect. Local action-request errors no longer disconnect the host, returned actions can finish after pane-focus updates, and changed overrides also reach hosts that were offline.
 - The X11 smoke test now holds modifiers through key releases and checks pointer selection at the correct cell boundary. It requires an explicit disposable server and stubs tailnet discovery rather than contacting real tailnet machines.
 
-## 0.3.2 — 2026-11-06
+## 0.3.2 - 2026-11-06
 
 - First prebuilt Linux releases for x86-64 and ARM64: user-installable tarballs and Debian/Ubuntu packages, with SHA-256 checksums.
 - Automated native builds and tests on Ubuntu 24.04. No application behavior changes since 0.3.1.
 
-## 0.3.1 — 2026-11-06
+## 0.3.1 - 2026-11-06
 
 - Only Rex API revisions 10 and 11 are supported; servers older than revision 10 are refused with a message to update Rex. The revision-7 and revision-8 compatibility paths and `scripts/revision8-check.py` are gone.
 
-## 0.3.0 — 2026-11-06
+## 0.3.0 - 2026-11-06
 
 Changes since the 0.2.0 public release on 2026-11-01. Many of them come from two forks; thank you to [Joe Goldin](https://github.com/joegoldin) ([joegoldin/rex-rune](https://github.com/joegoldin/rex-rune)) and [Lily](https://github.com/kitten-lily) ([kitten-lily/rex-rune](https://github.com/kitten-lily/rex-rune)), credited on each item below and as authors or co-authors of the commits.
 

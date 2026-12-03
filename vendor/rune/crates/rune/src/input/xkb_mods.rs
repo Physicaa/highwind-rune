@@ -101,24 +101,17 @@ pub(crate) const fn resolve_mod_masks(raw: RawModMasks) -> ResolvedModMasks {
     ResolvedModMasks { alt, super_mod, hyper, meta }
 }
 
-/// Probes a virtual modifier's real-modifier bitmask using a callback that reports whether the
-/// virtual modifier is active when `depressed` is set as the sole depressed real-modifier mask.
-/// Handles unmapped (0), single-bit, and multi-bit virtual modifier mappings.
-pub(crate) fn probe_vmod_mask(mut is_active: impl FnMut(u32) -> bool) -> u32 {
-    let mut mask = 0u32;
-    for bit in 0..8u32 {
-        if is_active(1u32 << bit) {
-            mask |= 1u32 << bit;
-        }
-    }
-    if mask == 0 && is_active(0xff) {
-        for bit in 0..8u32 {
-            if !is_active(0xff & !(1u32 << bit)) {
-                mask |= 1u32 << bit;
-            }
-        }
-    }
-    mask
+/// Resolves a virtual modifier's real-modifier bitmask by setting its own bit as the sole
+/// depressed modifier and reading the effective mask back. Handles unmapped (0), single-bit,
+/// and multi-bit virtual modifier mappings.
+///
+/// `xkb_state_update_mask` maps a virtual modifier's bit onto the real modifiers it is bound
+/// to, in every released `libxkbcommon`. Asking the reverse way round, whether the virtual
+/// modifier's index is active after setting a real modifier, only follows that mapping from
+/// 1.8. Earlier versions answer 0 for virtual modifiers, `Alt` included.
+pub(crate) fn probe_vmod_mask(mut effective_for: impl FnMut(u32) -> u32, index: u32) -> u32 {
+    // The callers compare real modifier bits, so discard the virtual bits.
+    effective_for(1u32 << index) & 0xff
 }
 
 /// Probes an `xkbcommon` keymap once to resolve disjoint `Alt`, `Super`, `Hyper`, and `Meta`
@@ -135,10 +128,13 @@ pub(crate) fn resolve_keymap_masks(keymap: &xkbcommon::xkb::Keymap) -> ResolvedM
         if idx < 8 {
             return Some(1u32 << idx);
         }
-        Some(probe_vmod_mask(|depressed| {
-            probe.update_mask(depressed, 0, 0, 0, 0, 0);
-            probe.mod_index_is_active(idx, xkb::STATE_MODS_EFFECTIVE)
-        }))
+        Some(probe_vmod_mask(
+            |depressed| {
+                probe.update_mask(depressed, 0, 0, 0, 0, 0);
+                probe.serialize_mods(xkb::STATE_MODS_EFFECTIVE)
+            },
+            idx,
+        ))
     };
     let raw = RawModMasks {
         alt: mask_for("Alt"),
@@ -276,10 +272,23 @@ mod tests {
     }
 
     #[test]
-    fn probe_vmod_mask_recovers_unmapped_single_and_multi_bit_mappings() {
-        assert_eq!(probe_vmod_mask(|_| false), 0);
-        assert_eq!(probe_vmod_mask(|dep| (dep & MOD3) == MOD3), MOD3);
-        assert_eq!(probe_vmod_mask(|dep| (dep & (MOD3 | MOD4)) == (MOD3 | MOD4)), MOD3 | MOD4);
-        assert_eq!(probe_vmod_mask(|dep| (dep & (MOD3 | MOD4)) != 0), MOD3 | MOD4);
+    fn probe_vmod_mask_reads_the_real_bits_a_virtual_modifier_maps_onto() {
+        // Unmapped: nothing real turns on.
+        assert_eq!(probe_vmod_mask(|_| 0, 9), 0);
+        // A virtual modifier bound to one real bit, and to two.
+        assert_eq!(probe_vmod_mask(|_| MOD3, 9), MOD3);
+        assert_eq!(probe_vmod_mask(|_| MOD3 | MOD4, 9), MOD3 | MOD4);
+        // Only the eight real modifier bits are kept.
+        assert_eq!(probe_vmod_mask(|_| 1 << 9 | MOD3, 9), MOD3);
+        // It sets the virtual modifier's own bit, not a real one.
+        let mut set = None;
+        probe_vmod_mask(
+            |depressed| {
+                set = Some(depressed);
+                0
+            },
+            12,
+        );
+        assert_eq!(set, Some(1 << 12));
     }
 }

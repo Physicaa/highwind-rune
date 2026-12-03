@@ -1,4 +1,6 @@
 /target/
+# The vendored winit is built on its own for its XKB unit tests.
+/vendor/winit/target/
 /dist/
 /scripts/__pycache__/
 /resources/program-icons/.new/

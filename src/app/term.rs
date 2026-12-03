@@ -1716,25 +1716,14 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
     };
     let visible = term.visible_rows(m.cell);
     let start = frame.display_row_start(visible);
-    let cols = frame.cols as usize;
     let colors = &look.colors;
     let body = colors.body(frame.bg, frame.bg_from_program);
-    let selection = term.selection.map(|(a, b)| (a.min(b), a.max(b)));
-    let in_copy = frame.copy.is_some();
-    let selected_on = |y: usize| {
-        if y >= frame.cells.len() {
-            None
-        } else if in_copy
-            || (term.selection.is_some() && frame.selection_revision == term.selection_revision)
-        {
-            frame.selection_rows.get(y).copied().flatten()
-        } else {
-            selection.and_then(|(a, b)| {
-                let (row0, row1) = (y * cols, y * cols + cols - 1);
-                (a <= row1 && b >= row0).then(|| (a.max(row0) - row0, b.min(row1) - row0))
-            })
-        }
-    };
+    // The terminal owns the selection, so only its own rows are drawn. Guessing the range
+    // from the pointer between two of its frames meant a second engine with its own rule:
+    // Ghostty leaves out a cell the pointer has not crossed 60% of, and the guess did not,
+    // so each pointer event painted the guess and each answer painted over it, a cell under
+    // the pointer flickering back and forth for the whole drag.
+    let selected_on = |y: usize| frame.selection_rows.get(y).copied().flatten();
     let rows = |mut grid: El, pass: RowPass| {
         for (y, cells) in frame.cells.iter().enumerate().skip(start).take(visible) {
             let selected = selected_on(y);

@@ -493,6 +493,53 @@ fn fractional_cell_widths_preserve_the_pointer_half_for_selection() {
 }
 
 #[test]
+fn a_smooth_drag_never_walks_its_selection_edge_backwards() {
+    let mut pane = Pane::new(b"alpha beta gamma delta", |_| {});
+    let cell = pane.rt.state.metrics().cell;
+
+    // How many cells the pane paints its selection over on the first row.
+    let painted = |rt: &Runtime<Workspace>| -> Option<f32> {
+        let grid = rect(rt, "grid:block:a");
+        let fill = crate::app::theme::rgb(term::TermColors::default().selection_bg);
+        rt.elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting && e.fill == fill && ((e.rect[1] - grid[1]) / cell.1).round() == 0.
+            })
+            .map(|e| (e.rect[2] / cell.0).round())
+    };
+
+    // A press at the left edge, then one cell at a time to the right, as a hand moves. Each
+    // frame that paints must paint at least as much as the frame before: the cell under the
+    // pointer may not flick back and forth between the pane's guess and the terminal's answer.
+    let (x0, y0) = pane.at(0.1);
+    pane.rt.pointer_down(x0, y0);
+    pane.rt.frame(1. / 60.);
+    let mut painted_widths = Vec::new();
+    for col in 1..12 {
+        let (x, y) = pane.at(col as f32 + 0.5);
+        pane.rt.pointer_move(x, y);
+        pane.rt.frame(1. / 60.);
+        painted_widths.extend(painted(&pane.rt));
+        // The worker applies what it was sent and publishes its frame.
+        pane.worker();
+        painted_widths.extend(painted(&pane.rt));
+    }
+    pane.rt.pointer_up(pane.at(11.9).0, pane.at(11.9).1);
+    pane.rt.frame(1. / 60.);
+
+    assert!(
+        painted_widths.windows(2).all(|w| w[1] >= w[0]),
+        "a rightward drag shrank its selection: {painted_widths:?}"
+    );
+    assert_eq!(
+        painted_widths.last().copied(),
+        Some(11.),
+        "the drag selects every cell it crossed: {painted_widths:?}"
+    );
+}
+
+#[test]
 fn a_selection_changed_before_its_text_arrives_is_not_copied() {
     let mut pane = Pane::new(b"alpha beta gamma", |ws| {
         ws.settings.terminal.copy_on_selection = true;
