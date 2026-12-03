@@ -321,6 +321,16 @@ impl Workspace {
         } else {
             sidebar.collapsed()
         };
+        // Another window may share the file: a host fallen back to or a rounded width is not
+        // a choice to write over its. A host named at launch is.
+        if explicit_endpoint.is_none() {
+            settings.last_host = settings.hosts.get(active).map(|h| h.endpoint.clone());
+        }
+        settings.sidebar_width = sidebar.width();
+        settings.sidebar_open = sidebar.is_open();
+        settings
+            .rebase(&["last_host", "sidebar_width", "sidebar_open"])
+            .ok();
         // A theme that can't be read leaves the setting alone: it applies again once its
         // file is back.
         let theme_dirs = ThemeDirs::from_env();
@@ -1407,7 +1417,7 @@ impl Workspace {
             .map(|h| h.endpoint.clone());
         self.settings.sidebar_width = self.sidebar.width();
         self.settings.sidebar_open = self.sidebar.is_open();
-        if let Err(error) = self.settings.save(&self.settings_path) {
+        if let Err(error) = self.settings.save_merged(&self.settings_path) {
             self.notify(format!("Preferences not saved: {error:#}"));
         }
         self.sync_prefetch();
