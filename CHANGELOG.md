@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.16.2 - 2026-12-02
+
+Terminal colours stay still while a program scrolls fast (#243, Refs #242) and Rune moves to `4d7069f2`.
+
 ### Fixed
 
 - **Colours no longer bleed across a terminal row while a program scrolls (#243, Refs #242):** Where two parts of a program's screen share terminal rows, such as OpenCode's side panel and its chat, fast scrolling could paint a row's new chat background in the side panel's colour on the frame the output arrived. With Reduce Motion that colour faded out over about 0.18 s, so the panel's header and progress bar smeared across the chat. Text also took at least 0.1 s to reach its new colour, and with Reduce Motion a cell that took over a blank position faded up from transparent. The terminal's spring for "never animates" was 1 ms long rather than Rune's `Spring::NONE`, the only spring Rune lands at once. The grid's `instant_changes()` already landed layout and the rows and runs it gained or lost; colour changes (fills and text) still ran on that spring, and `.motion(STILL)`, now `Spring::NONE`, is what snaps them. Terminal colours now land on the frame the output arrives, with or without Reduce Motion. The same goes for a program's own background behind the grid, the Settings terminal previews, and the chrome that was already meant to change at once: the focus outline, drag and drop cues, the find bar, sliding highlights' own entrance and exit (their `Transition` uses the same spring), and UI zoom. A headless test reproduces the report's row before and after the scroll, with and without Reduce Motion, on the commit frame and the frame after. #242 stays open until it is confirmed on a release. Thanks to @adrienlemasle for the report and the recording.
