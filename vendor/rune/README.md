@@ -4,8 +4,8 @@
 `4d7069f273a20e5e68065a5542f742a06577b30b` (MIT, see `LICENSE`). Its `Cargo.toml`
 expands inherited package fields and dependencies, pins internal dependencies
 to that revision, and drops the standalone crate's workspace lint reference.
-All other Rune crates and the nine upstream registry patches come from the
-same git revision.
+All other Rune crates and registry patches come from the same git revision,
+with [winit](../winit/REX-RUNE.md) copied locally for the XKB patch below.
 
 Rex Rune enables `accessibility`, `dbus`, `metal-backend`, `ogg-audio`, `svg`,
 `tooling` and `x11`. It does not use Hunspell or Rune's default embedded faces.
@@ -38,6 +38,11 @@ follows whatever layout the desktop holds, so keep the bus out.
 
 ## Local patches
 
+- **XKB virtual modifiers on older libxkbcommon:** `src/input/xkb_mods.rs`
+  reads each virtual modifier's real mask by depressing the virtual bit.
+  This fixes the Wayland layer-shell input path, alongside the same fix
+  in [winit](../winit/REX-RUNE.md) for ordinary windows. Drop both patches
+  when the Rune pin includes [#3435](https://github.com/anomalyco/rune/pull/3435).
 - **System appearance in `Tx`:** native host events already update `Cx::system_dark`
   and wake the frame. `Tx::system_dark` gives the same snapshot to `AppSpec::poll`
   so Rex Rune can change its workspace palette and terminal declaration before
