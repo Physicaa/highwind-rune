@@ -67,4 +67,18 @@ and then shredded with `gshred -u` on shuvbot. SSD/APFS snapshots can defeat phy
 overwrite guarantees; neither exporting nor deleting promises forensic erasure.
 The primary's passphrase was never uploaded to GitHub.
 
+## Nix binary cache (rex-rune on Cachix)
+
+- Substituter: `https://rex-rune.cachix.org`
+- Public signing key:
+  `rex-rune.cachix.org-1:a4YAUumUdnqntmKL5x1x7tg5v6JQ7Th2S8oBIZlO71E=`
+
+Cachix holds and manages the signing key for this cache; no Nix signing secret
+exists in this checkout or in GitHub. CI holds only a per-cache
+`CACHIX_AUTH_TOKEN`, in a dedicated `cachix` GitHub environment whose deployment
+policy allows `master` and `v*` tags only. Pull requests never reach it, and it
+is separate from the `release` environment's minisign and OpenPGP secrets: no
+job uses both. Using the cache is an explicit opt-in, because `flake.nix` omits
+`nixConfig`. See [the Nix guide](../../docs/nix.md#binary-cache-cachix).
+
 See [release setup](../../docs/releases.md) for verification and recovery.

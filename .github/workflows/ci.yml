@@ -1,10 +1,11 @@
 name: CI
 
 # Every pull request and every push to master, on the three platforms the client builds
-# for plus the x86_64-linux Nix flake check. Linux is the released platform and runs
-# everything. macOS builds the app and runs the tests. Windows builds the probes and app
-# and runs the full unit/headless suite. Native Windows UI and server attachment are not
-# tested (docs/plans/cross-platform.md), and aarch64-linux Nix outputs are not built in CI.
+# for plus the x86_64-linux and aarch64-linux Nix flake checks. Linux is the released
+# platform and runs everything. macOS builds the app and runs the tests. Windows builds the
+# probes and app and runs the full unit/headless suite. Native Windows UI and server
+# attachment are not tested (docs/plans/cross-platform.md). Pushes to master also push the
+# final ./result Nix outputs to the rex-rune Cachix cache (docs/nix.md).
 on:
   pull_request:
   push:
@@ -15,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -81,9 +82,21 @@ jobs:
 
   # The flake's package, with the toolchain in flake.lock rather than mise's. Its
   # checkPhase runs fmt, Clippy with -D warnings and the tests inside the Nix sandbox.
+  # Two mutually exclusive jobs: `nix` runs on pull requests and manual dispatches with no
+  # environment and no secrets, and `nix-cachix` runs only on pushes to master, inside the
+  # `cachix` environment that holds CACHIX_AUTH_TOKEN, so a pull request never reaches it.
   nix:
-    name: Nix
-    runs-on: ubuntu-24.04
+    name: Nix (${{ matrix.system }})
+    if: github.event_name != 'push' || github.ref != 'refs/heads/master'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            system: x86_64-linux
+          - runner: ubuntu-24.04-arm
+            system: aarch64-linux
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -96,14 +109,87 @@ jobs:
             sandbox = true
       - name: Verify Nix sandbox is active
         run: test "$(nix config show sandbox)" = "true"
+      # nix-cachix runs this Cachix CLI on master; resolving it here checks every flake.lock
+      # bump on both architectures before merge.
+      - name: Check pinned Cachix CLI from flake.lock nixpkgs
+        run: |
+          cachix_out="$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#cachix)"
+          cachix_bin="$cachix_out/bin/cachix"
+          test -x "$cachix_bin"
+          "$cachix_bin" --version
       - name: Build and check the package
-        run: nix build --print-build-logs .#checks.x86_64-linux.rex-rune
+        run: nix build --print-build-logs .#checks.${{ matrix.system }}.rex-rune
       - name: Check packaged binaries
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           test "$(./result/bin/rex-rune --version)" = "rex-rune $version"
           test "$(./result/bin/rex-linux --version)" = "rex-linux $version"
           ./result/bin/rex-rune --help > /dev/null
+
+  # cachix-action only adds the substituter here (skipPush, no daemon, no token), using the
+  # Cachix CLI from flake.lock's nixpkgs instead of its mutable installer, since that binary
+  # later receives the token. The token reaches one explicit step that pushes ./result after
+  # its smoke check, so the only root pushed is the package's runtime closure and build-time
+  # inputs (Zig, Ghostty sources, vendored crates) stay out of the cache.
+  nix-cachix:
+    name: Nix + Cachix (${{ matrix.system }})
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    environment: cachix
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            system: x86_64-linux
+          - runner: ubuntu-24.04-arm
+            system: aarch64-linux
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          github_access_token: ${{ github.token }}
+          extra_nix_config: |
+            sandbox = true
+      - name: Verify Nix sandbox is active
+        run: test "$(nix config show sandbox)" = "true"
+      - name: Build pinned Cachix CLI from flake.lock nixpkgs
+        id: cachix-cli
+        run: |
+          cachix_out="$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#cachix)"
+          cachix_bin="$cachix_out/bin/cachix"
+          test -x "$cachix_bin"
+          "$cachix_bin" --version
+          echo "bin=$cachix_bin" >> "$GITHUB_OUTPUT"
+      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: rex-rune
+          cachixBin: ${{ steps.cachix-cli.outputs.bin }}
+          skipPush: true
+          useDaemon: false
+      # Again after cachix-action, so `cachix use` is shown not to have weakened the sandbox.
+      - name: Verify Nix sandbox is still active
+        run: test "$(nix config show sandbox)" = "true"
+      - name: Build and check the package
+        run: nix build --print-build-logs .#checks.${{ matrix.system }}.rex-rune
+      - name: Check packaged binaries
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          test "$(./result/bin/rex-rune --version)" = "rex-rune $version"
+          test "$(./result/bin/rex-linux --version)" = "rex-linux $version"
+          ./result/bin/rex-rune --help > /dev/null
+      - name: Push packaged output to Cachix
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          CACHIX_BIN: ${{ steps.cachix-cli.outputs.bin }}
+        run: |
+          test -n "$CACHIX_AUTH_TOKEN"
+          out="$(readlink -f ./result)"
+          nix path-info -Sh "$out"
+          "$CACHIX_BIN" push rex-rune "$out"
 
   macos:
     name: macOS

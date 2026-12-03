@@ -91,7 +91,9 @@ with a launcher and icons. `XDG_BIN_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME`
 are respected. No root, server changes or automatic downgrade. Uninstall keeps
 preferences.
 
-NixOS users should use [Nix](nix.md); musl is unsupported.
+NixOS users should use [Nix](nix.md); prebuilt Linux Nix binaries (`x86_64-linux`
+and `aarch64-linux`) are available from the opt-in `rex-rune` Cachix cache (see
+[Binary cache](nix.md#binary-cache-cachix)). musl is unsupported.
 
 **Pipe-to-shell is trust on first use:** HTTPS and GitHub deliver the script you
 execute. Its detached `install.sh.minisig` can be verified with a separately

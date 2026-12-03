@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Nix binary cache and ARM64 Nix CI:** CI now builds and checks the flake's package on both `x86_64-linux` and `aarch64-linux`. Pushes to `master` publish the final package outputs to the public `rex-rune` Cachix cache (`https://rex-rune.cachix.org`), and each release is pinned there per architecture. Using the cache is opt-in (`cachix use rex-rune` or the snippets in [docs/nix.md](docs/nix.md#binary-cache-cachix)); `flake.nix` does not add it for you.
+
 ## 0.16.2 - 2026-12-02
 
 Terminal colours stay still while a program scrolls fast (#243, Refs #242) and Rune moves to `4d7069f2`.

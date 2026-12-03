@@ -394,3 +394,114 @@ jobs:
     steps:
       - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         id: deployment
+
+  # After the signed release is published, in the `cachix` environment and never beside the
+  # `release` environment's signing keys. cachix-action only adds the substituter (skipPush,
+  # no daemon, no token) with the Cachix CLI from flake.lock's nixpkgs, so master's store
+  # path substitutes in seconds when it is cached. One explicit step pushes ./result and
+  # moves the rolling release-<system> pin, unless a newer release is already published.
+  nix-cachix:
+    name: Pin Nix release on Cachix (${{ matrix.system }})
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [publish]
+    environment: cachix
+    # Overlapping tag runs for one architecture must not interleave the check and the pin.
+    concurrency:
+      group: cachix-release-pin-${{ matrix.system }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            system: x86_64-linux
+          - runner: ubuntu-24.04-arm
+            system: aarch64-linux
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check release version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          test "$GITHUB_REF_NAME" = "v$version"
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          github_access_token: ${{ github.token }}
+          extra_nix_config: |
+            sandbox = true
+      - name: Verify Nix sandbox is active
+        run: test "$(nix config show sandbox)" = "true"
+      - name: Build pinned Cachix CLI from flake.lock nixpkgs
+        id: cachix-cli
+        run: |
+          cachix_out="$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#cachix)"
+          cachix_bin="$cachix_out/bin/cachix"
+          test -x "$cachix_bin"
+          "$cachix_bin" --version
+          echo "bin=$cachix_bin" >> "$GITHUB_OUTPUT"
+      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: rex-rune
+          cachixBin: ${{ steps.cachix-cli.outputs.bin }}
+          skipPush: true
+          useDaemon: false
+      - name: Verify Nix sandbox is still active
+        run: test "$(nix config show sandbox)" = "true"
+      - name: Substitute or build packaged output
+        run: nix build --print-build-logs .#packages.${{ matrix.system }}.rex-rune
+      - name: Check packaged binaries
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          test "$(./result/bin/rex-rune --version)" = "rex-rune $version"
+          test "$(./result/bin/rex-linux --version)" = "rex-linux $version"
+          ./result/bin/rex-rune --help > /dev/null
+      - name: Push and pin release on Cachix
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          CACHIX_BIN: ${{ steps.cachix-cli.outputs.bin }}
+          SYSTEM: ${{ matrix.system }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test -n "$CACHIX_AUTH_TOKEN"
+          out="$(readlink -f ./result)"
+          nix path-info -Sh "$out"
+          "$CACHIX_BIN" push rex-rune "$out"
+          # Pin revisions are kept in write order, and GitHub's Latest is whichever tag published
+          # last, so the pin only moves for a tag at or above every published stable release.
+          gh api --paginate --slurp "repos/${GH_REPO}/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          result="$(python3 -c '
+          import json, re, sys
+          TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+          def parse(tag):
+              m = TAG.match(tag)
+              return tuple(map(int, m.groups())) if m else None
+          current = parse(sys.argv[1])
+          if current is None:
+              sys.exit(f"not a vX.Y.Z tag: {sys.argv[1]!r}")
+          with open(sys.argv[2]) as f:
+              pages = json.load(f)
+          published = [
+              (version, r["tag_name"])
+              for page in pages
+              for r in page
+              if not r.get("draft") and not r.get("prerelease")
+              and (version := parse(r["tag_name"])) is not None
+          ]
+          if not published:
+              print("pin none")
+          else:
+              version, tag = max(published)
+              print("pin" if current >= version else "skip", tag)
+          ' "$GITHUB_REF_NAME" "$RUNNER_TEMP/releases.json")"
+          read -r decision highest <<< "$result"
+          if [ "$decision" = pin ]; then
+            "$CACHIX_BIN" pin rex-rune "release-$SYSTEM" "$out" --keep-revisions 10
+          else
+            echo "$GITHUB_REF_NAME is older than the highest published release $highest: pushed, release-$SYSTEM pin left unchanged."
+          fi
