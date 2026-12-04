@@ -11,7 +11,7 @@ use super::{
     widgets::{SESSION_TILE, chrome_button, glyph, program_tile},
     workspace::Workspace,
 };
-use rex_rune::connection::HostCommand;
+use rex_rune::{connection::HostCommand, highwind_projects::Project};
 use rune::{
     Cursor, Cx, Edge, El, PointerButton, ScrollSpec, SpringPair, Transition, Tx, col, el, row, text,
 };
@@ -20,6 +20,7 @@ const HOST_ROW: f32 = 28.;
 const SESSION_ROW: f32 = 32.;
 const NOTE_ROW: f32 = 28.;
 const GROUP_GAP: f32 = 12.;
+const PROJECT_ROW: f32 = 24.;
 
 fn host_header(s: &Workspace, index: usize) -> El {
     let config = &s.settings.hosts[index];
@@ -385,6 +386,62 @@ fn window_row(
     drag::attach(s.rearrange.measure_item(row, item.clone()), item)
 }
 
+/// A session's row and, with vertical tabs, its tabs' rows, and their height.
+fn session_rows(s: &Workspace, index: usize, id: &str, label: &str) -> (Vec<El>, f32) {
+    let mut rows = vec![session_row(s, index, id, label)];
+    let mut height = if s.settings.vertical_tabs {
+        26.
+    } else {
+        SESSION_ROW + 2.
+    };
+    if s.settings.vertical_tabs
+        && let Some(view) = s.hosts[index].model.views.get(id)
+    {
+        // Every row keeps room for the session's highest number.
+        let digits = number_digits(view.windows.len());
+        for (position, tab) in view.windows.iter().enumerate() {
+            if tab.window_id.is_some() {
+                let number = s
+                    .settings
+                    .interface
+                    .tab_numbers
+                    .then_some((position + 1, digits));
+                rows.push(window_row(s, index, id, tab, number));
+                height += 34.;
+            }
+        }
+    }
+    (rows, height)
+}
+
+/// Highwind: a project's name above its sessions, or "Sin proyecto" (Highwind's P3) above
+/// the sessions that have none.
+fn project_header(index: usize, project: Option<&Project>) -> El {
+    let (key, name) = match project {
+        Some(project) => (
+            format!("project:{index}:{}", project.slug),
+            project.name.clone(),
+        ),
+        None => (format!("project-none:{index}"), "Sin proyecto".to_owned()),
+    };
+    row()
+        .key(key)
+        .role("heading")
+        .label(name.clone())
+        .h(PROJECT_ROW)
+        .px(10.)
+        .pt(4.)
+        .center_y()
+        .child(
+            text(name)
+                .font(medium(11.))
+                .color(rgb(if project.is_some() { ink() } else { muted() }))
+                .truncate()
+                .grow(1.)
+                .shrink(),
+        )
+}
+
 fn note(text_: &str, color: u32) -> El {
     row()
         .h(NOTE_ROW)
@@ -437,29 +494,33 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
             .child(host_header(s, index));
         height += HOST_ROW;
         if !config.collapsed {
-            for session in &host.model.sessions {
-                group = group.child(session_row(s, index, &session.session_id, &session.label));
-                height += if s.settings.vertical_tabs {
-                    26.
-                } else {
-                    SESSION_ROW + 2.
-                };
-                if s.settings.vertical_tabs
-                    && let Some(view) = host.model.views.get(&session.session_id)
-                {
-                    // Every row keeps room for the session's highest number.
-                    let digits = number_digits(view.windows.len());
-                    for (position, tab) in view.windows.iter().enumerate() {
-                        if tab.window_id.is_some() {
-                            let number = s
-                                .settings
-                                .interface
-                                .tab_numbers
-                                .then_some((position + 1, digits));
-                            group =
-                                group.child(window_row(s, index, &session.session_id, tab, number));
-                            height += 34.;
+            // Highwind: sessions on this machine under their project, when any has one.
+            let grouped = s.projects_for(index).and_then(|projects| {
+                projects.group(&host.model.sessions, |session| &session.label)
+            });
+            match grouped {
+                Some(groups) => {
+                    for project_group in groups {
+                        group = group.child(project_header(index, project_group.project));
+                        height += PROJECT_ROW;
+                        for session in project_group.items {
+                            // Under its project a thread shows only its title.
+                            let title = project_group
+                                .project
+                                .and_then(|p| p.title(&session.label))
+                                .filter(|title| !title.trim().is_empty())
+                                .unwrap_or(&session.label);
+                            let (rows, h) = session_rows(s, index, &session.session_id, title);
+                            group = group.children(rows);
+                            height += h;
                         }
+                    }
+                }
+                None => {
+                    for session in &host.model.sessions {
+                        let (rows, h) = session_rows(s, index, &session.session_id, &session.label);
+                        group = group.children(rows);
+                        height += h;
                     }
                 }
             }

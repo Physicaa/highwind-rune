@@ -24,6 +24,7 @@ mod font_picker;
 mod font_size;
 mod fonts;
 mod help;
+mod highwind;
 mod input;
 mod integrations;
 mod keycaps;
@@ -460,6 +461,7 @@ pub fn run(
             changed
         });
     });
+    highwind::watch(handle.clone());
     let terminal = fonts.terminal;
     let stand_in = fonts.stand_in;
     let restart = std::sync::Arc::new(std::sync::Mutex::new(None));

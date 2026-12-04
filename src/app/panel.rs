@@ -863,6 +863,11 @@ impl Workspace {
             "Built in",
             TerminalThemeChoice::FollowChrome,
         );
+        // Highwind: the live Omarchy theme, while Omarchy has one (or it is the choice).
+        let omarchy = TerminalThemeChoice::Named(rex_rune::omarchy_theme::TERMINAL_ID.into());
+        if self.chrome.omarchy.is_some() || *current == omarchy {
+            add(rex_rune::omarchy_theme::NAME, "Live", "Built in", omarchy);
+        }
         for builtin in BUILTINS {
             let id = format!("{BUILTIN_PREFIX}{}", builtin.id);
             add(builtin.name, "", "Built in", TerminalThemeChoice::Named(id));

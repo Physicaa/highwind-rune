@@ -226,6 +226,9 @@ pub struct Workspace {
     pub discovery: super::discover::Discovery,
     /// The terminal theme this client declares, from Settings; none is Follow server.
     pub term_theme: Option<TerminalTheme>,
+    /// Highwind: the project registry the sidebar groups local sessions by. Empty until
+    /// the watcher in `app::run` reads it, so tests never see the user's file.
+    pub projects: rex_rune::highwind_projects::Registry,
     pub chrome: ChromeState,
     /// Where Ghostty themes are read from.
     pub theme_dirs: ThemeDirs,
@@ -459,6 +462,7 @@ impl Workspace {
             host_key: Default::default(),
             discovery: Default::default(),
             term_theme,
+            projects: Default::default(),
             chrome,
             theme_dirs,
             themes: Vec::new(),
@@ -1632,6 +1636,9 @@ impl Workspace {
             TerminalThemeChoice::FollowServer => "Follow server",
             TerminalThemeChoice::RexDefault => "Rex default colours",
             TerminalThemeChoice::FollowChrome => "Follow chrome",
+            TerminalThemeChoice::Named(id) if id == rex_rune::omarchy_theme::TERMINAL_ID => {
+                rex_rune::omarchy_theme::NAME
+            }
             TerminalThemeChoice::Named(id) => {
                 rex_rune::terminal_theme::builtin(id).map_or(id, |b| b.name)
             }
