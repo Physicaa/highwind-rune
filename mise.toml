@@ -1,5 +1,5 @@
 [tools]
-rust = { version = "1.96.1", components = "clippy,rustfmt" }
+rust = { version = "1.99.1", components = "clippy,rustfmt" }
 zig = "0.17.1"
 
 [tasks.build]

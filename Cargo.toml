@@ -2,7 +2,7 @@
 name = "rex-rune"
 version = "0.16.3"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.99"
 license = "MIT"
 publish = false
 

@@ -184,7 +184,7 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
-Rust 1.96+, Zig 0.17.x and the platform libraries are required. Mise and Nix
+Rust 1.99+, Zig 0.17.x and the platform libraries are required. Mise and Nix
 recipes, macOS and Windows builds, private-server acceptance scripts and vendored
 patches are in [Building and development](docs/building.md). The code layout,
 conventions and platform boundary rules are in [AGENTS.md](AGENTS.md). Release

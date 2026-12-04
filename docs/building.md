@@ -7,7 +7,7 @@ ownership of source files and deeper internals, see [AGENTS.md](../AGENTS.md).
 
 ## Requirements
 
-- Rust 1.96 or newer (edition 2024; see `rust-version` in
+- Rust 1.99 or newer (edition 2024; see `rust-version` in
   [`Cargo.toml`](../Cargo.toml)).
 - [Zig](https://ziglang.org/) 0.17.x. The `ghostty-vt` crate builds Ghostty's VT
   library from a checksum-pinned source archive with Zig.
@@ -37,7 +37,7 @@ cargo build --locked --release --bin rex-rune
 ```
 
 Optionally, [mise](https://mise.jdx.dev/) can provide the toolchain:
-[`mise.toml`](../mise.toml) pins Rust 1.96.1 (with Clippy and rustfmt) and Zig
+[`mise.toml`](../mise.toml) pins Rust 1.99.1 (with Clippy and rustfmt) and Zig
 0.17.1, and `mise run build` runs the command above. Run `mise trust` and `mise
 install` once first. Mise does not provide the native Linux libraries listed in
 [Requirements](#requirements).
@@ -79,8 +79,8 @@ on Apple Silicon with macOS 27; Intel Macs are untested.
 ```sh
 xcode-select --install                 # the command-line tools, if they are not installed
 brew install zig                       # Zig 0.17.x
-rustup toolchain install 1.96.1        # or `mise install`, which also provides Zig
-cargo +1.96.1 build --locked --release --bin rex-rune
+rustup toolchain install 1.99.1        # or `mise install`, which also provides Zig
+cargo +1.99.1 build --locked --release --bin rex-rune
 python3 scripts/macos-app.py           # wraps it in target/release/Rex Rune.app
 open "target/release/Rex Rune.app" --args --new work
 ```
@@ -171,8 +171,8 @@ development with C++** workload and its Windows SDK. Install
 in the checkout. To build and open the app:
 
 ```powershell
-rustup toolchain install 1.96.1-x86_64-pc-windows-msvc
-rustup override set 1.96.1-x86_64-pc-windows-msvc
+rustup toolchain install 1.99.1-x86_64-pc-windows-msvc
+rustup override set 1.99.1-x86_64-pc-windows-msvc
 cargo run --locked --bin rex-rune
 ```
 
