@@ -27,7 +27,13 @@ default does.
 import json, os, re, shlex, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+# Callers such as tests/private/session-bus-loss-x11.py load this file by path.
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+from private_xvfb import start_xvfb
+
+ROOT = SCRIPTS.parent
 BIN = os.environ.get("REX_BIN", str(ROOT / "target/debug/rex-rune"))
 OUT = Path(os.environ.get("REX_CAPTURE_OUT", Path(tempfile.gettempdir()) / "rex-rune-acceptance"))
 SHELL = {"block": {"flavor": "com.superlogical.terminal.shell"}}
@@ -82,7 +88,7 @@ results = []
 
 def check(name, ok, detail=""):
     results.append(ok)
-    print(("PASS " if ok else "FAIL ") + name + (f" — {detail}" if detail else ""), flush=True)
+    print(("PASS " if ok else "FAIL ") + name + (f": {detail}" if detail else ""), flush=True)
 
 
 # A btop-like dashboard: panels of box drawing, block-element meters and braille graphs,
@@ -168,12 +174,7 @@ class Desktop:
         self.wm = None
         self.stub = None
         try:
-            read_fd, write_fd = os.pipe()
-            self.server = subprocess.Popen(["Xvfb", "-displayfd", str(write_fd), "-screen", "0", f"{size}x24", "-nolisten", "tcp"],
-                                           pass_fds=(write_fd,), stderr=subprocess.DEVNULL)
-            os.close(write_fd)
-            with os.fdopen(read_fd) as pipe:
-                self.display = ":" + pipe.readline().strip()
+            self.server, self.display = start_xvfb(f"{size}x24", stderr=subprocess.DEVNULL)
             self.env = dict(os.environ, DISPLAY=self.display, REX_RUNE_NO_UPDATE_CHECK="1")
             self.env.pop("WAYLAND_DISPLAY", None)
             # The Add host list runs `tailscale status`: give the client one that finds no tailnet.

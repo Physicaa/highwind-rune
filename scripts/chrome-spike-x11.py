@@ -7,7 +7,12 @@ native GTK window menu (Openbox does not advertise that protocol).
 import os, re, subprocess, sys, tempfile, time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+from private_xvfb import start_xvfb
+
+ROOT = SCRIPTS.parent
 BIN = Path(os.environ.get("SPIKE_BIN", ROOT / "target/debug/examples/chrome_spike"))
 WM = os.environ.get("SPIKE_WM", "openbox")
 assert WM in ("openbox", "xfwm4")
@@ -37,16 +42,9 @@ def check(name, ok, detail=""):
     print(("PASS " if ok else "FAIL ") + name + (f": {detail}" if detail else ""), flush=True)
 
 try:
-    read_fd, write_fd = os.pipe()
-    try:
-        start("Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1600x1000x24",
-              "-nolisten", "tcp", pass_fds=(write_fd,), stderr=subprocess.DEVNULL)
-    finally:
-        os.close(write_fd)
-    with os.fdopen(read_fd) as pipe:
-        display = pipe.readline().strip()
-    assert display.isdecimal(), "Xvfb did not start"
-    env["DISPLAY"] = ":" + display
+    server, display = start_xvfb("1600x1000x24", env=env, stderr=subprocess.DEVNULL)
+    procs.append(server)
+    env["DISPLAY"] = display
     if WM == "xfwm4":
         bus = start("dbus-daemon", "--session", "--nofork", "--print-address=1",
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)

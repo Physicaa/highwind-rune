@@ -12,10 +12,16 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+from private_xvfb import start_xvfb
+
+ROOT = SCRIPTS.parent
 # Layout the pointer steps assume, pinned into the client's private workspace.json rather than
 # inherited from its defaults: the toolbar is 52 pt, a single pane is full-bleed with no header
 # row (pinned; by default it has one), and the grid
@@ -54,15 +60,8 @@ def run():
     server = app = None
     try:
         with tempfile.TemporaryDirectory(prefix="rex-x11-") as directory:
-            read_fd, write_fd = os.pipe()
-            server = subprocess.Popen([
-                "Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1440x900x24",
-                "-nolisten", "tcp"], pass_fds=(write_fd,))
-            os.close(write_fd)
-            with os.fdopen(read_fd) as display:
-                number = display.readline().strip()
-            assert number, "Xvfb failed to start"
-            env = dict(os.environ, DISPLAY=f":{number}", REX_RUNE_NO_UPDATE_CHECK="1")
+            server, display = start_xvfb("1440x900x24", failure="Xvfb failed to start")
+            env = dict(os.environ, DISPLAY=display, REX_RUNE_NO_UPDATE_CHECK="1")
             env.pop("WAYLAND_DISPLAY", None)
             for name in ("config", "state", "cache", "data"):
                 env.pop(f"XDG_{name.upper()}_HOME", None)

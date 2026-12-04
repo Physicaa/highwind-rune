@@ -33,7 +33,12 @@ import sys
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+from private_xvfb import start_xvfb
+
+ROOT = SCRIPTS.parent
 BINARY = os.environ.get("REX_BIN", str(ROOT / "target/debug/rex-rune"))
 VPTR = os.environ.get("REX_VPTR", str(ROOT / "tools/vptr/target/release/vptr"))
 
@@ -192,9 +197,13 @@ class Fixture:
         self.processes.append(process)
         return process
 
-    def spawn(self, args, name, extra=None, **kwargs):
+    def open_log(self, name):
         log = (self.work / f"{name}.log").open("w")
         self.logs.append(log)
+        return log
+
+    def spawn(self, args, name, extra=None, **kwargs):
+        log = self.open_log(name)
         return self.own(subprocess.Popen(args, env=dict(self.env, **(extra or {})), stdout=log,
                                          stderr=subprocess.STDOUT, **kwargs))
 
@@ -235,16 +244,10 @@ def left_x(index):
 def x11(work, captures):
     with Fixture(work, RIGHT) as fixture:
         env = fixture.env
-        read_fd, write_fd = os.pipe()
-        try:
-            fixture.spawn(["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1600x1000x24",
-                           "-nolisten", "tcp"], "xvfb", pass_fds=(write_fd,))
-        finally:
-            os.close(write_fd)
-        with os.fdopen(read_fd) as pipe:
-            display = pipe.readline().strip()
-        assert display.isdecimal(), "Xvfb did not start"
-        env["DISPLAY"] = ":" + display
+        server, display = start_xvfb("1600x1000x24", env=dict(env), stdout=fixture.open_log("xvfb"),
+                                     stderr=subprocess.STDOUT)
+        fixture.own(server)
+        env["DISPLAY"] = display
         fixture.spawn(["openbox"], "openbox")
         time.sleep(1.0)
 

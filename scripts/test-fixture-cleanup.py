@@ -10,6 +10,9 @@ Covers:
     them after close reaches its remaining private-server, proxy or root cleanup;
   - close is idempotent, and a timeout kill is waited for;
   - a constructor that fails part-way releases the Xvfb and stub directory it already made;
+  - the Xvfb helper skips occupied high displays, retries collisions, and releases failed starts;
+  - fixture scripts route Xvfb readiness through the shared helper;
+  - the shared Desktop can be loaded by a script outside scripts/;
   - `floating-layers-private.py` gives itself a private XDG_DATA_HOME instead of inheriting
     the caller's, and still removes its run root when a tool is missing.
 
@@ -17,6 +20,7 @@ Every temporary file is made inside this process's own `TemporaryDirectory`, whi
 private TMPDIR owns and removes; the caller's environment is restored before exit.
 """
 import ast
+import errno
 import importlib.util
 import json
 import os
@@ -24,7 +28,11 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
+from unittest.mock import patch
+
+import private_xvfb
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -39,19 +47,37 @@ def load(name):
 accept = load('rune-acceptance-x11')
 
 
+def check_desktop_import_from_outside_scripts():
+    subprocess.run([sys.executable, '-IB', '-c', """
+import importlib.util
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+assert str(path.parent) not in sys.path
+spec = importlib.util.spec_from_file_location('accept', path)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+assert callable(module.Desktop)
+assert module.start_xvfb is sys.modules['private_xvfb'].start_xvfb
+""", str(ROOT / 'scripts/rune-acceptance-x11.py')],
+                   cwd=ROOT / 'tests/private', check=True, timeout=10)
+
+
 class Process:
     """A child process double: records every call, never starts anything."""
 
-    def __init__(self, name, hang_once=False):
+    def __init__(self, name, hang_once=False, returncode=0):
         self.name = name
         self.hang_once = hang_once
+        self.returncode = returncode
         self.alive = True
         self.calls = []
         self.terminated = 0
         self.waited = 0
 
     def poll(self):
-        return None if self.alive else 0
+        return None if self.alive else self.returncode
 
     def terminate(self):
         self.calls.append('terminate')
@@ -68,7 +94,7 @@ class Process:
             self.hang_once = False
             raise subprocess.TimeoutExpired(self.name, timeout)
         self.alive = False
-        return 0
+        return self.returncode
 
 
 class Proxy:
@@ -211,7 +237,7 @@ def check_partial_acquisition_releases_what_it_started():
     started = Process('Xvfb')
     created = []
     launches = []
-    real_popen, real_mkdtemp = subprocess.Popen, tempfile.mkdtemp
+    real_mkdtemp = tempfile.mkdtemp
 
     def make_stub(*args, **kwargs):
         path = Path(real_mkdtemp(*args, **kwargs))
@@ -221,22 +247,160 @@ def check_partial_acquisition_releases_what_it_started():
     def popen(args, **kwargs):
         launches.append(args)
         if len(launches) == 1:
+            report_display(args, kwargs)
             return started
         raise OSError('openbox could not start')
 
-    subprocess.Popen, tempfile.mkdtemp = popen, make_stub
-    try:
+    with (patch.object(subprocess, 'Popen', popen),
+          patch.object(tempfile, 'mkdtemp', make_stub),
+          patch.object(private_xvfb, '_occupied', return_value=False)):
         try:
             accept.Desktop()
         except OSError as error:
             assert 'openbox' in str(error), error
         else:
             raise AssertionError('the constructor must fail when openbox cannot start')
-    finally:
-        subprocess.Popen, tempfile.mkdtemp = real_popen, real_mkdtemp
     assert launches[0][0] == 'Xvfb'
     assert started.calls == ['terminate', 'wait'], started.calls
     assert created and all(not path.exists() for path in created), created
+
+
+def report_display(args, options, reply=None):
+    assert args[0] == 'Xvfb' and int(args[1][1:]) >= 99, args
+    write_fd, = options['pass_fds']
+    assert int(args[3]) == write_fd, args
+    os.write(write_fd, reply if reply is not None else f'{args[1][1:]}\n'.encode())
+
+
+def check_xvfb_skips_occupied_displays():
+    with tempfile.TemporaryDirectory(prefix='rex-xvfb-test-') as temp:
+        root = Path(temp)
+        (root / '.X99-lock').write_text('owned')
+        (root / '.X11-unix').mkdir()
+        socket = root / '.X11-unix' / 'X100'
+        socket.touch()
+        started = Process('Xvfb')
+
+        def popen(args, **kwargs):
+            assert args[1] == ':101', args
+            assert args[4:] == ['-screen', '0', '640x480x24', '-nolisten', 'tcp'], args
+            assert kwargs['stderr'] == subprocess.DEVNULL
+            assert kwargs['start_new_session'] is True
+            assert kwargs['env'] == {'HOME': temp}
+            report_display(args, kwargs)
+            return started
+
+        with (patch.object(private_xvfb, 'X11_TMP', root),
+              patch.object(subprocess, 'Popen', popen)):
+            assert private_xvfb.start_xvfb(
+                '640x480x24', stderr=subprocess.DEVNULL, start_new_session=True,
+                env={'HOME': temp}) == (started, ':101')
+        assert started.alive and not started.calls
+        assert socket.exists() and (root / '.X99-lock').read_text() == 'owned'
+
+
+def check_xvfb_retries_rejected_displays():
+    collision = Process('collision', returncode=1)
+    collision.alive = False
+    mismatch = Process('wrong display')
+    started = Process('ready')
+    attempts = []
+
+    def popen(args, **kwargs):
+        attempts.append(args[1])
+        if args[1] == ':99':
+            return collision
+        assert collision.calls == ['wait'], collision.calls
+        if args[1] == ':100':
+            report_display(args, kwargs, b'101\n')
+            return mismatch
+        assert mismatch.calls == ['terminate', 'wait'], mismatch.calls
+        report_display(args, kwargs)
+        return started
+
+    with (patch.object(private_xvfb, '_occupied', return_value=False),
+          patch.object(subprocess, 'Popen', popen)):
+        assert private_xvfb.start_xvfb('640x480x24') == (started, ':101')
+    assert attempts == [':99', ':100', ':101'], attempts
+    assert started.alive and not started.calls
+
+
+def check_fds_closed(fds):
+    for fd in fds:
+        try:
+            os.fstat(fd)
+        except OSError as error:
+            assert error.errno == errno.EBADF, error
+        else:
+            raise AssertionError(f'readiness fd {fd} leaked')
+
+
+def check_xvfb_exhaustion_releases_every_attempt():
+    attempts = []
+    fds = []
+    real_pipe = os.pipe
+
+    def pipe():
+        check_fds_closed(fds)
+        pair = real_pipe()
+        fds.extend(pair)
+        return pair
+
+    def popen(args, **kwargs):
+        assert args[1] == f':{99 + len(attempts)}', args
+        process = Process('collision', returncode=1)
+        process.alive = False
+        attempts.append(process)
+        return process
+
+    with (patch.object(private_xvfb, '_occupied', return_value=False),
+          patch.object(subprocess, 'Popen', popen),
+          patch.object(os, 'pipe', pipe)):
+        try:
+            private_xvfb.start_xvfb('640x480x24')
+        except AssertionError as error:
+            assert 'no ready display' in str(error), error
+            assert f'launch attempts: {private_xvfb.MAX_ATTEMPTS}' in str(error), error
+        else:
+            raise AssertionError('exhausted Xvfb attempts must fail')
+    assert len(attempts) == private_xvfb.MAX_ATTEMPTS
+    assert all(process.calls == ['wait'] for process in attempts)
+    check_fds_closed(fds)
+
+
+def check_xvfb_partial_reply_times_out_and_reaps():
+    started = Process('stuck', hang_once=True)
+    read_fd, write_fd = os.pipe()
+    child_fd = os.dup(write_fd)
+
+    def popen(args, **kwargs):
+        report_display(args, kwargs, b'9')
+        return started
+
+    try:
+        with (patch.object(private_xvfb, '_occupied', return_value=False),
+              patch.object(private_xvfb, 'READY_TIMEOUT', 0),
+              patch.object(subprocess, 'Popen', popen),
+              patch.object(os, 'pipe', return_value=(read_fd, write_fd))):
+            try:
+                private_xvfb.start_xvfb('640x480x24')
+            except AssertionError as error:
+                assert 'timed out waiting for :99' in str(error), error
+            else:
+                raise AssertionError('an incomplete Xvfb reply must time out')
+        assert started.calls == ['terminate', 'wait', 'kill', 'wait'], started.calls
+        check_fds_closed((read_fd, write_fd))
+    finally:
+        os.close(child_fd)
+
+
+def check_xvfb_readiness_is_centralized():
+    # Spell the switch in pieces so this scan also covers this test file.
+    switch = b'-display' + b'fd'
+    scripts = ROOT / 'scripts'
+    for path in scripts.rglob('*'):
+        if path.is_file() and '__pycache__' not in path.parts and path != scripts / 'private_xvfb.py':
+            assert switch not in path.read_bytes(), f'{path}: use private_xvfb.start_xvfb'
 
 
 def check_float_fixture_supplies_its_own_data_directory():
@@ -309,12 +473,18 @@ def check_float_fixture_supplies_its_own_data_directory():
 
 
 def main():
+    check_desktop_import_from_outside_scripts()
     check_close_keeps_reaped_handles_for_its_borrowers()
     check_every_borrower_reaches_its_remaining_cleanup()
     check_timeout_kill_is_waited_for()
     check_partial_acquisition_releases_what_it_started()
+    check_xvfb_skips_occupied_displays()
+    check_xvfb_retries_rejected_displays()
+    check_xvfb_exhaustion_releases_every_attempt()
+    check_xvfb_partial_reply_times_out_and_reaps()
+    check_xvfb_readiness_is_centralized()
     check_float_fixture_supplies_its_own_data_directory()
-    print('Acceptance fixture cleanup, caller finalizers, timeout kill and private XDG pass',
+    print('Acceptance fixture cleanup, caller finalizers, private Xvfb and private XDG pass',
           flush=True)
 
 

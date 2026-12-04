@@ -54,7 +54,12 @@ import tempfile
 import threading
 import time
 
-ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+from private_xvfb import start_xvfb
+
+ROOT = SCRIPTS.parent
 APP = os.environ.get("REX_BIN", str(ROOT / "target/release/rex-rune"))
 REX = shutil.which("rex")
 REX12 = os.environ.get("REX12_BIN") or str(Path.home() / ".cache/agent-ws/rex-preview14/bin/rex")
@@ -497,15 +502,10 @@ class Desktop:
     """A private Xvfb with no window manager; the app's own chrome has the Close button."""
 
     def __init__(self):
-        read_fd, write_fd = os.pipe()
-        self.server = subprocess.Popen(["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1600x1000x24",
-                                        "-nolisten", "tcp"], pass_fds=(write_fd,), stderr=subprocess.DEVNULL,
-                                       start_new_session=True)
-        os.close(write_fd)
+        self.server, self.display = start_xvfb(
+            "1600x1000x24", failure="Xvfb did not report a display",
+            stderr=subprocess.DEVNULL, start_new_session=True)
         owned.append(self.server)
-        with os.fdopen(read_fd) as pipe:
-            self.display = ":" + pipe.readline().strip()
-        assert self.display != ":", "Xvfb did not report a display"
         self.env = dict(os.environ, DISPLAY=self.display)
         cleanups.append(self.close)
 
