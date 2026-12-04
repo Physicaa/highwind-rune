@@ -133,8 +133,11 @@ pub(super) fn merge_path_handlers(
             Some(prev) => Rc::new(move |st, p, tx| {
                 prev(st, p, tx);
                 let prev_live = std::mem::take(&mut tx.live_only);
+                let prev_local = prev_live || std::mem::take(&mut tx.local_only);
                 next(p, tx);
+                let next_local = tx.stays_local();
                 tx.live_only &= prev_live;
+                tx.local_only = !tx.live_only && prev_local && next_local;
             }),
             None => Rc::new(move |_, p, tx| next(p, tx)),
         });
@@ -149,8 +152,11 @@ pub(super) fn merge_path_handlers(
             Some(prev) => Rc::new(move |st, inside, tx| {
                 prev(st, inside, tx);
                 let prev_live = std::mem::take(&mut tx.live_only);
+                let prev_local = prev_live || std::mem::take(&mut tx.local_only);
                 next(inside, tx);
+                let next_local = tx.stays_local();
                 tx.live_only &= prev_live;
+                tx.local_only = !tx.live_only && prev_local && next_local;
             }),
             None => Rc::new(move |_, inside, tx| next(inside, tx)),
         });
@@ -216,7 +222,7 @@ impl ChildEnv {
 /// motion and row layout it inherits, whether its parent lays children out in a row, and the
 /// horizontal scroll its parent hands it.
 #[derive(Clone, Copy)]
-pub(in crate::runtime::commit) struct Place {
+pub(in crate::runtime) struct Place {
     pub(super) parent: Option<usize>,
     pub(super) index: usize,
     pub(super) motion: Spring,
@@ -228,7 +234,7 @@ pub(in crate::runtime::commit) struct Place {
 impl Place {
     /// Root of a view tree: no parent, index 0, default motion, free row layout, horizontal root.
     #[inline(always)]
-    pub(in crate::runtime::commit) fn root() -> Self {
+    pub(in crate::runtime) fn root() -> Self {
         Self {
             parent: None,
             index: 0,
@@ -248,12 +254,12 @@ impl Place {
 
 /// What a flatten writes: the path scratch, the layout engine, the node list and the memo
 /// bookkeeping, with the scale it measures at.
-pub(in crate::runtime::commit) struct FlattenTarget<'a, 'm> {
-    pub(in crate::runtime::commit) path_buf: &'a mut String,
-    pub(in crate::runtime::commit) taffy: &'a mut LayoutEngine,
-    pub(in crate::runtime::commit) nodes: &'a mut Vec<Node>,
-    pub(in crate::runtime::commit) scale: f32,
-    pub(in crate::runtime::commit) memo_ctx: &'a mut memo_reuse::MemoFlattenCtx<'m>,
+pub(in crate::runtime) struct FlattenTarget<'a, 'm> {
+    pub(in crate::runtime) path_buf: &'a mut String,
+    pub(in crate::runtime) taffy: &'a mut LayoutEngine,
+    pub(in crate::runtime) nodes: &'a mut Vec<Node>,
+    pub(in crate::runtime) scale: f32,
+    pub(in crate::runtime) memo_ctx: &'a mut memo_reuse::MemoFlattenCtx<'m>,
 }
 
 pub(super) struct RefScratch<'a> {

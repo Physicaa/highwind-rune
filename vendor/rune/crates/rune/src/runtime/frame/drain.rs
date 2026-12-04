@@ -116,6 +116,7 @@ impl RuntimeCore {
         queue: ActionQueue,
         tx: &mut Tx,
         ran: &mut bool,
+        ran_shared: &mut bool,
         ran_layout: &mut bool,
         why: &mut u16,
         pointer_hover: &mut bool,
@@ -132,17 +133,17 @@ impl RuntimeCore {
                     _ => {}
                 }
             }
-            if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _)) {
+            if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _) | Action::KeyboardEdit { .. }) {
                 crate::marks::input_handled(true);
             }
             *pointer_hover |= matches!(action, Action::Hover(_));
             // The user's own key or press takes over from a `Tx::focus_when_shown` still waiting.
-            if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _) | Action::Press(..) | Action::Focus(..)) {
+            if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _) | Action::KeyboardEdit { .. } | Action::Press(..) | Action::Focus(..)) {
                 self.kbd.focus_owed = None;
             }
             // State may have requested focus on a newly mounted field. Resolve the new tree before
             // routing this frame's text, not after it has gone to the previous field.
-            let routed = matches!(&action, Action::Key { .. } | Action::KeyUp(_) | Action::Physical(..) | Action::Ime(_) | Action::FinishIme { .. } | Action::Paste(..) | Action::Files(_) | Action::SecondaryRepost { .. } | Action::WheelRepost(_));
+            let routed = matches!(&action, Action::Key { .. } | Action::KeyUp(_) | Action::Physical(..) | Action::Ime(_) | Action::FinishIme { .. } | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_) | Action::Paste(..) | Action::Files(_) | Action::SecondaryRepost { .. } | Action::WheelRepost(_));
             if routed {
                 self.latch_playground(app, tx);
                 self.latch_focus(tx);
@@ -152,6 +153,7 @@ impl RuntimeCore {
                 if let Some(picked) = tx.take_cold(|cold| &mut cold.popup_menu_resolution) {
                     self.latch_popup_menu_resolution(app, picked, tx);
                 }
+                self.latch_drop_finishes(tx);
             }
             // Both callbacks see ordinary &mut S. Observe the poll's tree now, without drawing it
             // or advancing time. A key already needed this same routing boundary.
@@ -163,7 +165,8 @@ impl RuntimeCore {
                     deferred.restore_into(tx);
                 }
                 if *ran || self.commit.dirty {
-                    self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tx);
+                    let tracing = self.tracing();
+                    self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, tx);
                     match self.commit.pending_settle() {
                         commit::PendingSettle::PinBottom => tx.settle(),
                         commit::PendingSettle::KeepScroll => tx.commit = tx.commit.merge(Commit::SettleKeepScroll),
@@ -206,7 +209,7 @@ impl RuntimeCore {
                 self.apply_select_request(app, request, from_change);
             }
             if matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false) | Action::VisibleRows(..)) {
-                *ran_layout |= self.run_action(app, action, tx);
+                *ran_layout |= self.run_action(app, action, tx).ran;
             } else {
                 let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::AtBottom(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..));
                 #[cfg(debug_assertions)]
@@ -214,18 +217,19 @@ impl RuntimeCore {
                 if matches!(action, Action::Physical(crate::PhysicalInput::Modifiers(_), _, _)) {
                     self.kbd.set_defer_modifier_releases(input::modifier_keys::upcoming_physical_releases(iter.as_slice()));
                 }
-                let r = self.run_action(app, action, tx);
+                let res = self.run_action(app, action, tx);
                 #[cfg(debug_assertions)]
-                let non_live = r && checks == self.frame.live_checks();
+                let non_live = res.ran && checks == self.frame.live_checks();
                 #[cfg(not(debug_assertions))]
-                let non_live = r;
+                let non_live = res.ran;
                 #[cfg(debug_assertions)]
                 { *ran_other |= non_live; }
                 if !observer {
                     *handler_ran |= non_live;
                 }
-                *ran |= r;
-                if r { *why |= if input { CommitWhy::INPUT } else { CommitWhy::DIRTY }; }
+                *ran |= res.ran;
+                *ran_shared |= res.shared;
+                if res.ran { *why |= if input { CommitWhy::INPUT } else { CommitWhy::DIRTY }; }
             }
             if self.commit.panic.caught_in_frame() {
                 break;
@@ -238,6 +242,7 @@ impl RuntimeCore {
                 app,
                 tx,
                 ran,
+                ran_shared,
                 why,
                 handler_ran,
                 #[cfg(debug_assertions)]
@@ -258,6 +263,7 @@ impl RuntimeCore {
         app: &mut dyn AppDriver,
         tx: &mut Tx,
         ran: &mut bool,
+        ran_shared: &mut bool,
         ran_layout: &mut bool,
         why: &mut u16,
         pointer_hover: &mut bool,
@@ -271,6 +277,7 @@ impl RuntimeCore {
             app: &'a mut dyn AppDriver,
             tx: &'a mut Tx,
             ran: &'a mut bool,
+            ran_shared: &'a mut bool,
             ran_layout: &'a mut bool,
             why: &'a mut u16,
             pointer_hover: &'a mut bool,
@@ -284,6 +291,7 @@ impl RuntimeCore {
             app,
             tx,
             ran,
+            ran_shared,
             ran_layout,
             why,
             pointer_hover,
@@ -311,6 +319,7 @@ impl RuntimeCore {
                         Some(changed) => {
                             if changed {
                                 *c.ran = true;
+                                if !one.stays_local() { *c.ran_shared = true; }
                                 #[cfg(debug_assertions)]
                                 { *c.ran_other = true; }
                                 *c.why |= CommitWhy::POLL;
@@ -320,6 +329,7 @@ impl RuntimeCore {
                         }
                         None => {
                             *c.ran = true;
+                            *c.ran_shared = true;
                             #[cfg(debug_assertions)]
                             { *c.ran_other = true; }
                             *c.why |= CommitWhy::DIRTY;
@@ -334,6 +344,7 @@ impl RuntimeCore {
                     c.app,
                     c.tx,
                     c.ran,
+                    c.ran_shared,
                     c.why,
                     c.handler_ran,
                     #[cfg(debug_assertions)]
@@ -353,6 +364,7 @@ impl RuntimeCore {
                         q,
                         c.tx,
                         c.ran,
+                        c.ran_shared,
                         c.ran_layout,
                         c.why,
                         c.pointer_hover,

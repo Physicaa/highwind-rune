@@ -53,9 +53,13 @@ impl Host {
             l.damage.reset();
             let size = l.window.inner_size();
             if size.width > 0 && size.height > 0 {
-                l.resize_surface(gpu, size);
+                l.resize_surface(gpu, size, &mut self.meter);
                 #[cfg(target_os = "macos")]
-                if let Some(surface) = &l.surface { crate::platform::macos::sync_contents_scale(surface, scale); }
+                if let Some(surface) = &l.surface {
+                    crate::platform::macos::sync_contents_scale(surface, scale);
+                } else if let Some(cpu) = l.native.mode.cpu() {
+                    cpu.frames.set_scale(f64::from(scale));
+                }
                 let rt = app.rt_mut();
                 rt.set_viewport((l.config.width as f32 / scale, l.config.height as f32 / scale), scale);
                 sync_chrome_core(rt, l, chrome, titlebar);
@@ -134,10 +138,14 @@ impl Host {
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
         let app = &mut *self.app;
         // A frame Rune moved itself has its drawable and viewport already.
-        let resized = l.resize_surface(gpu, size);
+        let resized = l.resize_surface(gpu, size, &mut self.meter);
         #[cfg(target_os = "macos")]
-        if let Some(surface) = &l.surface && (scale - app.rt().window_scale()).abs() > f32::EPSILON {
-            crate::platform::macos::sync_contents_scale(surface, scale);
+        if (scale - app.rt().window_scale()).abs() > f32::EPSILON {
+            if let Some(surface) = &l.surface {
+                crate::platform::macos::sync_contents_scale(surface, scale);
+            } else if let Some(cpu) = l.native.mode.cpu() {
+                cpu.frames.set_scale(f64::from(scale));
+            }
         }
         let viewport = (l.config.width as f32 / scale, l.config.height as f32 / scale);
         if !resized && viewport == app.rt().window_viewport() && scale == app.rt().window_scale() {
@@ -205,9 +213,13 @@ impl Host {
             winit::dpi::PhysicalSize::new(width, height)
         };
         if size.width > 0 && size.height > 0 {
-            let resized = l.resize_surface(gpu, size);
+            let resized = l.resize_surface(gpu, size, &mut self.meter);
             #[cfg(target_os = "macos")]
-            if let Some(surface) = &l.surface { crate::platform::macos::sync_contents_scale(surface, scale); }
+            if let Some(surface) = &l.surface {
+                crate::platform::macos::sync_contents_scale(surface, scale);
+            } else if let Some(cpu) = l.native.mode.cpu() {
+                cpu.frames.set_scale(f64::from(scale));
+            }
             let viewport = (l.config.width as f32 / scale, l.config.height as f32 / scale);
             let rt = app.rt_mut();
             if resized || viewport != rt.window_viewport() || scale != rt.window_scale() {

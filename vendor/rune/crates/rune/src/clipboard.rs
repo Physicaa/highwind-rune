@@ -27,6 +27,10 @@ mod android;
 mod android_tests;
 mod content;
 mod html;
+#[cfg(any(target_os = "ios", test))]
+mod ios;
+#[cfg(test)]
+mod ios_tests;
 mod memory;
 mod offer;
 #[cfg(test)]
@@ -43,6 +47,8 @@ mod x11;
 mod macos;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
+#[cfg(not(target_arch = "wasm32"))]
+mod worker;
 #[cfg(target_os = "linux")]
 mod primary;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
@@ -56,7 +62,7 @@ pub use content::{ClipboardContent, ClipboardImage, CopyError, CopyImageError, M
 pub(crate) use content::valid_image_size;
 pub use html::sanitize_html;
 pub use memory::{MemoryClipboard, memory};
-#[cfg(any(test, target_os = "ios"))]
+#[cfg(test)]
 use memory::Board;
 pub use offer::{ClipboardOffer, MAX_FORMAT_BYTES, is_valid_mime};
 pub(crate) use offer::is_plain_text_mime;
@@ -65,12 +71,12 @@ pub(crate) use offer::{MIME_PASSWORD_HINT, match_mime, normalize_offered_types};
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
     clipboard_available_formats, clipboard_read_format, clipboard_read_primary,
-    clipboard_read_primary_format, clipboard_write_formats,
+    clipboard_read_primary_format, clipboard_write_formats, keep_alive, set_keep_alive,
 };
 #[cfg(target_arch = "wasm32")]
 pub use web::{
     clipboard_available_formats, clipboard_read_format, clipboard_read_primary,
-    clipboard_read_primary_format, clipboard_write_formats,
+    clipboard_read_primary_format, clipboard_write_formats, set_keep_alive,
 };
 pub use secret::{SecretCopy, SecretState};
 pub use web_file::{MAX_WEB_FILES, WebFile};
@@ -316,6 +322,8 @@ impl Notify {
 enum Request {
     #[cfg(not(target_arch = "wasm32"))]
     Shutdown,
+    #[cfg(not(target_arch = "wasm32"))]
+    Wake,
     Write(ClipboardWrite, Option<Notify>),
     #[cfg(not(target_arch = "wasm32"))]
     WriteDirect { offer: ClipboardOffer, reply: mpsc::Sender<Result<(), CopyError>> },
@@ -480,10 +488,11 @@ impl crate::runtime::RuntimeCore {
 /// The OS clipboard's current change counter, when the platform exposes one without reading
 /// the clipboard's contents.
 ///
-/// Returns `Some(n)` on macOS (`NSPasteboard.changeCount`), Windows
-/// (`GetClipboardSequenceNumber`), and Android (from `OnPrimaryClipChangedListener` once a
-/// `RuneView` has initialized), where the counter changes on every write to the system
-/// clipboard. Returns `None` on Linux, web, and iOS, which expose no portable generation counter.
+/// Returns `Some(n)` on macOS (`NSPasteboard.changeCount`), iOS
+/// (`UIPasteboard.generalPasteboard.changeCount`, metadata-only without triggering the iOS 16+
+/// paste banner), Windows (`GetClipboardSequenceNumber`), and Android (from
+/// `OnPrimaryClipChangedListener` once a `RuneView` has initialized), where the counter changes
+/// on every write to the system clipboard. Returns `None` on Linux and web.
 ///
 /// Reading the counter never opens or reads the clipboard's contents and starts no background
 /// work. Compare two readings for inequality (`!=`) rather than ordering, as the Windows
@@ -534,14 +543,23 @@ trait Backend {
     fn read_primary_format(&mut self, _mime: &str) -> Option<Vec<u8>> { None }
     fn revision(&self) -> Option<u64>;
     fn clear(&mut self) -> Result<(), String>;
+    /// True when `revision()` alone proves whether the clipboard still holds our last write
+    /// without reading its contents back (iOS 16+, where background reads trigger the paste banner).
+    fn revision_only_unchanged(&self) -> bool { false }
     /// True when the backend fires `ClipboardOffer::on_lost` directly from OS ownership-loss
     /// events (Wayland `cancelled`, X11 `SelectionClear`).
     fn handles_own_lost_notice(&self) -> bool { false }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn holds_selection(&self) -> bool { false }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_ownership_wake(&mut self, _wake: Arc<dyn Fn() + Send + Sync>) {}
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_alive(&self) -> bool { true }
 }
 /// How often the worker checks that a held secret is still on the clipboard. Where there is no
 /// change count (Linux) it compares the text's fingerprint, so it checks less often.
 #[cfg(not(target_arch = "wasm32"))]
-const WATCH: Duration = if cfg!(any(target_os = "macos", target_os = "windows", target_os = "android")) {
+const WATCH: Duration = if cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "android")) {
     Duration::from_millis(250)
 } else {
     Duration::from_secs(1)
@@ -578,6 +596,9 @@ struct Core {
     active_lost: Option<(Option<u64>, LostNotice)>,
 }
 impl Core {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_idle(&self) -> bool { self.hold.is_free() && self.active_lost.is_none() }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn next_check(&self) -> Option<Instant> {
         let watch = crate::time::now() + WATCH;
@@ -647,6 +668,8 @@ impl Core {
             Request::ReadPrimaryFormatDirect { mime, reply } => { reply.send(cb.read_primary_format(&mime)).ok(); }
             #[cfg(not(target_arch = "wasm32"))]
             Request::Shutdown => self.fire_active_lost(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::Wake => {},
         }
     }
 
@@ -764,6 +787,7 @@ impl Core {
 
     fn unchanged<B: Backend>(&self, cb: &mut B) -> bool {
         let Hold::Holding { revision, print, .. } = &self.hold else { return false };
+        if cb.revision_only_unchanged() { return revision.is_some() && *revision == cb.revision(); }
         *revision == cb.revision() && cb.text().is_some_and(|t| self.keys.hash_one(t.as_str()) == *print)
     }
 
@@ -813,5 +837,7 @@ impl Core {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod keep_alive_tests;
 #[cfg(test)]
 mod tests;

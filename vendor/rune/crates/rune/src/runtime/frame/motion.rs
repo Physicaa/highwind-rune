@@ -96,8 +96,20 @@ impl RuntimeCore {
             self.prune_exited();
         }
         land_group_fades(&mut self.scene, &mut self.tree.nodes, &self.tree.node_index);
-        if self.motion.prune_landed_flights(&self.scene) {
+        let mut gate_flipped = self.motion.release_settled_gates(&self.scene);
+        let (pruned, prune_flipped) = self.motion.prune_landed_flights(&self.scene, self.tracing());
+        gate_flipped |= prune_flipped;
+        if pruned {
             self.update_layer_paint_order();
+        }
+        if gate_flipped {
+            let took = self.take_live_wake();
+            if self.latch_live(took) {
+                sources |= AnimSource::LIVE;
+                animating = true;
+                waits = None;
+            }
+            self.scene.present();
         }
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
         animating |= source(self.step_growth(step as f32), AnimSource::GROWTH);
@@ -132,6 +144,7 @@ impl RuntimeCore {
         }
         self.finish_keeps();
         self.paint.drawn_rect_wrote = self.write_drawn_rects();
+        self.motion.launches_mut().update_placeholder_clearance(&self.tree.node_index, &self.paint.drawn, self.t);
         animating |= build_anim | self.paint.drawn_rect_wrote;
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         let edge = self.laid_edge_scroll(app);
@@ -141,6 +154,7 @@ impl RuntimeCore {
             animating |= repaint_anim;
         }
         animating |= edge.queued;
+        animating |= self.laid_drag_edge_scroll();
         self.laid_autoscroll();
         self.report_at_bottom();
         animating |= self.report_visible_rows();
@@ -204,9 +218,11 @@ impl RuntimeCore {
     /// rows it's stuck over.
     #[inline]
     pub(in crate::runtime) fn update_layer_paint_order(&mut self) {
-        let Self { paint, tree, motion, scroll, scene, .. } = self;
+        let Self { paint, tree, commit, motion, scroll, scene, .. } = self;
+        let key_index = tree.key_index_for(&tree.nodes, commit.commit_gen());
         paint.update_layer_paint_order(
             tree,
+            key_index,
             &motion.flying,
             |id| motion.launches().launched(id),
             |i| {

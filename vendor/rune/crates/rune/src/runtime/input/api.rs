@@ -31,8 +31,14 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub(crate) fn pointer_captured(&self) -> bool { self.core().pointer_captured() }
+    /// Sets the window's content top-left in physical desktop pixels, or `None` when the host
+    /// has no desktop coordinates (headless runs, the web, Wayland).
+    ///
+    /// Used by native window hosts and by headless tests exercising desktop-pixel coordinates
+    /// such as [`Drag::screen_point`](crate::Drag::screen_point) and
+    /// [`PayloadDragOutcome::ReleasedOutside`](crate::PayloadDragOutcome::ReleasedOutside).
     #[inline(always)]
-    pub(crate) fn set_window_pixels(&mut self, pixels: Option<(i32, i32)>) { self.core_mut().set_window_pixels(pixels); }
+    pub fn set_window_pixels(&mut self, pixels: Option<(i32, i32)>) { self.core_mut().set_window_pixels(pixels); }
     #[inline(always)]
     pub(crate) fn window_moved(&mut self, dx: f32, dy: f32) { self.core_mut().window_moved(dx, dy); }
     /// Cancel any active pointer capture, drag or hover: ends a held drag with a cancelled
@@ -165,8 +171,11 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_wheel_glide(&mut self, on: bool) { self.core_mut().set_wheel_glide(on); }
     /// Whether phased trackpad scroll gestures synthesize elastic edge rubber-band and release
-    /// momentum coasting (enabled automatically on native Linux/BSD windows and overlays;
-    /// defaults to `false` on macOS, Windows, web, and headless runtimes).
+    /// momentum coasting (configured by [`App::trackpad_momentum`](crate::App::trackpad_momentum),
+    /// [`ConfiguredOverlay::trackpad_momentum`](crate::ConfiguredOverlay::trackpad_momentum), or
+    /// [`Tx::set_trackpad_momentum`](crate::Tx::set_trackpad_momentum); defaults to `true` on
+    /// native Linux/BSD windows and overlays and `false` on macOS, Windows, web, and headless
+    /// runtimes).
     #[inline(always)]
     pub fn trackpad_momentum(&self) -> bool { self.core().trackpad_momentum() }
     /// Turns synthesized trackpad rubber-band and release momentum on or off for this runtime.
@@ -287,6 +296,15 @@ impl<S: 'static> Runtime<S> {
     }
     #[inline(always)]
     pub fn scroll_at_bottom(&self, key: &str) -> Option<bool> { self.core().scroll_at_bottom(key) }
+    /// Scrolls the focused element's enclosing vertical scroll container (or, when no focused
+    /// ancestor is scrolled down, the largest visible scrolled-down vertical scroll container)
+    /// back to `y = 0`, gliding smoothly unless reduced motion is active (such as an iOS
+    /// status-bar tap). Returns `true` when a container moved or started gliding.
+    #[inline(always)]
+    pub fn scroll_to_top(&mut self) -> bool {
+        let (core, mut app) = self.split_mut();
+        core.scroll_to_top(&mut app)
+    }
 
     // ── Keys, IME, physical & modifiers ────────────────────────────────────────────────────────
 
@@ -491,6 +509,9 @@ impl<S: 'static> Runtime<S> {
     /// Key (or path when unkeyed) of the currently hovered in-app drop target in this window.
     #[inline(always)]
     pub fn app_drag_hovered(&self) -> Option<String> { self.core().app_drag_hovered() }
+    /// Logical rect `[x, y, w, h]` of the in-app drag preview drawn on the last frame, if any.
+    #[inline(always)]
+    pub fn app_drag_preview_rect(&self) -> Option<[f32; 4]> { self.core().app_drag_preview_rect() }
 
     #[inline(always)]
     pub(crate) fn take_drag_out(&mut self) -> Option<crate::drag_out::DragOutStart> { self.core_mut().take_drag_out() }
@@ -615,7 +636,9 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), PopupMenuError> {
         let (core, mut app) = self.split_mut();
-        core.resolve_popup(&mut app, picked)
+        let out = core.resolve_popup(&mut app, picked);
+        self.drain_headless_shared_windows();
+        out
     }
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
@@ -721,5 +744,17 @@ impl<S: 'static> Runtime<S> {
     pub(crate) fn copy_content(&self) -> Option<(String, Option<String>)> {
         let (core, app) = self.split();
         core.copy_content(&app)
+    }
+    #[cfg(any(target_os = "ios", test))]
+    #[inline(always)]
+    pub(crate) fn can_perform_edit_action(&mut self, action: super::field_menu::EditAction) -> bool {
+        let (core, mut app) = self.split_mut();
+        core.can_perform_edit_action(&mut app, action)
+    }
+    #[cfg(any(target_os = "ios", test))]
+    #[inline(always)]
+    pub(crate) fn perform_edit_action(&mut self, action: super::field_menu::EditAction) -> bool {
+        let (core, mut app) = self.split_mut();
+        core.perform_edit_action(&mut app, action)
     }
 }

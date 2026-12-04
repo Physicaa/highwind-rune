@@ -36,7 +36,7 @@ pub(crate) use pointer::PointerState;
 pub(crate) use presentation::Prewarm;
 #[cfg(test)]
 pub(crate) use surface::layer_occluded;
-pub(crate) use surface::{PresumeShown, flush_while_launching, launching, pin_contents, pin_contents_top_left, present_with_transaction, set_contents_gravity, set_drawable_size, surface_occluded, sync_contents_scale, window_occluded};
+pub(crate) use surface::{PresumeShown, disable_layer_actions, flush_while_launching, has_metal_device, launching, pin_contents, pin_contents_top_left, present_with_transaction, set_contents_gravity, set_drawable_size, set_layer_contents_gravity, surface_occluded, sync_contents_scale, window_occluded};
 use geometry::{overlay_rect_on, overlay_rect_on_sized, screen_id};
 use pointer::MouseMonitors;
 use presence::Presence;
@@ -123,6 +123,33 @@ pub(crate) fn content_view(window: &winit::window::Window) -> Option<Retained<ob
 
 pub(crate) fn ns_window(window: &winit::window::Window) -> Option<Retained<NSWindow>> {
     content_view(window)?.window()
+}
+
+/// Positive AppKit `NSWindow.windowNumber` for `window` (or its adopting `NSPanel`).
+pub(crate) fn window_number(window: &winit::window::Window) -> Option<u64> {
+    u64::try_from(ns_window(window)?.windowNumber()).ok().filter(|&n| n > 0)
+}
+
+/// Frontmost macOS `NSWindow.windowNumber` that would receive a mouse-down at `local_pt`
+/// (top-down points relative to `source`'s content view), via
+/// `+[NSWindow windowNumberAtPoint:belowWindowWithWindowNumber:0]`.
+pub(crate) fn top_window_at_local_point(
+    source: &winit::window::Window,
+    local_pt: (f64, f64),
+) -> crate::window::app_drag::OsTopWindow {
+    let (Some(mtm), Some(ns)) = (MainThreadMarker::new(), ns_window(source)) else {
+        return crate::window::app_drag::OsTopWindow::Unsupported;
+    };
+    let content = ns.contentRectForFrameRect(ns.frame());
+    let point = NSPoint::new(
+        content.origin.x + local_pt.0,
+        content.origin.y + content.size.height - local_pt.1,
+    );
+    let number = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, 0, mtm);
+    match u64::try_from(number).ok().filter(|&n| n > 0) {
+        Some(n) => crate::window::app_drag::OsTopWindow::Window(n),
+        None => crate::window::app_drag::OsTopWindow::None,
+    }
 }
 
 /// Whether `window` is an `NSPanel` instance (an overlay or an ordinary window adopted by
@@ -245,6 +272,30 @@ pub(crate) fn order_front(window: &winit::window::Window, focus: bool) {
     } else {
         w.orderFront(None);
     }
+}
+
+/// Whether `window`'s native `NSWindow` (or adopting `NSPanel`) is currently ordered on screen.
+pub(crate) fn is_visible(window: &winit::window::Window) -> bool {
+    ns_window(window).is_some_and(|w| w.isVisible())
+}
+
+/// Sets `NSWindow.alphaValue` on `window` (or its adopting `NSPanel`). Returns `false` when
+/// `window` has no native `NSWindow`.
+pub(crate) fn set_alpha(window: &winit::window::Window, alpha: f64) -> bool {
+    let Some(w) = ns_window(window) else { return false };
+    w.setAlphaValue(alpha);
+    true
+}
+
+/// Brings a visible `window` in front of this app's other windows without activating it or
+/// stealing keyboard focus (`-[NSWindow orderFront:]`).
+pub(crate) fn raise_without_focus(window: &winit::window::Window) -> bool {
+    let Some(w) = ns_window(window) else { return false };
+    if !w.isVisible() {
+        return false;
+    }
+    w.orderFront(None);
+    true
 }
 
 /// An overlay's non-activating panel. winit's content view (with the Metal layer wgpu draws

@@ -19,6 +19,12 @@ fn num(v: f32) -> String {
     if r == r.trunc() { format!("{}", r as i64) } else { format!("{r}") }
 }
 
+/// Formats a flex factor so small positive weights (e.g. `0.001`) stay non-zero in CSS rather
+/// than rounding to `0` and disabling flexing.
+fn flex_num(v: f32) -> String {
+    if v > 0.0 && v < 0.01 { format!("{v}") } else { num(v) }
+}
+
 fn px(v: f32) -> String {
     if v == 0.0 { "0".into() } else { format!("{}px", num(v)) }
 }
@@ -134,8 +140,8 @@ pub(super) fn layout(s: &Style, root: bool) -> Decls {
     }
     push_len(&mut d, "row-gap", s.gap.height.into_raw(), "0");
     push_len(&mut d, "column-gap", s.gap.width.into_raw(), "0");
-    if s.flex_grow != 0.0 { d.push(("flex-grow", num(s.flex_grow))); }
-    if s.flex_shrink != 1.0 { d.push(("flex-shrink", num(s.flex_shrink))); }
+    if s.flex_grow != 0.0 { d.push(("flex-grow", flex_num(s.flex_grow))); }
+    if s.flex_shrink != 1.0 { d.push(("flex-shrink", flex_num(s.flex_shrink))); }
     push_len(&mut d, "flex-basis", s.flex_basis.into_raw(), "auto");
     if matches!(s.position, Position::Absolute | Position::Fixed) {
         d.push(("position", "absolute".into()));
@@ -355,7 +361,15 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
         crate::el::Align::Center => d.push(("align-content", "center".into())),
         crate::el::Align::End => d.push(("align-content", "end".into())),
     }
-    if spec.cold.text_indent != 0.0 { d.push(("text-indent", px(spec.cold.text_indent))); }
+    if spec.cold.text_indent != 0.0 {
+        d.push(("text-indent", px(spec.cold.text_indent)));
+    } else {
+        match spec.cold.hanging_indent {
+            crate::text::HangingIndent::None => {}
+            crate::text::HangingIndent::Points(pt) => d.push(("text-indent", format!("{} hanging each-line", px(pt)))),
+            crate::text::HangingIndent::Chars(n) => d.push(("text-indent", format!("{n}ch hanging each-line"))),
+        }
+    }
     if let Some(grad) = spec.cold.text_gradient.as_deref().filter(|g| !g.is_empty()) {
         let stops: Vec<String> = grad.stops().iter().map(|&(t, c)| format!("{} {}%", color(c), num(t * 100.0))).collect();
         d.push(("background-image", format!("linear-gradient({}deg,{})", num(grad.angle().to_degrees()), stops.join(","))));

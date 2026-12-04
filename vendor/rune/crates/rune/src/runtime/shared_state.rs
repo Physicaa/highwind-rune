@@ -14,6 +14,9 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::num::NonZeroU64;
 use std::rc::{Rc, Weak};
 
+mod headless;
+pub(crate) use headless::HeadlessSharedState;
+
 use super::{AppDriver, AppRefMut, Env, KeyEvent, Runtime, RuntimeCore, RuntimeHooks, Tx, Waker};
 use crate::SharedWindowSpec;
 use crate::text::TextSystem;
@@ -26,9 +29,13 @@ pub(crate) struct SharedWindowDefaults {
     pub(crate) emoji_family: Option<String>,
     pub(crate) font_smoothing: crate::FontSmoothing,
     pub(crate) srgb_blend: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) vsync: bool,
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_curve: crate::WheelCurve,
     pub(crate) wheel_line: Option<f32>,
+    pub(crate) trackpad_momentum: Option<bool>,
+    pub(crate) in_window_popup_menus: bool,
     pub(crate) tab_visits_controls: bool,
     pub(crate) max_native_materials: usize,
     pub(crate) reveal_fps: f32,
@@ -49,9 +56,12 @@ impl Default for SharedWindowDefaults {
             emoji_family: None,
             font_smoothing: crate::FontSmoothing::default(),
             srgb_blend: true,
+            vsync: true,
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
+            trackpad_momentum: None,
+            in_window_popup_menus: false,
             tab_visits_controls: false,
             max_native_materials: crate::MAX_NATIVE_MATERIALS,
             reveal_fps: 0.0,
@@ -72,9 +82,12 @@ impl SharedWindowDefaults {
             emoji_family: app.runtime.emoji_family.clone(),
             font_smoothing: app.runtime.font_smoothing,
             srgb_blend: app.runtime.srgb_blend,
+            vsync: app.vsync,
             wheel_glide: app.runtime.wheel_glide,
             wheel_curve: app.runtime.wheel_curve,
             wheel_line: app.runtime.wheel_line,
+            trackpad_momentum: app.runtime.trackpad_momentum,
+            in_window_popup_menus: app.runtime.in_window_popup_menus,
             tab_visits_controls: app.runtime.tab_visits_controls,
             max_native_materials: app.runtime.max_native_materials,
             reveal_fps: app.runtime.reveal_fps,
@@ -374,20 +387,21 @@ impl<S: 'static> SharedRuntime<S> {
     }
 }
 
-/// Builds a [`SharedRuntime<S>`] for a shared secondary window described by `spec`.
-pub(crate) fn shared_runtime_for_spec<S: 'static>(
+/// Builds the per-window [`RuntimeCore`] and [`RuntimeHooks<S>`] for a shared secondary window
+/// described by `spec`, applying app-level `defaults` and window-level overrides.
+pub(crate) fn shared_window_parts<S: 'static>(
     spec: &SharedWindowSpec<S>,
-    shared: Rc<SharedState<S>>,
+    defaults: &SharedWindowDefaults,
     size: (f32, f32),
     env: Env,
     waker: Waker,
     font_smoothing_override: Option<crate::FontSmoothing>,
     respect_user_font_smoothing: bool,
-) -> SharedRuntime<S> {
-    let defaults = shared.defaults();
+) -> (RuntimeCore, RuntimeHooks<S>) {
     let text = TextSystem::for_window(defaults.fonts, defaults.families);
     let mut core = RuntimeCore::new(size, env, text);
     core.motion.enable_motion_needs_cause();
+    core.set_window_key(Some(&spec.key));
     core.host.window_title.start(&spec.title);
     core.set_system_contrast(crate::platform::preferences::contrast_preset());
     core.set_system_increased_contrast(crate::platform::preferences::increased_contrast_preset());
@@ -398,20 +412,26 @@ pub(crate) fn shared_runtime_for_spec<S: 'static>(
     core.set_live_waker(waker.clone());
     #[cfg(feature = "hot")]
     if crate::hot::enabled() {
-        core.frame.set_hot(crate::hot::Session::connect(waker.clone()));
+        core.frame.set_hot(crate::hot::Session::connect(waker));
     }
+    #[cfg(not(feature = "hot"))]
+    let _ = waker;
     core.set_srgb_blend(spec.srgb_blend.unwrap_or(defaults.srgb_blend));
     let smoothing = font_smoothing_override
         .or(spec.font_smoothing)
         .unwrap_or(defaults.font_smoothing);
-    core.set_font_smoothing(smoothing);
     core.set_respect_user_font_smoothing(respect_user_font_smoothing);
+    core.set_font_smoothing(smoothing);
     if let Some(emoji) = defaults.emoji_family.as_deref() {
         core.set_emoji_family(Some(emoji));
     }
     core.set_wheel_glide(defaults.wheel_glide);
     core.set_wheel_curve(defaults.wheel_curve);
     core.set_wheel_line(defaults.wheel_line);
+    if let Some(on) = defaults.trackpad_momentum {
+        core.set_trackpad_momentum(on);
+    }
+    core.set_in_window_popup_menus(defaults.in_window_popup_menus);
     core.set_tab_visits_controls(defaults.tab_visits_controls);
     core.set_max_native_materials(defaults.max_native_materials);
     core.set_reveal_fps(defaults.reveal_fps);
@@ -424,14 +444,41 @@ pub(crate) fn shared_runtime_for_spec<S: 'static>(
     hooks.on_visibility = spec.on_visibility;
     hooks.on_ime = spec.on_ime;
 
+    (core, hooks)
+}
+
+/// Builds a [`SharedRuntime<S>`] for a shared secondary window described by `spec`.
+pub(crate) fn shared_runtime_for_spec<S: 'static>(
+    spec: &SharedWindowSpec<S>,
+    shared: Rc<SharedState<S>>,
+    size: (f32, f32),
+    env: Env,
+    waker: Waker,
+    font_smoothing_override: Option<crate::FontSmoothing>,
+    respect_user_font_smoothing: bool,
+) -> SharedRuntime<S> {
+    let defaults = shared.defaults();
+    let (core, hooks) = shared_window_parts(
+        spec,
+        &defaults,
+        size,
+        env,
+        waker.clone(),
+        font_smoothing_override,
+        respect_user_font_smoothing,
+    );
     let peer = shared.subscribe(waker);
     SharedRuntime::new(core, shared, peer, spec.poll, spec.on_key, hooks)
 }
 
-/// Host-side runtime storage: either an owned [`Runtime<S>`] (zero overhead) or a
+/// Host-side runtime storage: either an owned, boxed [`Runtime<S>`] or a
 /// [`SharedRuntime<S>`] borrowing a shared [`SharedState<S>`].
+// `Owned` is boxed so the launch moves a pointer, not a runtime holding the app's state;
+// `Shared` holds no state, so its size doesn't depend on the app.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum HostRuntime<S: 'static> {
-    Owned(Runtime<S>),
+    /// Boxed, so hosts move it as a pointer (`tooling::runtime_for_configured`).
+    Owned(Box<Runtime<S>>),
     Shared(SharedRuntime<S>),
     #[doc(hidden)]
     Transitioning,
@@ -439,15 +486,17 @@ pub(crate) enum HostRuntime<S: 'static> {
 
 impl<S: 'static> From<Runtime<S>> for HostRuntime<S> {
     fn from(rt: Runtime<S>) -> Self {
-        Self::Owned(rt)
+        Self::Owned(Box::new(rt))
     }
 }
 
 impl<S: 'static> HostRuntime<S> {
     /// Installs `rt.state` into a late-bound `shared` slot (created by [`App::shared_window`])
     /// and returns a [`HostRuntime::Shared`] subscribed with `waker`.
+    // The host's boxed runtime (`HostRuntime::Owned`), passed on as a pointer.
+    #[allow(clippy::boxed_local)]
     pub(crate) fn from_owned_with_shared(
-        rt: Runtime<S>,
+        rt: Box<Runtime<S>>,
         shared: Rc<SharedState<S>>,
         waker: Waker,
         defaults: SharedWindowDefaults,

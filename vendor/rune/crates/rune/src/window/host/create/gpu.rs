@@ -97,7 +97,9 @@ impl Host {
         // An externally supplied non-DX12 GPU (e.g. Vulkan on Windows) cannot attach to a
         // DirectComposition visual, so use a plain HWND surface for it.
         #[cfg(target_os = "windows")]
-        let dcomp_eligible = self.initial_gpu.as_ref().or(self.gpu.as_ref().map(|(g, _)| g))
+        let dcomp_eligible = self.initial_gpu.as_ref()
+            .or(self.gpu.as_ref().map(|(g, _)| g))
+            .or(self.parked_gpu.as_ref().map(|(g, _)| g))
             .is_none_or(|g| g.backend() == wgpu::Backend::Dx12);
         #[cfg(target_os = "windows")]
         let dcomp_handover = match if dcomp_eligible {
@@ -159,10 +161,19 @@ impl Host {
         // compositor resources on it before making another (D3D12 keeps a removed device alive per
         // adapter until every resource made on it is dropped).
         if self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.is_lost()) {
-            self.gpu = None;
+            let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
+                drop(renderer);
+                gpu
+            });
+            evict_stale_gpu_pool(&self.gpu_pool, old_gpu.as_ref());
             self.app.release_compositor_gpu();
+            drop(old_gpu);
         }
-        let (gpu, surface, configured) = match self.gpu.take() {
+        #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+        let existing = self.gpu.take().or_else(|| self.take_valid_parked_gpu());
+        #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
+        let existing = self.gpu.take();
+        let (gpu, surface, configured) = match existing {
             Some((gpu, renderer)) => {
                 let surface = match make_surface(&gpu.instance) {
                     Ok(surface) => surface,
@@ -234,13 +245,20 @@ impl Host {
             }
             None => {
                 // A shared device that can't composite this window's translucent pixels gets its own.
-                let cached = self.gpu_pool.borrow().upgrade().filter(|gpu| !gpu.is_lost()).and_then(|gpu| {
-                    let surface = make_surface(&gpu.instance).ok()?;
-                    crate::render::translucency::serves(&gpu, &surface, features, transparent).then_some((gpu, surface))
-                });
+                let cached = self.gpu_pool.borrow().upgrade()
+                    .filter(|gpu| !gpu.is_lost())
+                    .or_else(crate::render::live_surface_gpu)
+                    .and_then(|gpu| {
+                        let surface = make_surface(&gpu.instance).ok()?;
+                        crate::render::translucency::serves(&gpu, &surface, features, transparent).then_some((gpu, surface))
+                    });
                 if let Some((gpu, surface)) = cached {
                     match setup_surface(&gpu, &surface, None) {
-                        Ok(configured) => (gpu, surface, configured),
+                        Ok(configured) => {
+                            *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
+                            crate::render::surface_gpu(&gpu);
+                            (gpu, surface, configured)
+                        }
                         Err(err) => {
                             use crate::gpu::fallback::Decision;
                             match crate::gpu::fallback::decide(Gpu::env_fallback_policy(), err.kind) {

@@ -27,35 +27,16 @@ mod native;
 #[path = "tray/win32.rs"]
 mod native;
 
-/// The icon as straight (not premultiplied) RGBA rows, `width × height × 4` bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrayIcon {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) rgba: Vec<u8>,
-    pub(crate) template: bool,
-}
-impl TrayIcon {
-    pub fn rgba(width: u32, height: u32, pixels: Vec<u8>) -> Self {
-        Self { width, height, rgba: pixels, template: false }
-    }
-
-    /// Marks the icon as a macOS template image (`NSImage.isTemplate`).
-    ///
-    /// Template images use their alpha channel as a mask so macOS tints the glyph for light and
-    /// dark menu bars. Ignored on other platforms. Defaults to `false`.
-    ///
-    /// ```
-    /// use rune::TrayIcon;
-    ///
-    /// let icon = TrayIcon::rgba(32, 32, vec![0; 32 * 32 * 4]).template(true);
-    /// # let _ = icon;
-    /// ```
-    pub fn template(mut self, template: bool) -> Self {
-        self.template = template;
-        self
-    }
-}
+#[path = "tray/icon.rs"]
+mod icon;
+pub use icon::TrayIcon;
+#[cfg(test)]
+use icon::{MAX_PNG_SIDE, scaled_icon_size};
+#[cfg(target_os = "macos")]
+use icon::TrayBitmapRef;
+#[cfg(any(target_os = "windows", test))]
+use icon::select_bitmap_for_size;
+use icon::validate_icon;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -184,17 +165,6 @@ pub struct Tray {
 pub(crate) fn remove_all() {
     #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows"))]
     native::remove_all();
-}
-
-pub(super) fn validate_icon(icon: &TrayIcon) -> Result<(), TrayError> {
-    let expected = usize::try_from(icon.width)
-        .ok()
-        .and_then(|w| usize::try_from(icon.height).ok()?.checked_mul(w))
-        .and_then(|pixels| pixels.checked_mul(4));
-    if expected != Some(icon.rgba.len()) {
-        return Err(TrayError::Backend("tray icon size doesn't match its pixels".into()));
-    }
-    Ok(())
 }
 
 impl Tray {
@@ -549,8 +519,20 @@ pub(super) fn macos_icon_point_size(width: u32, height: u32, bar_thickness: f64)
     if width == 0 || height == 0 || !bar_thickness.is_finite() || bar_thickness <= 0.0 {
         return None;
     }
-    let pt_w = bar_thickness * (f64::from(width) / f64::from(height));
+    let pt_w = (bar_thickness * f64::from(width)) / f64::from(height);
     pt_w.is_finite().then_some((pt_w, bar_thickness))
+}
+
+/// Resolves the logical point size `(width, height)` for a macOS `NSImage`: uses
+/// `icon.point_size` when explicitly set, otherwise sizes the primary bitmap's aspect ratio to
+/// `bar_thickness`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) fn macos_resolved_point_size(icon: &TrayIcon, bar_thickness: f64) -> Option<(f64, f64)> {
+    if let Some(size) = icon.point_size {
+        let (w, h) = size.as_f64();
+        return (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h));
+    }
+    macos_icon_point_size(icon.width, icon.height, bar_thickness)
 }
 
 /// Converts a row of straight RGBA pixels into premultiplied RGBA pixels.

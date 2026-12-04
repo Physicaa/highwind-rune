@@ -333,8 +333,8 @@ impl timer_wake::FrameState {
                         spec.apply_case();
                         node_text_changed = true;
                         has_inline_boxes = !spec.cold.inline_boxes.is_empty();
-                        if !spec.wrap && !spec.truncate && spec.max_lines == 0 && !has_inline_boxes {
-                            let tabular_ok = spec.cold.text_indent == 0.0
+                        if !spec.wrap && !spec.truncate && spec.max_lines == 0 && !has_inline_boxes && spec.cold.font_features.is_empty() {
+                            let tabular_ok = spec.cold.text_indent == 0.0 && spec.cold.hanging_indent.is_none()
                                 && spec.dir != crate::text::TextDir::Fixed(crate::el::Flow::Rtl);
                             if tabular_ok {
                                 let layout = text.layout_live_tabular_into(&spec.content, spec.style, scale, &mut cold.tabular_layout);
@@ -427,6 +427,16 @@ impl timer_wake::FrameState {
                     ),
                     Property::Scale => apply(
                         scene, node.id, prop::SCALE, enter, leave,
+                        |b| f32::decode(b).max(0.0), op,
+                        |cur, to| cur.is_some_and(|c| to < c),
+                    ),
+                    Property::WidthFrac => apply(
+                        scene, node.id, P_W_FRAC, enter, leave,
+                        |b| f32::decode(b).max(0.0), op,
+                        |cur, to| cur.is_some_and(|c| to < c),
+                    ),
+                    Property::HeightFrac => apply(
+                        scene, node.id, P_H_FRAC, enter, leave,
                         |b| f32::decode(b).max(0.0), op,
                         |cur, to| cur.is_some_and(|c| to < c),
                     ),

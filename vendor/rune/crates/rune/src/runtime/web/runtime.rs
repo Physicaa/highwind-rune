@@ -172,8 +172,11 @@ impl RuntimeCore {
         if !matches!(self.frame.queue.iter().nth(pos), Some(Action::Focus(..))) { return false; }
         let mut tx = self.transaction(app);
         let action = self.frame.queue.remove(pos);
-        let changed = self.run_action(app, action, &mut tx);
-        self.commit.dirty |= changed;
+        let res = self.run_action(app, action, &mut tx);
+        self.commit.dirty |= res.ran;
+        if res.shared {
+            app.notify_state_changed();
+        }
         merge(&mut self.frame.pending, tx);
         true
     }
@@ -186,7 +189,7 @@ impl RuntimeCore {
         if self.web_release_needs_frame() || self.kbd.focus_request.is_some() || tx.blur
             || tx.cold().is_some_and(|cold| cold.focus_to.is_some() || cold.select.is_some() || !cold.keys.is_empty()
                 || cold.copy.is_some() || cold.paste || !cold.clipboard_reads.is_empty() || !cold.primary_selection_reads.is_empty() || !cold.clipboard_formats_reads.is_empty() || !cold.clipboard_format_reads.is_empty() || !cold.primary_format_reads.is_empty() || !cold.pick_reads.is_empty()
-                || !cold.open_urls.is_empty() || !cold.open_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.frame_captures.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || cold.clear_secret) {
+                || !cold.open_urls.is_empty() || !cold.open_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.clear_secret) {
             return None;
         }
         if self.focused_input_read_only() || self.focused_input_disabled() { return None; }

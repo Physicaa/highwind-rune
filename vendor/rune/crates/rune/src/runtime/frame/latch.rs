@@ -22,7 +22,7 @@ impl RuntimeCore {
     ) -> (bool, Option<std::num::NonZeroU64>) {
         stall.end_named("an `update` closure");
         let queued_before = self.frame.queue.len();
-        let mut stale = changed || one.frame_work() || one.cold().is_some_and(|cold| cold.window_frame.is_some()) || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing()) || (cold.wheel_glide == Some(false) && self.scroll.has_active_wheel_ease()))
+        let mut stale = changed || one.frame_work() || one.cold().is_some_and(|cold| cold.window_frame.is_some()) || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing()) || (cold.wheel_glide == Some(false) && self.scroll.has_active_wheel_ease()) || (cold.trackpad_momentum == Some(false) && self.scroll.trackpad_momentum() && self.has_active_trackpad_scroll()))
             || self.changes_families(&one)
             || (one.blur && self.kbd.focus.path().is_some())
             || (one.cold().is_some_and(|cold| cold.cancel_pointer) && self.has_pointer_activity())
@@ -44,10 +44,11 @@ impl RuntimeCore {
         if std::mem::take(&mut one.request_poll) {
             one.wakes.push(std::time::Duration::ZERO);
         }
+        let local_only = one.stays_local();
         self.cancel_timer_frame();
         merge(&mut self.frame.pending, one);
         self.commit.dirty |= changed;
-        if changed {
+        if changed && !local_only {
             app.notify_state_changed();
         }
         if changed && !self.live_visible() {
@@ -102,6 +103,7 @@ impl RuntimeCore {
         if let Some(picked) = tx.take_cold(|cold| &mut cold.popup_menu_resolution) {
             self.latch_popup_menu_resolution(app, picked, tx);
         }
+        self.latch_drop_finishes(tx);
         self.shell_request = self.shell_request.max(tx.take_cold(|cold| &mut cold.shell));
         self.host.user_close_request |= tx.take_cold(|cold| &mut cold.user_close_request);
         self.host.urgent_frame |= tx.take_cold(|cold| &mut cold.urgent_frame);
@@ -225,6 +227,9 @@ impl RuntimeCore {
         for request in tx.take_cold(|cold| &mut cold.frame_captures) {
             self.host.frame_captures.enqueue(request);
         }
+        for request in tx.take_cold(|cold| &mut cold.after_presented) {
+            self.host.after_presented.enqueue(request);
+        }
         for request in tx.take_cold(|cold| &mut cold.subtree_captures) {
             self.request_subtree_capture(request);
         }
@@ -238,13 +243,14 @@ impl RuntimeCore {
         if let Some(srgb) = tx.take_cold(|cold| &mut cold.srgb_blend) { self.set_srgb_blend(srgb); }
         if let Some(on) = tx.take_cold(|cold| &mut cold.wheel_glide) { self.set_wheel_glide(on); }
         if let Some(curve) = tx.take_cold(|cold| &mut cold.wheel_curve) { self.set_wheel_curve(curve); }
+        if let Some(on) = tx.take_cold(|cold| &mut cold.trackpad_momentum) { self.set_trackpad_momentum(on); }
         if let Some(rewind) = tx.take_cold(|cold| &mut cold.rewind) { self.motion.set_rewind(rewind); }
         self.latch_focus(tx);
         if tx.take_cold(|cold| &mut cold.cancel_pointer) { self.cancel_pointer(); }
         if tx.take_cold(|cold| &mut cold.recover_panic) { self.recover_panic_at(self.now_clock()); }
         if let Some(mode) = tx.pointer_mode_set.take() { self.set_pointer_mode(mode); }
         if let Some(title) = tx.take_cold(|cold| &mut cold.title) { self.host.window_title.set(title); }
-        if let Some(scheme) = tx.take_cold(|cold| &mut cold.color_scheme) { self.host.window_color_scheme = Some(scheme); }
+        if let Some(scheme) = tx.take_cold(|cold| &mut cold.color_scheme) { self.host.set_color_scheme(scheme); self.host.window_color_scheme = Some(scheme); }
         if let Some(backdrop) = tx.take_cold(|cold| &mut cold.window_backdrop) { self.host.window_backdrop_request = Some(backdrop); }
         if let Some(anchor) = tx.take_cold(|cold| &mut cold.resize_anchor) { self.host.resize_anchor = anchor; self.host.window_resize_anchor = Some(anchor); }
         if let Some(limits) = tx.take_cold(|cold| &mut cold.window_size_limits) { self.host.window_size_limits = Some(limits); }
@@ -270,11 +276,14 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn transaction(&self, app: &dyn ViewDriver) -> Tx {
         let focused_at = self.focused_index();
-        let focused_link = focused_at.and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i]));
+        let focused_link = focused_at.and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i])).map(String::into_boxed_str);
         let mut tx = Tx { system_dark: Some(self.env.system_dark), mods: self.kbd.held_mods, key_modifier_state: self.kbd.key_modifier_state, selection: self.selection_snapshot(app),
             input_time: crate::input::time::current(), clock: self.polled_at(), scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(),
-            focused: self.focused_key_at(focused_at), focused_path: self.kbd.focus.owned(), focused_link, hover: self.hover_snapshot(),
-            assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };
+            focused: self.focused_key_at(focused_at).map(String::into_boxed_str), focused_path: self.kbd.focus.owned().map(String::into_boxed_str), focused_link, hover: self.hover_snapshot(),
+            assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_key: self.host.window_key.clone(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };
+        if let Some((x, y)) = crate::app_drag::is_globally_active().then(|| self.app_drag_window_pointer()).flatten() {
+            tx.cold_mut().app_drag_pointer = Some([x, y]);
+        }
         if self.tracing() { tx.cold_mut().trace = Some(crate::el::TraceCalls::default()); }
         tx
     }

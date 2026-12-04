@@ -113,7 +113,7 @@ fn active(mods: Mods, m: Modifier) -> bool {
 /// `mods` with `m`'s modifier set to `on`, including `cmd` (Command on macOS, Ctrl elsewhere).
 fn with(mut mods: Mods, m: Modifier, on: bool) -> Mods {
     use Modifier::*;
-    let mac = cfg!(target_os = "macos");
+    let mac = cfg!(any(target_os = "macos", target_os = "ios"));
     match m {
         ShiftLeft | ShiftRight => mods.shift = on,
         ControlLeft | ControlRight => { mods.ctrl = on; if !mac { mods.cmd = on; } }
@@ -297,7 +297,8 @@ impl RuntimeCore {
 
     /// After the focused physical handler saw `event` (and `consumed` it or not): route the
     /// modifier keys it presses and releases. True if a handler took one.
-    pub(in crate::runtime) fn modifier_dispatch(&mut self, app: &mut dyn AppDriver, event: &PhysicalInput, logical_modifier: Option<Modifier>, consumed: bool, tx: &mut Tx, live: &mut Option<bool>) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn modifier_dispatch(&mut self, app: &mut dyn AppDriver, event: &PhysicalInput, logical_modifier: Option<Modifier>, consumed: bool, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>) -> bool {
         let mut ran = false;
         let code = match *event { PhysicalInput::Key { key, .. } => Some(key), _ => None };
         let inferred = matches!(event, PhysicalInput::Modifiers(_) | PhysicalInput::FocusLost);
@@ -307,6 +308,7 @@ impl RuntimeCore {
             one.key_inferred = inferred;
             let took = self.route_modifier(app, &ev, &mut one);
             fold_live(live, took, &one);
+            fold_local(local, took, &one);
             ran |= took;
             merge(tx, one);
         }

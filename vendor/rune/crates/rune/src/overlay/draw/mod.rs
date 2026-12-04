@@ -190,13 +190,21 @@ impl OverlayCore {
                 return;
             }
             Input::Physical(event, fallback, logical_modifier) => {
+                let drag_mods = match event {
+                    crate::PhysicalInput::Modifiers(mods) if app.rt().dragging_files() => Some(mods),
+                    _ => None,
+                };
                 let keep = matches!(event, crate::PhysicalInput::Key { pressed: true, .. }) || app.rt().wants_key_up();
                 let media_keys = app.rt().media_keys();
-                if app.physical_with_modifier(
+                let mut queued = app.physical_with_modifier(
                     event,
                     fallback.filter(|ev| keep && (media_keys || !matches!(ev.key, crate::Key::Media(_)))),
                     logical_modifier,
-                ) {
+                );
+                if let Some(mods) = drag_mods {
+                    queued |= app.rt_mut().update_drag_mods(mods);
+                }
+                if queued {
                     self.dirty = true;
                     if !self.dispatch_immediate_keyboard(app) { self.release_frame_hold(); }
                 }
@@ -216,6 +224,13 @@ impl OverlayCore {
                 self.deliver_outside_press(app, button);
                 return;
             }
+            Input::FileDrop(step) => {
+                if self.files.dispatch_steps(app.rt_mut(), vec![step], |_| None, |_| None) {
+                    self.dirty = true;
+                    self.release_frame_hold();
+                }
+                return;
+            }
         }
         self.dirty = true;
         self.release_frame_hold();
@@ -227,6 +242,21 @@ impl OverlayCore {
     pub(in crate::overlay) fn open_popup(&mut self, app: &mut dyn OverlayApp) {
         let window = (self.presence.shown() && !self.presence.occluded()).then(|| self.live_window().cloned()).flatten();
         if app.popup_open(&mut self.popup, window.as_ref(), true) { self.dirty = true; }
+    }
+
+    /// Publishes whether keyboard focus is inside a secure field to a live or pending Wayland
+    /// layer surface so its exclusive-keyboard stall watchdog never releases keys mid-password.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::overlay) fn sync_layer_secure_focus(&mut self, rt: &RuntimeCore) {
+        let secure = rt.has_secure_focus();
+        match self.surface.live_mut() {
+            Some(Live { backing: Backing::Layer(layer), .. }) => layer.set_secure_focus(secure),
+            _ => {
+                if let Some(layer) = self.pending_layer.layer_mut() {
+                    layer.set_secure_focus(secure);
+                }
+            }
+        }
     }
 
     /// Syncs OS IME allowance and cursor area for overlays that accept on-demand keyboard focus.
@@ -245,6 +275,7 @@ impl OverlayCore {
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             Backing::Layer(layer) => {
+                layer.set_secure_focus(app.rt().has_secure_focus());
                 let focused = layer.has_keyboard_focus();
                 sync_layer_ime(app.rt_mut(), &mut self.ime, focused, |step| layer.sync_ime(step))
             }
@@ -284,6 +315,7 @@ impl OverlayCore {
         if missed == crate::window::Missed::Unconfigured {
             if built {
                 self.take_window_requests(app.rt_mut());
+                self.sync_drop_feedback(app.rt_mut());
                 self.clipboard.flush_core(app.rt_mut());
             }
             crate::haptics::flush_live(app.rt_mut(), false);
@@ -300,6 +332,7 @@ impl OverlayCore {
     /// A timer frame that would draw what's on screen: what a drawn frame does besides drawing.
     fn unchanged_frame(&mut self, app: &mut dyn OverlayApp) -> bool {
         self.take_window_requests(app.rt_mut());
+        self.sync_drop_feedback(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         crate::haptics::flush_live(app.rt_mut(), true);
         let ime_queued = self.sync_ime(app);

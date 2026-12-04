@@ -30,6 +30,7 @@ pub struct ElementInfo {
     /// Playing its exit transition, or inside an element that is. Lookups by key treat it
     /// as gone; it stays listed so tools can watch the exit.
     pub exiting: bool,
+    pub flying: bool,
     pub path: String,
     pub key: Option<String>,
     /// Test selector identifier ([`El::test_id`](crate::El::test_id)).
@@ -294,7 +295,7 @@ impl RuntimeCore {
         fn intent(n: &Node) -> u32 {
             n.live.iter().filter(|b| b.enter.is_none()).fold(0, |bits, b| bits | match b.property {
                 crate::live::Property::Offset => 1,
-                crate::live::Property::Scale | crate::live::Property::Rotation | crate::live::Property::Rect => 1 | 2,
+                crate::live::Property::Scale | crate::live::Property::Rotation | crate::live::Property::Rect | crate::live::Property::WidthFrac | crate::live::Property::HeightFrac => 1 | 2,
                 crate::live::Property::Opacity => 4,
                 _ => 0,
             })
@@ -302,7 +303,7 @@ impl RuntimeCore {
         let store = self.scene.store();
         let animating = |id: NodeId| store.is_animating(id, prop::FRAME) || store.is_animating(id, prop::TRAVEL)
             || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
-            || store.is_animating(id, P_SCALE) || store.is_animating(id, prop::ROTATION) || paint_pose_springing(store, id)
+            || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, prop::ROTATION) || paint_pose_springing(store, id)
             || (!self.reduced_motion && self.motion.loop_active(id, store.node_time(id)));
         let sel_ranges = self.selection_ranges();
         let mut elements: Vec<_> = self.tree.nodes
@@ -323,7 +324,25 @@ impl RuntimeCore {
                     [c.x + (drawn[0] - d.x) * zx, c.y + (drawn[1] - d.y) * zy, drawn[2] * zx, drawn[3] * zy]
                 });
                 let s = self.env.scale;
-                let clip = if self.motion.launches().flying(n.id) { NO_CLIP } else {
+                let clip = if self.motion.launches().flying(n.id) {
+                    let dest_top = n.parent
+                        .and_then(|p| self.paint.inh_scratch.get(p))
+                        .map_or(n.target[1], |h| {
+                            let c = self.paint.inh_cold_of(h);
+                            let (k, a, ato) = c.still;
+                            let dy = h.dy - c.cover[1];
+                            ato[1] + (n.target[1] + dy - a[1]) * k
+                        });
+                    let mut clip = self.motion.launches().slot_clip(&self.scene, n.id, rect[1], dest_top, s).unwrap_or(NO_CLIP);
+                    let parent_clip_top = self.screen_clip_of_parent(n.parent)[1];
+                    let parent_paint_top = n.parent
+                        .and_then(|p| self.paint.inh_scratch.get(p))
+                        .map_or(parent_clip_top, |h| h.paint_clip[1].max(parent_clip_top));
+                    if self.motion.launches().source_top(n.id).is_some_and(|st| st * s >= parent_paint_top - 1.0) {
+                        clip[1] = clip[1].max(parent_paint_top);
+                    }
+                    clip
+                } else {
                     flight.map_or_else(|| self.screen_clip_of_parent(n.parent), |f| f.clip.map(|v| v * s))
                 };
                 let (x0, y0) = (rect[0].max(clip[0] / s), rect[1].max(clip[1] / s));
@@ -431,6 +450,7 @@ impl RuntimeCore {
                     focus_visible: self.kbd.focus.keyboard() && self.kbd.focus.path() == Some(&n.path),
                     inert: !self.allowed(i) || exiting,
                     exiting,
+                    flying: self.motion.launches().flying(n.id),
                     path: n.path.clone(),
                     key: n.key.clone(),
                     test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),
@@ -518,7 +538,7 @@ impl RuntimeCore {
                 trace_name: None,
                 trace_namespace: None,
                 loop_phase: None,
-                focusable: false, focused: false, focus_visible: false, inert: true, exiting: false,
+                focusable: false, focused: false, focus_visible: false, inert: true, exiting: false, flying: true,
                 key: Some(path.clone()), test_id: None, path, role: "text", label: None, text: None,
                 rect: [r.x, r.y, r.w, r.h], target: [t.x, t.y, t.w, t.h],
                 opacity: f.source_alpha, layer_opacity: 1.0, scale: 1.0, blur: 0.0, backdrop_blur: 0.0, radius: 0.0, fill: Color::TRANSPARENT, border_color: None, text_color: None, text_style: None,
@@ -664,9 +684,14 @@ impl RuntimeCore {
 
     pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         let mut elements: Option<Vec<ElementInfo>> = None;
-        let mut ran_any = false;
+        let mut ran_shared = false;
         for read in tx.take_cold(|cold| &mut cold.pick_reads) {
-            ran_any = true;
+            // Run on the caller's `tx` so callbacks can inspect or replace it (e.g. discarding an
+            // earlier `Tx::minimize`), while scoping `live_only`/`local_only` to this callback so
+            // an outer `local_only` does not suppress peer wakes for a shared pick callback (and a
+            // local pick callback does not suppress peer wakes for an outer shared update).
+            let outer_live = std::mem::replace(&mut tx.live_only, false);
+            let outer_local = std::mem::replace(&mut tx.local_only, false);
             let ok = self.run_guarded_handler(app, tx, |this, app, out| match read {
                 crate::el::PickRead::Element { within, x, y, pick, f } => {
                     let picked = this.element_at_within(within.as_deref(), x, y, pick);
@@ -694,9 +719,16 @@ impl RuntimeCore {
                     if let Some(f) = f.take() { let drawn = this.presented(&key); f(app.states(), drawn, out); this.commit.dirty = true; }
                 }
             });
-            if !ok { break; }
+            let stayed_local = tx.stays_local();
+            tx.live_only = outer_live;
+            tx.local_only = outer_local;
+            if !ok {
+                ran_shared = true;
+                break;
+            }
+            if !stayed_local { ran_shared = true; }
         }
-        if ran_any {
+        if ran_shared {
             app.notify_state_changed();
         }
         // A callback may ask again, but cannot keep this dispatch running indefinitely.

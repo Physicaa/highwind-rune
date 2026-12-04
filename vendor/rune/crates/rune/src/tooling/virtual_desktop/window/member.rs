@@ -27,11 +27,11 @@ impl Member for Window {
     fn visible(&self) -> bool { self.life.shown() }
     fn finished(&self) -> bool { self.life.finished() }
     fn enable_key_warnings(&mut self) { self.app.rt_mut().commit.enable_key_warnings(); }
-    fn run_on_ready(&mut self) {
-        if let Some(mut ready) = self.on_ready.take() {
-            let handle = self.handle.clone().unwrap_or_else(|| WindowHandle::new(&self.key));
-            ready(&handle);
-        }
+    fn run_on_ready(&mut self) -> bool {
+        let Some(mut ready) = self.on_ready.take() else { return false };
+        let handle = self.handle.clone().unwrap_or_else(|| WindowHandle::new(&self.key));
+        ready(&handle);
+        true
     }
     fn click_through(&self) -> bool { self.click_through }
     fn on_top(&self) -> bool { self.on_top }
@@ -88,6 +88,8 @@ impl Member for Window {
                 WakeEvent::Focus(_) if self.life.shown() => { changes.front = true; changes.keys = true; }
                 #[cfg(not(target_arch = "wasm32"))]
                 WakeEvent::Level(_, on) => self.on_top = on,
+                #[cfg(not(target_arch = "wasm32"))]
+                WakeEvent::ColorScheme(_, scheme) => self.app.rt_mut().host.set_color_scheme(scheme),
                 WakeEvent::ResizeAnchor(_, anchor) => { self.resize_anchor = anchor; self.app.rt_mut().host.set_resize_anchor(anchor); }
                 WakeEvent::SizeLimits(_, limits) => self.limits = limits.as_tuple(),
                 WakeEvent::AspectRatio(_, ratio) => self.aspect_ratio = ratio,
@@ -386,6 +388,10 @@ impl FrameHost for DesktopFrame<'_> {
             for (id, res) in batch.finish_blocking(&self.gpu.device) {
                 self.window.app.rt_mut().answer_frame_capture(id, res);
             }
+        }
+        let rt = self.window.app.rt_mut();
+        for id in rt.take_after_presented() {
+            rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
         }
         self.encoded_stamp = self.window.reports.stamp();
         crate::time::now()

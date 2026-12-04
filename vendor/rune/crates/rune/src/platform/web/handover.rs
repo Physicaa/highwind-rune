@@ -187,6 +187,7 @@ impl Browser {
             r.draw.enter_terminal_failed();
             r.app.release_compositor_gpu();
             r.app.cancel_frame_captures(crate::CaptureError::DeviceLost);
+    r.app.cancel_after_presented();
             r.teardown_terminal_input(window.as_ref());
         }
         self.proxy.send_event(Wake::App).ok();
@@ -196,6 +197,9 @@ impl Browser {
     /// redrawing, applies non-GPU requests (page title, clipboard, quit), and stays idle.
     pub(super) fn drain_terminal_wake(&mut self, event_loop: &ActiveEventLoop) {
         let requests = self.shared.take_window();
+        if let Some(scheme) = requests.color_scheme {
+            crate::window::set_app_color_scheme_state(scheme);
+        }
         if requests.quit.is_some() {
             self.end(event_loop);
             return;

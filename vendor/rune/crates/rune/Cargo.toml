@@ -87,6 +87,11 @@ svg = ["rune-image/svg", "rune-text/svg"]
 # dav1d; animated AVIF (`avis`) is rejected natively. Off, AVIF bytes resolve to `Image::error`.
 # No effect on web, where the browser decodes AVIF.
 avif = ["rune-image/avif"]
+# JPEG XL images (`ImageCache::load` on JPEG XL bytes), decoded natively by `jxl-oxide` (pure
+# Rust) with orientation, ICC/colour-space conversion to sRGB, and per-load pixel budgets handled
+# inside Rune; animated JPEG XL renders its first frame. Off, JPEG XL bytes resolve to
+# `Image::error`. No effect on web, where the browser decodes JPEG XL.
+jxl = ["rune-image/jxl"]
 # Linux and web (`wasm32`): spell check text fields (`El::spellcheck`) against Hunspell
 # dictionaries via `spellbook` (MPL-2.0) and `unicode-segmentation` (installed system dictionaries
 # on Linux, fetched `spell/<tag>.aff`/`.dic` files on web). Off (for example with
@@ -127,8 +132,9 @@ x11 = ["winit/x11", "dep:x11rb", "dep:arboard"]
 metal-backend = ["rune-gpu/metal-backend", "rune-media/metal-backend"]
 # Every window and overlay exposes its elements to the OS accessibility API through AccessKit:
 # UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, AccessibilityNodeProvider
-# on Android (README, "Accessibility"). Nothing is built until an assistive client asks. Off, the
-# platform adapters aren't compiled; `Runtime::accessibility_tree` and `--tree` still report the tree.
+# on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
+# assistive client asks. Off, the platform adapters aren't compiled; `Runtime::accessibility_tree`
+# and `--tree` still report the tree.
 accessibility = ["dep:accesskit_android", "dep:accesskit_windows", "dep:accesskit_macos", "dep:accesskit_unix"]
 # Use upstream `taffy::TaffyTree` instead of `rune_taffy::LayoutStore` for A/B benchmarks and parity checks.
 baseline-taffy = ["rune-taffy/baseline-taffy"]
@@ -140,19 +146,19 @@ test-gpu-noop = ["wgpu/noop"]
 [dependencies]
 # The accessibility tree's types; the platform adapters below come with `accessibility`.
 accesskit = "0.25.2"
-procwatch = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b", optional = true }
+procwatch = { git = "https://github.com/anomalyco/rune.git", rev = "620d56244a984a620395381f599833ab6e4361cb", optional = true }
 subsecond = { version = "=0.7.10", optional = true }
 dioxus-devtools = { version = "=0.7.10", optional = true }
-rune-core = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
-rune-edit = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
-rune-gpu = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b", default-features = false }
-rune-image = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b", default-features = false }
-rune-media = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b", default-features = false }
-rune-motion = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
-rune-spell = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b", default-features = false }
-rune-staging = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
-rune-taffy = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b" }
-rune-text = { git = "https://github.com/anomalyco/rune.git", rev = "4d7069f273a20e5e68065a5542f742a06577b30b", default-features = false }
+rune-core = { git = "https://github.com/anomalyco/rune.git", rev = "620d56244a984a620395381f599833ab6e4361cb" }
+rune-edit = { git = "https://github.com/anomalyco/rune.git", rev = "620d56244a984a620395381f599833ab6e4361cb" }
+rune-gpu = { git = "https://github.com/anomalyco/rune.git", rev = "620d56244a984a620395381f599833ab6e4361cb", default-features = false }
+rune-image = { git = "https://github.com/anomalyco/rune.git", rev = "620d56244a984a620395381f599833ab6e4361cb", default-features = false }
+rune-media = { git = "https://github.com/anomalyco/rune.git", rev = "620d56244a984a620395381f599833ab6e4361cb", default-features = false }
+rune-motion = { git = "https://github.com/anomalyco/rune.git", rev = "620d56244a984a620395381f599833ab6e4361cb" }
+rune-spell = { git = "https://github.com/anomalyco/rune.git", rev = "620d56244a984a620395381f599833ab6e4361cb", default-features = false }
+rune-staging = { git = "https://github.com/anomalyco/rune.git", rev = "620d56244a984a620395381f599833ab6e4361cb" }
+rune-taffy = { git = "https://github.com/anomalyco/rune.git", rev = "620d56244a984a620395381f599833ab6e4361cb" }
+rune-text = { git = "https://github.com/anomalyco/rune.git", rev = "620d56244a984a620395381f599833ab6e4361cb", default-features = false }
 # Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
 wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 # Keep Wayland client-side frames/buttons even with `default-features = false`; the default
@@ -207,12 +213,15 @@ web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlE
 [target.'cfg(target_vendor = "apple")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFCGTypes", "CFDictionary", "CFNumber", "CFPreferences", "CFString", "objc2"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFData", "CFCGTypes", "CFDictionary", "CFNumber", "CFPreferences", "CFString", "objc2"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
 objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDrawable", "block2", "objc2-core-foundation"] }
 # wgpu's Metal backend on Apple targets alone: off Apple, wgpu compiles neither `wgpu-hal/metal`
 # nor `naga/msl-out`.
 wgpu = { version = "~30.0.1", default-features = false, features = ["metal"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSObject", "NSRange", "NSString", "NSURL", "NSValue"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 accesskit_macos = { version = "0.27.2", optional = true }
@@ -222,7 +231,8 @@ rustc-demangle = "0.1"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSCoder", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSKeyedArchiver", "NSObject", "NSRange", "NSValue", "NSProcessInfo", "NSString", "NSThread", "NSURL", "NSUserDefaults", "objc2-core-foundation"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "bitflags", "objc2-core-foundation", "NSAlert", "NSApplication", "NSButton", "NSCell", "NSColorSpace", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor", "NSHapticFeedback", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSWindowRestoration", "NSColor", "NSGraphics", "NSPanel", "NSScreen", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAttributedString"] }
 objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBase", "CVDisplayLink", "CVHostTime", "CVReturn", "objc2-core-graphics"] }
-objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace", "CGDataProvider", "CGImage"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["MTLDevice"] }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
 raw-window-handle = "0.6"

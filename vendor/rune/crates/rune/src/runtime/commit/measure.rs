@@ -4,16 +4,17 @@ use crate::el::ElFlags;
 mod virtuals;
 
 pub(in crate::runtime) fn collect_virtual_inputs(el: &El, parent: &str, index: usize, inert: bool, inputs: &mut HashMap<String, Box<InputSpec>>) {
-    collect_virtual_inputs_in(el, parent, index, inert, false, inputs);
+    collect_virtual_inputs_in(el, parent, index, inert, false, false, inputs);
 }
 
-fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, read_only: bool, inputs: &mut HashMap<String, Box<InputSpec>>) {
+fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, read_only: bool, local_only: bool, inputs: &mut HashMap<String, Box<InputSpec>>) {
     // Most offscreen rows hold no focused field; find that out before building any paths.
     if !crate::memo::has_focused_input(el) {
         return;
     }
     let inert = inert || el.flags.has(ElFlags::INERT);
     let read_only = read_only || el.cold.a11y.more.as_ref().is_some_and(|m| m.read_only);
+    let local_only = el.handlers.get().and_then(|h| h.local_only).unwrap_or(local_only);
     let input = el.cold.input.as_ref().filter(|i| i.edit.focused && i.access.is_some());
     // A memo's shared children are skipped whole when none is a focused field.
     let skip = el.memo_children().filter(|m| !m.focused_input).map_or(0, |m| m.children.len());
@@ -25,10 +26,11 @@ fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, r
         let mut input = input.clone();
         if inert { input.edit.focused = false; }
         if read_only { input.read_only = true; }
+        input.local_only = el.handlers.get().and_then(|h| h.local_only).unwrap_or(local_only || input.local_only);
         inputs.insert(path.clone(), input);
     }
     for (i, child) in el.all_children().enumerate().skip(skip) {
-        collect_virtual_inputs_in(child, &path, i, inert, read_only, inputs);
+        collect_virtual_inputs_in(child, &path, i, inert, read_only, local_only, inputs);
     }
 }
 
@@ -73,6 +75,7 @@ impl RuntimeCore {
         let m = Measurement {
             app,
             env: self.env,
+            window_key: self.host.window_key.clone(),
             viewport: self.viewport,
             window_size: self.cx_window_size(),
             content_sizing: self.host.content_sizing,
@@ -116,6 +119,8 @@ impl RuntimeCore {
             wm_state_read: false,
             primary_pointer: self.host.primary_pointer,
             primary_pointer_read: false,
+            app_drag_pointer: crate::app_drag::is_globally_active().then(|| self.app_drag_window_pointer()).flatten().map(|(x, y)| [x, y]),
+            app_drag_read: 0,
             layout_seen: self.commit.layout_seen.rects.clone(),
             layout_reads: Vec::new(),
             commits: self.commit.commits,
@@ -323,6 +328,7 @@ impl Measurement<'_> {
             window_size_read: Some(self.window_size_read),
             wm_state_read: Some(self.wm_state_read),
             primary_pointer_read: Some(self.primary_pointer_read),
+            app_drag_read: Some(commit::AppDragCommitRead { mask: self.app_drag_read, drag: crate::app_drag::global_id().map(|id| (id, self.app_drag_pointer)) }),
             layout_reads: self.layout_reads,
             memo_flattened: Some(memo_pending),
             memo_reused,
@@ -336,6 +342,7 @@ impl Measurement<'_> {
         let scale = self.env.scale;
         let fresh_cx = |this: &Self| cx::CxCore {
             env: this.env,
+            window_key: this.window_key.clone(),
             titlebar_inset: this.titlebar_inset,
             chrome: this.chrome,
             maximized: this.maximized,
@@ -368,6 +375,8 @@ impl Measurement<'_> {
             wm_state_read: std::cell::Cell::new(false),
             primary_pointer: this.primary_pointer,
             primary_pointer_read: std::cell::Cell::new(false),
+            app_drag_pointer: this.app_drag_pointer,
+            app_drag_read: std::cell::Cell::new(0),
             safe_area: this.safe_area,
             keyboard_inset: this.keyboard_inset,
             layout: this.layout_seen.clone(),
@@ -483,6 +492,7 @@ impl Measurement<'_> {
             self.window_size_read = cx.window_size_read.get() || replayed.window_size;
             self.wm_state_read = cx.wm_state_read.get();
             self.primary_pointer_read = cx.primary_pointer_read.get();
+            self.app_drag_read = cx.app_drag_read.get();
             self.layout_reads = cx.layout_reads.take();
             for read in replayed.layout { layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at); }
 

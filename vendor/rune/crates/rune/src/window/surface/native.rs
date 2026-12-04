@@ -35,6 +35,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) launch_drawables: super::LaunchDrawables,
     /// Whether the layer's `drawableSize` was shrunk to `1×1` while hidden.
     pub(in crate::window) hidden_drawable: super::HiddenDrawable,
+    /// Whether the GPU or the CPU renderer draws this window's frames (`window::macos`).
+    pub(in crate::window) mode: crate::window::macos::SurfaceMode,
     /// Forgets the window's traffic-light spot.
     pub(in crate::window) _spot: crate::platform::macos::traffic_lights::Spot,
     /// Forgets the window's drag-destination state.
@@ -102,6 +104,7 @@ pub(in crate::window) struct Native {
     pub(in crate::window) wayland_backdrop: Option<crate::platform::wayland::backdrop::SurfaceBlur>,
     /// Per-surface Wayland `wp_presentation` feedback handle, dropped strictly before `wl_surface`.
     pub(in crate::window) wayland_present: Option<crate::platform::wayland::presentation::SurfacePresentation>,
+    pub(in crate::window) wayland_present_probed: bool,
     /// Per-window Wayland `zxdg_imported_v2` / `xdg_dialog_v1` proxies, dropped strictly before
     /// the window's `xdg_toplevel` and `wl_surface`. Held for its `Drop` implementation.
     #[allow(dead_code)]

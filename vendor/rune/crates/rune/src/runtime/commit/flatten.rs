@@ -5,7 +5,7 @@ use super::*;
 mod source;
 
 pub(in crate::runtime) use source::{fit_room, fitted, pixel_ratio};
-pub(super) use source::{FlattenTarget, Place};
+pub(in crate::runtime) use source::{FlattenTarget, Place};
 use source::{
     ChildEnv, ColdMeta, FlattenEl, Picture, ScrollXChild, StyleBuf, apply_scroll_x_child,
     merge_path_handlers, picture_key, picture_side,
@@ -89,20 +89,20 @@ fn prepare_text(
     if let Some(t) = text && t.redacted {
         // Rich links carry URLs and can expose them through hover, copy and tree children.
         let t: &mut TextSpec = t;
+        let keep_revealed_deco = input.is_none() && t.cold.secure_revealed;
         t.selectable = false;
         if let Some(cold) = t.cold.get_mut_if_some() {
-            crate::el::wipe_links(&mut cold.links);
-            cold.rings.clear();
-            cold.overlines.clear();
-            cold.span_boxes.clear();
-            cold.no_wrap_ranges.clear();
-            cold.span_styles.clear();
-            cold.inline_boxes.clear();
-            cold.inline_anchors.clear();
+            let (strikes, highlights) = if keep_revealed_deco {
+                (std::mem::take(&mut cold.strikes), std::mem::take(&mut cold.highlights))
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            cold.clear_content_ranges(true);
+            cold.strikes = strikes;
+            cold.highlights = highlights;
             cold.trailing_last_line = None;
-            cold.line_widgets.clear();
-            cold.line_fills.clear();
             cold.text_indent = 0.0;
+            cold.hanging_indent = crate::text::HangingIndent::None;
             cold.advance_in = None;
             cold.live = None;
         }
@@ -133,6 +133,7 @@ fn prepare_text(
             || !t.cold.overlines.is_empty()
             || !t.cold.span_boxes.is_empty()
             || !t.cold.no_wrap_ranges.is_empty()
+            || !t.cold.span_styles.is_empty()
             || !t.cold.highlights.is_empty()
             || !t.cold.line_fills.is_empty()
             || !t.cold.blocks.is_empty()
@@ -175,6 +176,7 @@ fn prepare_text(
         ^ (u64::from(t.wrap_anywhere) << 4) ^ (u64::from(t.greedy()) << 5) ^ (u64::from(t.by_line) << 6)
         ^ ((t.elide as u64) << 7)
         ^ if t.cold.text_indent == 0.0 { 0 } else { u64::from(t.cold.text_indent.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) }
+        ^ match t.cold.hanging_indent.hash_bits() { (0, 0) => 0, (tag, bits) => (u64::from(bits) | (u64::from(tag) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) }
         ^ t.cold.advance_in.as_ref().map_or(0, |(run, at)| run.hash.rotate_left(3) ^ (*at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
         ^ t.cold.trailing_last_line.map_or(0, |tr| 0x7472_6169_6c69_6e67u64 ^ u64::from(tr.gap.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(tr.child).rotate_left(13))
         ^ crate::text::mix_line_widgets(0, &t.cold.line_widgets));
@@ -326,7 +328,7 @@ fn pack_cold_ref(c: Option<&crate::el::ElCold>, meta: ColdMeta) -> crate::cold::
     crate::cold::Cold::from_owned(node_cold_from!(clone, c, meta))
 }
 
-pub(super) fn flatten_with_buf(el: El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
+pub(in crate::runtime) fn flatten_with_buf(el: El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
     if t.path_buf.capacity() < t.path_buf.len() + 128 { t.path_buf.reserve(128); }
     flatten_owned(el, at, t)
 }

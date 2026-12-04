@@ -335,7 +335,8 @@ impl FieldMenuContext {
 }
 
 /// A text field's context-menu request handed to [`App::on_field_menu`](crate::App::on_field_menu)
-/// on platforms where [`popup_menu_supported`] is false (such as Linux).
+/// on platforms where [`popup_menu_supported`] is false (such as Linux), or on macOS and Windows
+/// when [`App::in_window_popup_menus`](crate::App::in_window_popup_menus) is enabled.
 ///
 /// Inspect [`Self::menu`] with [`PopupMenu::entries`] to build an in-window menu at
 /// [`Self::point`], then answer with [`Tx::resolve_field_menu`](crate::Tx::resolve_field_menu).
@@ -659,8 +660,8 @@ impl Presenter {
             let Some(show) = rt.take_popup() else { return redraw };
             redraw = true;
             if let (Some(show), Some(window)) = (show, window) {
-                // As dark as what the window draws, which may not be the system's appearance.
-                let dark = rt.backdrop_dark().unwrap_or(rt.env.system_dark);
+                // Match an opaque root fill when present; otherwise honor the window's effective ColorScheme.
+                let dark = rt.surface_dark();
                 let session = Rc::new(Session::default());
                 if host::show(window, show, dark, session.clone(), self.wake.clone()) {
                     self.session = Some(session);

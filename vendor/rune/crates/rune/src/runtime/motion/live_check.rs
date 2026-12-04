@@ -220,11 +220,12 @@ impl NodePrint {
             }
         };
         type TextPart = (&'static str, fn(&TextSpec) -> u64, Option<fn(&TextSpec) -> String>);
-        let parts: [TextPart; 21] = [
+        let parts: [TextPart; 22] = [
             ("text", |t| key(|h| t.cold.live.is_none().then_some(&t.content).hash(h)), Some(snippet)),
             ("text colour", |t| key(|h| rgba(t.color).hash(h)), Some(|t| colour(t.color))),
             ("text style", |t| key(|h| bits(&[t.style.size, t.style.weight]).hash(h)), Some(|t| format!("{:.1}pt weight {}", t.style.size, t.style.weight))),
             ("text indent", |t| u64::from(if t.cold.text_indent == 0.0 { 0 } else { t.cold.text_indent.to_bits() }), Some(|t| format!("{:.1}pt", t.cold.text_indent))),
+            ("hanging indent", |t| { let (tag, b) = t.cold.hanging_indent.hash_bits(); u64::from(b) | (u64::from(tag) << 32) }, Some(|t| match t.cold.hanging_indent { crate::text::HangingIndent::None => "none".into(), crate::text::HangingIndent::Points(pt) => format!("{pt:.1}pt"), crate::text::HangingIndent::Chars(n) => format!("{n}ch") })),
             ("vertical align", |t| t.cold.align_y as u64, Some(|t| format!("{:?}", t.cold.align_y))),
             ("pills", |t| key(|h| for p in &t.cold.pills {
                 (
@@ -298,4 +299,10 @@ impl NodePrint {
 /// took the event said so.
 pub(crate) fn fold_live(live: &mut Option<bool>, took: bool, one: &Tx) {
     if took { *live = Some(live.unwrap_or(true) && one.live_only); }
+}
+
+/// Folds one handler's `Tx::local_only` / `Tx::live_only` into its event's: stays local when
+/// every handler that took the event asked for `local_only` or `live_only`.
+pub(crate) fn fold_local(local: &mut Option<bool>, took: bool, one: &Tx) {
+    if took { *local = Some(local.unwrap_or(true) && one.stays_local()); }
 }

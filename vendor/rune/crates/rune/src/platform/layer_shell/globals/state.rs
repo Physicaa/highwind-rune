@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use wayland_client::globals::{GlobalList, GlobalListContents};
 use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
@@ -19,6 +20,7 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1:
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
 use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
@@ -96,7 +98,9 @@ pub(super) struct GlobalsState {
     pub(super) viewporter: Option<(u32, WpViewporter)>,
     pub(super) single_pixel_buffer_manager: Option<(u32, WpSinglePixelBufferManagerV1)>,
     pub(super) shm: Option<(u32, WlShm)>,
+    pub(super) data_device_manager: Option<(u32, WlDataDeviceManager)>,
     pub(super) idle_inhibit_manager: Option<(u32, ZwpIdleInhibitManagerV1)>,
+    pub(super) shortcuts_inhibit_manager: Option<(u32, ZwpKeyboardShortcutsInhibitManagerV1)>,
     pub(super) text_input_manager: Option<(u32, ZwpTextInputManagerV3)>,
     pub(super) activation: Option<(u32, XdgActivationV1)>,
     pub(super) session_lock_manager: Option<(u32, ExtSessionLockManagerV1)>,
@@ -167,8 +171,18 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                 {
                     release_shm(conn, shm);
                 }
+                if state.data_device_manager.as_ref().is_some_and(|(n, _)| *n == name)
+                    && let Some((_, mgr)) = state.data_device_manager.take()
+                {
+                    conn.backend().destroy_object(&mgr.id()).ok();
+                }
                 if state.idle_inhibit_manager.as_ref().is_some_and(|(n, _)| *n == name)
                     && let Some((_, mgr)) = state.idle_inhibit_manager.take()
+                {
+                    mgr.destroy();
+                }
+                if state.shortcuts_inhibit_manager.as_ref().is_some_and(|(n, _)| *n == name)
+                    && let Some((_, mgr)) = state.shortcuts_inhibit_manager.take()
                 {
                     mgr.destroy();
                 }
@@ -244,12 +258,20 @@ impl Dispatch<WlShm, ()> for GlobalsState {
     fn event(_: &mut Self, _: &WlShm, _: <WlShm as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
+impl Dispatch<WlDataDeviceManager, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &WlDataDeviceManager, _: <WlDataDeviceManager as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
 impl Dispatch<ZwpIdleInhibitManagerV1, ()> for GlobalsState {
     fn event(_: &mut Self, _: &ZwpIdleInhibitManagerV1, _: <ZwpIdleInhibitManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<ZwpIdleInhibitorV1, ()> for GlobalsState {
     fn event(_: &mut Self, _: &ZwpIdleInhibitorV1, _: <ZwpIdleInhibitorV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &ZwpKeyboardShortcutsInhibitManagerV1, _: <ZwpKeyboardShortcutsInhibitManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<ZwpTextInputManagerV3, ()> for GlobalsState {

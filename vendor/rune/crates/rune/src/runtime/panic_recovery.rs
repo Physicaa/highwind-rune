@@ -372,6 +372,11 @@ impl RuntimeCore {
         self.commit.panic.enabled()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_panic_recovery_enabled(&mut self, enabled: bool) {
+        self.commit.panic.set_enabled(enabled);
+    }
+
     #[inline]
     pub(crate) fn is_panicked(&self) -> bool {
         self.commit.panic.is_panicked()
@@ -414,6 +419,7 @@ impl RuntimeCore {
         let now = self.now_clock();
         self.commit.panic.caught_in_frame = true;
         self.kbd.clear_held();
+        self.stop_drag_edge_scroll();
         self.pointer.clear_for_stage();
         let effects = step(&mut self.commit.panic.state, RecoveryEvent::Panicked { phase, message, now });
         let mut notify = false;
@@ -482,8 +488,8 @@ impl RuntimeCore {
         }
     }
 
-    /// Runs a handler closure on a fresh local `Tx`, catching panics when panic recovery is
-    /// enabled, dropping the local `Tx` on panic, and merging it into `out` on success.
+    /// Runs a handler closure on `out`, catching panics when panic recovery is enabled and
+    /// restoring `out` to its pre-call snapshot if the closure unwinds.
     pub(in crate::runtime) fn run_guarded_handler(
         &mut self,
         app: &mut dyn AppDriver,
@@ -494,11 +500,11 @@ impl RuntimeCore {
             f(self, app, out);
             return true;
         }
-        let mut one = self.transaction(app);
-        match catch_unwind(AssertUnwindSafe(|| f(self, app, &mut one))) {
-            Ok(()) => { super::merge(out, one); true }
+        let saved = out.clone();
+        match catch_unwind(AssertUnwindSafe(|| f(self, app, out))) {
+            Ok(()) => true,
             Err(payload) => {
-                drop(one);
+                *out = saved;
                 self.handle_caught_panic(app, PanicPhase::Handler, payload);
                 false
             }
@@ -512,6 +518,7 @@ impl RuntimeCore {
         tx: &mut Tx,
         frame_had_input: bool,
         ran: &mut bool,
+        ran_shared: &mut bool,
         why: &mut u16,
     ) {
         if self.is_panicked() {
@@ -524,6 +531,7 @@ impl RuntimeCore {
             Some(changed) => {
                 if changed {
                     *ran = true;
+                    if !one.stays_local() { *ran_shared = true; }
                     *why |= CommitWhy::POLL;
                     self.commit.watch.meter.poll();
                 }
@@ -532,6 +540,7 @@ impl RuntimeCore {
             None => {
                 // Poll panicked: drop `one` and commit the fallback UI this frame.
                 *ran = true;
+                *ran_shared = true;
                 *why |= CommitWhy::DIRTY;
             }
         }

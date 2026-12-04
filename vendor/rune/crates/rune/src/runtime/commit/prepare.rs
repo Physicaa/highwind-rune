@@ -72,6 +72,7 @@ impl RuntimeCore {
         let m = Measurement {
             app,
             env: self.env,
+            window_key: self.host.window_key.clone(),
             viewport: size,
             window_size: size,
             content_sizing: crate::ContentSizing::Fixed,
@@ -111,6 +112,8 @@ impl RuntimeCore {
             wm_state_read: false,
             primary_pointer: self.host.primary_pointer,
             primary_pointer_read: false,
+            app_drag_pointer: None,
+            app_drag_read: 0,
             // The rects the window last laid out, as its next frame reads them, so a view that
             // measures against them (a header fitting its title) measures here too.
             layout_seen: self.commit.layout_seen.rects.clone(),

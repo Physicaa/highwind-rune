@@ -23,6 +23,10 @@ pub(in crate::overlay) struct SharedCore {
     /// Latest requested `inhibit_idle` state (`OverlayOptions::inhibit_idle` or the most recent
     /// `OverlayHandle::set_inhibit_idle`), readable immediately before the event loop applies it.
     pub(in crate::overlay) inhibit_idle: AtomicBool,
+    /// Latest requested `inhibit_shortcuts` state (`OverlayOptions::inhibit_shortcuts` or the most
+    /// recent `OverlayHandle::set_inhibit_shortcuts`), readable immediately before the event loop
+    /// applies it.
+    pub(in crate::overlay) inhibit_shortcuts: AtomicBool,
     /// `OverlayHandle::close` was called; further calls on this handle neither queue nor wake.
     pub(in crate::overlay) closed: AtomicBool,
 }
@@ -107,6 +111,18 @@ impl SharedCore {
         self.wake();
     }
     fn inhibits_idle(&self) -> bool { self.inhibit_idle.load(Ordering::Acquire) }
+    fn set_inhibit_shortcuts(&self, inhibit: bool) {
+        if self.is_closed() {
+            return;
+        }
+        {
+            let mut q = crate::sync::lock_unpoisoned(&self.requests);
+            q.inhibit_shortcuts = Some(inhibit);
+            self.inhibit_shortcuts.store(inhibit, Ordering::Release);
+        }
+        self.wake();
+    }
+    fn inhibits_shortcuts(&self) -> bool { self.inhibit_shortcuts.load(Ordering::Acquire) }
     fn set_outside(&self, area: Option<crate::OutsideArea>) { self.request(|q| q.outside = Some(area)); }
     fn set_wayland_layer(&self, layer: crate::WaylandLayer) { self.request(|q| q.wayland_layer = Some(layer)); }
     fn set_exclusive_zone(&self, zone: crate::ExclusiveZone) { self.request(|q| q.exclusive_zone = Some(zone)); }
@@ -155,12 +171,13 @@ pub(in crate::overlay) struct Shared<T> {
     pub(in crate::overlay) core: Arc<SharedCore>,
     pub(in crate::overlay) updates: Mutex<requests::UpdateQueue<T>>,
     pub(in crate::overlay) after_hidden: Mutex<requests::AfterHiddenQueue<T>>,
+    pub(in crate::overlay) after_presented: Mutex<requests::AfterPresentedQueue<T>>,
 }
 
 #[cfg(test)]
 impl<T> Default for Shared<T> {
     fn default() -> Self {
-        Self { core: Arc::default(), updates: Mutex::default(), after_hidden: Mutex::default() }
+        Self { core: Arc::default(), updates: Mutex::default(), after_hidden: Mutex::default(), after_presented: Mutex::default() }
     }
 }
 
@@ -182,6 +199,7 @@ impl<T: 'static> OverlayHandle<T> {
             core: Arc::default(),
             updates: Mutex::default(),
             after_hidden: Mutex::default(),
+            after_presented: Mutex::default(),
         });
         (shared.clone(), Self { shared })
     }
@@ -196,6 +214,7 @@ impl<T: 'static> OverlayHandle<T> {
                 core,
                 updates: Mutex::new(requests::UpdateQueue::Closed),
                 after_hidden: Mutex::new(requests::AfterHiddenQueue::Closed),
+                after_presented: Mutex::new(requests::AfterPresentedQueue::Closed),
             }),
         }
     }
@@ -344,11 +363,32 @@ impl<T: 'static> OverlayHandle<T> {
     /// the latest `OverlayHandle::set_inhibit_idle` call, before the event loop has applied it.
     #[inline(always)]
     pub fn inhibits_idle(&self) -> bool { self.shared.core.inhibits_idle() }
+    /// Changes `OverlayOptions::inhibit_shortcuts`, shown or not; the latest call in one
+    /// event-loop turn wins. On Wayland layer-shell for a key-taking overlay, a shown surface
+    /// creates or destroys its `zwp_keyboard_shortcuts_inhibitor_v1` at once without a frame or
+    /// commit and refreshes `OverlayCapabilities::shortcuts_inhibit`; a call before the overlay's
+    /// first surface is kept for it. Where `OverlayCapabilities::shortcuts_inhibit` is
+    /// `Unsupported`, nothing is sent.
+    ///
+    /// ```no_run
+    /// # fn grab_shortcuts(overlay: &rune::OverlayHandle<()>) {
+    /// overlay.set_inhibit_shortcuts(true);
+    /// assert!(overlay.inhibits_shortcuts());
+    /// # }
+    /// ```
+    #[inline(always)]
+    pub fn set_inhibit_shortcuts(&self, inhibit: bool) { self.shared.core.set_inhibit_shortcuts(inhibit); }
+    /// Whether compositor keyboard shortcut inhibition is currently requested:
+    /// `OverlayOptions::inhibit_shortcuts` as built, or the latest
+    /// `OverlayHandle::set_inhibit_shortcuts` call, before the event loop has applied it.
+    #[inline(always)]
+    pub fn inhibits_shortcuts(&self) -> bool { self.shared.core.inhibits_shortcuts() }
     /// Sets or clears the active outside-press catcher area (requires
     /// [`ConfiguredOverlay::outside`](crate::ConfiguredOverlay::outside)). The area is retained
     /// across hide/show until the next call, and the latest call in one event-loop turn wins.
     /// On Wayland layer-shell, updating holes commits only the catcher surface with no overlay
-    /// redraw, and `None` destroys the catcher; elsewhere this does nothing.
+    /// redraw and does not affect an in-flight press outside the new holes; `None` destroys the
+    /// catcher. Elsewhere this does nothing.
     #[inline(always)]
     pub fn set_outside(&self, area: Option<crate::OutsideArea>) { self.shared.core.set_outside(area); }
     /// Changes the Wayland `zwlr_layer_shell_v1` layer (`ConfiguredOverlay::wayland_layer`),
@@ -427,6 +467,45 @@ impl<T: 'static> OverlayHandle<T> {
         }
     }
 
+    /// Runs `f` once on the UI thread after the next frame this overlay draws has been shown by
+    /// the compositor, or with [`PresentedOutcome::Discarded`](crate::PresentedOutcome::Discarded)
+    /// if that frame is discarded or the overlay hides, closes, or loses its surface first.
+    ///
+    /// Designed to pair with [`show`](Self::show) without an extra [`update`](Self::update):
+    /// calling `overlay.show(); overlay.after_presented(f)` binds `f` to the show's frame. Queued
+    /// while the overlay is already hidden (with no `show` in the same turn), `f` waits for the
+    /// next `show()`. Queued while shown, it forces a present even if the frame's pixels are
+    /// unchanged. Ordinary frames with no callback pay zero cost.
+    ///
+    /// ```no_run
+    /// # fn reveal(overlay: &rune::OverlayHandle<()>) {
+    /// overlay.show();
+    /// overlay.after_presented(|_state, outcome, _tx| {
+    ///     if outcome.is_presented() {
+    ///         // Safe to start a screen capture or answer a waiting peer process.
+    ///     }
+    /// });
+    /// # }
+    /// ```
+    pub fn after_presented(
+        &self,
+        f: impl FnOnce(&mut T, crate::PresentedOutcome, &mut Tx) + Send + 'static,
+    ) {
+        if self.shared.core.is_closed() {
+            return;
+        }
+        let rejected = self
+            .shared
+            .after_presented
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Box::new(f));
+        if let Some(f) = rejected {
+            drop(f);
+        } else {
+            self.shared.core.wake();
+        }
+    }
     /// Like `show`, fading the window's alpha in from zero over `duration` on macOS
     /// (AppKit's default ease). Elsewhere the overlay appears at once.
     #[inline(always)]
@@ -487,7 +566,9 @@ impl<T: 'static> OverlayHandle<T> {
     pub fn set_align(&self, align: Align, inset: f32) { self.shared.core.set_align(align, inset); }
 
     /// Resizes the overlay (points), keeping its edge and alignment. An overlay that fits its
-    /// content (`ConfiguredOverlay::fit_content_height`) takes only the width.
+    /// content (`ConfiguredOverlay::fit_content_height`) takes only the width. On an axis the
+    /// compositor sizes (`ConfiguredOverlay::span_edge`, `OverlayPlacement::FullScreen`), the
+    /// value is ignored.
     #[inline(always)]
     pub fn resize(&self, size: (f32, f32)) { self.shared.core.resize(size); }
 

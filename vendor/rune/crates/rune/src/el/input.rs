@@ -249,6 +249,8 @@ pub struct InputSpec {
     pub(crate) reveal_caret_on_focus: bool,
     /// `El::read_only`: mirrors read-only state onto offscreen virtual inputs.
     pub(crate) read_only: bool,
+    /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.
+    pub(crate) local_only: bool,
     /// [`El::selection_style`]: the selection's highlight and ink, by window focus, over `selection`.
     pub(crate) selection_style: Option<SelectionStyle>,
     /// [`El::input_mode`]: virtual keyboard / input mode hint (HTML `inputmode`).
@@ -257,6 +259,19 @@ pub struct InputSpec {
     pub(crate) autofill: Option<Autofill>,
     /// [`El::text_geometry`]: where the app draws the field's characters.
     pub(crate) geometry: Option<std::sync::Arc<[TextGeometryLine]>>,
+}
+
+impl InputSpec {
+    #[inline]
+    pub(crate) fn has_pixel_closures(&self) -> bool {
+        self.pill_image.is_some() || self.pill_inline_image.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn clear_pixel_closures(&mut self) {
+        self.pill_image = None;
+        self.pill_inline_image = None;
+    }
 }
 
 impl std::fmt::Debug for InputSpec {
@@ -342,6 +357,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         spellcheck: false,
         reveal_caret_on_focus: false,
         read_only: false,
+        local_only: false,
         selection_style: None,
         input_mode: InputMode::Text,
         autofill: None,

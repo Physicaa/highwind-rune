@@ -52,7 +52,7 @@ fn mark_subtree(nodes: &[Node], root_idx: usize) -> Vec<bool> {
 
 /// Collects indices of nodes inside `root_idx`'s subtree in paint order, guaranteeing `root_idx`
 /// appears first when present.
-fn collect_subtree_order(
+pub(super) fn collect_subtree_order(
     nodes: &[Node],
     layer_paint_order: &[usize],
     root_idx: usize,
@@ -247,6 +247,7 @@ impl RuntimeCore {
                 }
                 continue;
             };
+            let presented_y = p.rect.y;
             let (mut pinh, mut pcold_buf) = if is_root {
                 (root_pinh, Some(root_pcold))
             } else {
@@ -339,18 +340,10 @@ impl RuntimeCore {
 
             let flight_dest = if is_flight {
                 let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                let root_dy = self.root_y_offset();
+                let (root_dy, target_y) = (self.root_y_offset(), self.tree.nodes[i].target[1]);
                 let dest = self.motion.flight_inh(
-                    &self.tree.nodes,
-                    &self.paint,
-                    &self.scene,
-                    self.commit.commit_gen(),
-                    node_id,
-                    node_parent,
-                    !is_root && !flight_in_place,
-                    root_dy,
-                    &mut pinh,
-                    &mut pc,
+                    &self.tree.nodes, &self.paint, &self.scene, self.commit.commit_gen(), node_id,
+                    node_parent, !is_root && !flight_in_place, presented_y, target_y, root_dy, s, false, &mut pinh, &mut pc,
                 );
                 pcold_buf = Some(pc);
                 dest
@@ -395,9 +388,10 @@ impl RuntimeCore {
                 && n.parent.is_some_and(|pr| self.paint.dissolve_scratch.get(pr).copied().unwrap_or(false));
             let paint_own = own * n.vis.layer_opacity;
             let row_h = self.paint.row_h.get(i).copied().unwrap_or(-1.0);
+            let size_frac = pose::size_frac(&self.scene, n);
             let shape_size = [
-                p.rect.w.max(0.0),
-                if row_h >= 0.0 { row_h.max(0.0) } else { p.rect.h.max(0.0) },
+                p.rect.w.max(0.0) * size_frac[0].unwrap_or(1.0),
+                if row_h >= 0.0 { row_h.max(0.0) } else { p.rect.h.max(0.0) } * size_frac[1].unwrap_or(1.0),
             ];
             let mut isolate = effective_opacity > 0.001
                 && (p.blur > 0.0
@@ -460,6 +454,7 @@ impl RuntimeCore {
             if row_h >= 0.0 {
                 raw_edges[3] = raw_edges[1] + row_h;
             }
+            raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
             let mut rect_pt = if let Some(dest) = flight_dest {
                 pose::flight_frame(&self.scene, n, &p, own_sc, row_h, dest)
             } else if (sc - 1.0).abs() > 1e-5 || anchor != anchor_to {
@@ -473,7 +468,7 @@ impl RuntimeCore {
                 raw_edges
             };
             if !snap_disabled {
-                for (axis, target) in [n.local.w, n.local.h].into_iter().enumerate() {
+                for (axis, target) in [n.local.w * size_frac[0].unwrap_or(1.0), n.local.h * size_frac[1].unwrap_or(1.0)].into_iter().enumerate() {
                     let target = grid(target, s);
                     if ((rect_pt[axis + 2] - rect_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
                         rect_pt[axis + 2] = rect_pt[axis] + target;
@@ -629,12 +624,14 @@ impl RuntimeCore {
                     o: o * hairline_alpha,
                     effective_opacity, base_opacity,
                     draw: p.draw,
-                    m, clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
-                    effect_emitted, cover, scale_motion,
+                    m, clip, hit_clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
+                    effect_emitted, cover, scale_motion, scale_lands_at_one: false,
                     snap_rest: None,
                     next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
                     loop_vis: false,
                     gliding: false,
+                    pos_gliding: false,
+                    unscaled,
                     un_snapped_offset: self.tree.nodes[i].vis.offset != [0.0; 2],
                     turn_index,
                     direct_shape_turn: None,
@@ -709,7 +706,9 @@ impl RuntimeCore {
             if mask >= 0.0 {
                 clip[3] = clip[3].min(r[3]);
                 if self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) {
-                    clip[1] = clip[1].max(r[1]);
+                    let inset = self.fold_lift_clip_top(i);
+                    let top = if inset > 0.0 { (r[1] + inset * sc * s).floor() } else { r[1] };
+                    clip[1] = clip[1].max(top);
                 }
                 inherit_fade(&mut fade, &mut fade_origin, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
             }

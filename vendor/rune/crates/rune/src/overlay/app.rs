@@ -51,6 +51,10 @@ pub(super) trait OverlayApp {
     fn drop_after_hidden(&mut self);
     /// Closes the `after_hidden` queue and drops all pending callbacks unrun.
     fn close_after_hidden(&mut self);
+    /// Moves newly queued `OverlayHandle::after_presented` callbacks into `rt`.
+    fn take_after_presented(&mut self) -> bool;
+    /// Closes the `after_presented` queue and moves any queued callbacks into `rt`.
+    fn close_after_presented(&mut self) -> bool;
     fn has_compositor(&self) -> bool;
     fn compositor_features(&self) -> wgpu::Features;
     fn compositor_animating(&self) -> bool;
@@ -160,6 +164,61 @@ impl<T: 'static> Drop for AfterHiddenSlot<T> {
     }
 }
 
+/// Moves `OverlayHandle::after_presented` callbacks from `Shared<T>` into `RuntimeCore` and
+/// closes the shared queue on drop.
+pub(super) struct AfterPresentedSlot<T: 'static> {
+    shared: Arc<Shared<T>>,
+}
+
+impl<T: 'static> AfterPresentedSlot<T> {
+    pub(super) fn new(shared: Arc<Shared<T>>) -> Self {
+        Self { shared }
+    }
+
+    fn enqueue_all(rt: &mut RuntimeCore, callbacks: Vec<super::requests::AfterPresented<T>>) -> bool {
+        let any = !callbacks.is_empty();
+        for f in callbacks {
+            rt.enqueue_after_presented_fn(Box::new(move |states, outcome, tx| {
+                if let Some(s) = states.cast::<T>() {
+                    f(s, outcome, tx);
+                }
+            }));
+        }
+        any
+    }
+
+    pub(super) fn take_into(&mut self, rt: &mut RuntimeCore) -> bool {
+        let newly = self
+            .shared
+            .after_presented
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        Self::enqueue_all(rt, newly)
+    }
+
+    pub(super) fn close_into(&mut self, rt: &mut RuntimeCore) -> bool {
+        let queued = self
+            .shared
+            .after_presented
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close();
+        Self::enqueue_all(rt, queued)
+    }
+}
+
+impl<T: 'static> Drop for AfterPresentedSlot<T> {
+    fn drop(&mut self) {
+        let queued = self
+            .shared
+            .after_presented
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close();
+        drop(queued);
+    }
+}
 /// The only per-state-type structure owned by a live overlay host.
 pub(super) struct TypedOverlayApp<T: 'static> {
     pub(super) rt: Runtime<T>,
@@ -169,6 +228,7 @@ pub(super) struct TypedOverlayApp<T: 'static> {
     pub(super) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
     pub(super) shared: Arc<Shared<T>>,
     pub(super) after_hidden_slot: AfterHiddenSlot<T>,
+    pub(super) after_presented_slot: AfterPresentedSlot<T>,
 }
 
 impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
@@ -245,6 +305,10 @@ impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
 
     fn close_after_hidden(&mut self) { self.after_hidden_slot.close(); }
 
+    fn take_after_presented(&mut self) -> bool { self.after_presented_slot.take_into(self.rt.core_mut()) }
+
+    fn close_after_presented(&mut self) -> bool { self.after_presented_slot.close_into(self.rt.core_mut()) }
+
     fn has_compositor(&self) -> bool { self.compositor.is_some() }
 
     fn compositor_features(&self) -> wgpu::Features {
@@ -273,6 +337,8 @@ pub(crate) struct AppOverlayDefaults {
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_curve: crate::WheelCurve,
     pub(crate) wheel_line: Option<f32>,
+    pub(crate) trackpad_momentum: Option<bool>,
+    pub(crate) in_window_popup_menus: bool,
 }
 
 impl Default for AppOverlayDefaults {
@@ -282,6 +348,8 @@ impl Default for AppOverlayDefaults {
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
+            trackpad_momentum: None,
+            in_window_popup_menus: false,
         }
     }
 }
@@ -347,6 +415,8 @@ struct InheritedOverlaySettings {
     wheel_glide: bool,
     wheel_curve: bool,
     wheel_line: bool,
+    trackpad_momentum: bool,
+    in_window_popup_menus: bool,
 }
 
 /// Non-generic overlay host stored in `App::overlays` and `Windows::hosts`.
@@ -354,6 +424,9 @@ pub(crate) struct OverlayHost {
     pub(super) core: OverlayCore,
     pub(super) app: Box<dyn OverlayApp>,
     inherited: InheritedOverlaySettings,
+    /// Requests snapshotted before polling the session lock for a `WaylandSurface::SessionLock`
+    /// overlay so a concurrent `lock_session` + `show` cannot race across the two queues.
+    pub(super) staged_requests: Option<super::requests::Requests>,
 }
 
 impl Drop for OverlayHost {
@@ -373,7 +446,7 @@ fn build_parts<T: 'static>(
     }
     let ConfiguredOverlay {
         spec, options, on_key, on_created, on_availability, poll, compositor, setup, mut runtime, font_smoothing,
-        wheel_glide, wheel_curve, wheel_line, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, vsync, keyboard_dispatch, pointer_dispatch,
+        wheel_glide, wheel_curve, wheel_line, trackpad_momentum, in_window_popup_menus, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, vsync, keyboard_dispatch, pointer_dispatch,
         on_materials, animate_reveal, release_after, renderer, sizing, min_size, max_size,
         outside_namespace, on_outside_press, wayland_layer, wayland_surface,
     } = configured;
@@ -382,16 +455,23 @@ fn build_parts<T: 'static>(
         wheel_glide: wheel_glide.is_none(),
         wheel_curve: wheel_curve.is_none(),
         wheel_line: wheel_line.is_none(),
+        trackpad_momentum: trackpad_momentum.is_none(),
+        in_window_popup_menus: in_window_popup_menus.is_none(),
     };
     runtime.font_smoothing = font_smoothing.unwrap_or(defaults.app.font_smoothing);
     runtime.wheel_glide = wheel_glide.unwrap_or(defaults.app.wheel_glide);
     runtime.wheel_curve = wheel_curve.unwrap_or(defaults.app.wheel_curve);
     runtime.wheel_line = wheel_line.unwrap_or(defaults.app.wheel_line);
+    runtime.trackpad_momentum = Some(
+        trackpad_momentum
+            .or(defaults.app.trackpad_momentum)
+            .unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM),
+    );
+    runtime.in_window_popup_menus = in_window_popup_menus.unwrap_or(defaults.app.in_window_popup_menus);
     let shared_core = shared.core.clone();
     let text = TextSystem::for_window(defaults.fonts, defaults.families);
     let mut rt = Runtime::with_text(state, spec.view, spec.size, Env::default(), text);
     rt.configure(runtime);
-    rt.core_mut().set_trackpad_momentum(crate::runtime::NATIVE_TRACKPAD_MOMENTUM);
     rt.track_marks = compositor.is_some();
     rt.on_key = on_key;
     // App and overlay may use different state types. Downcast the function pointer
@@ -436,7 +516,8 @@ fn build_parts<T: 'static>(
     core.outside_namespace = outside_namespace;
     core.wayland_surface = wayland_surface;
     let after_hidden_slot = AfterHiddenSlot::new(shared.clone());
-    let typed = TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot };
+    let after_presented_slot = AfterPresentedSlot::new(shared.clone());
+    let typed = TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot, after_presented_slot };
     (core, typed, inherited)
 }
 
@@ -460,7 +541,7 @@ impl OverlayHost {
         shared: Arc<Shared<T>>,
     ) -> Self {
         let (core, typed, inherited) = build_parts(configured, state, defaults, shared);
-        OverlayHost { core, app: Box::new(typed), inherited }
+        OverlayHost { core, app: Box::new(typed), inherited, staged_requests: None }
     }
 
     pub(super) fn inherit_font_smoothing(&mut self, mode: crate::FontSmoothing) {
@@ -487,12 +568,32 @@ impl OverlayHost {
         }
     }
 
+    pub(super) fn inherit_trackpad_momentum(&mut self, on: bool) {
+        if self.inherited.trackpad_momentum {
+            self.app.rt_mut().set_trackpad_momentum(on);
+        }
+    }
+
+    pub(super) fn inherit_in_window_popup_menus(&mut self, enabled: bool) {
+        if self.inherited.in_window_popup_menus {
+            self.app.rt_mut().set_in_window_popup_menus(enabled);
+        }
+    }
+
     pub(crate) fn set_prewarm_effects(&mut self, effects: crate::PrewarmEffects) {
         self.core.prewarm_effects = effects;
     }
 
     pub(crate) fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>) {
         self.core.terminal_loss.set_latch(latch);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_staged_show(&self) -> bool {
+        matches!(
+            self.staged_requests.as_ref().and_then(|r| r.visibility),
+            Some(super::requests::Visibility::Show(_))
+        )
     }
 }
 
@@ -508,6 +609,7 @@ pub(super) struct Overlay<T: 'static> {
     pub(super) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
     pub(super) shared: Arc<Shared<T>>,
     pub(super) after_hidden_slot: AfterHiddenSlot<T>,
+    pub(super) after_presented_slot: AfterPresentedSlot<T>,
 }
 
 #[cfg(test)]
@@ -530,6 +632,7 @@ struct BorrowOverlayApp<'a, T: 'static> {
     on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
     shared: &'a Arc<Shared<T>>,
     after_hidden_slot: &'a mut AfterHiddenSlot<T>,
+    after_presented_slot: &'a mut AfterPresentedSlot<T>,
 }
 
 #[cfg(test)]
@@ -592,6 +695,8 @@ impl<T: 'static> OverlayApp for BorrowOverlayApp<'_, T> {
     fn run_after_hidden(&mut self) -> bool { self.after_hidden_slot.run(self.rt) }
     fn drop_after_hidden(&mut self) { self.after_hidden_slot.drop_all(); }
     fn close_after_hidden(&mut self) { self.after_hidden_slot.close(); }
+    fn take_after_presented(&mut self) -> bool { self.after_presented_slot.take_into(self.rt.core_mut()) }
+    fn close_after_presented(&mut self) -> bool { self.after_presented_slot.close_into(self.rt.core_mut()) }
     fn has_compositor(&self) -> bool { self.compositor.is_some() }
     fn compositor_features(&self) -> wgpu::Features {
         self.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
@@ -623,6 +728,7 @@ macro_rules! with_app {
             on_outside_press: $self.on_outside_press,
             shared: &$self.shared,
             after_hidden_slot: &mut $self.after_hidden_slot,
+            after_presented_slot: &mut $self.after_presented_slot,
         };
         $body
     }};
@@ -634,8 +740,8 @@ impl<T: 'static> Overlay<T> {
         let defaults = OverlayDefaults::from_spec(app, AppOverlayDefaults::default(), None, crate::PrewarmEffects::NONE, None);
         let (shared, handle) = OverlayHandle::<T>::pending();
         let (core, typed, _) = build_parts(configured.into(), state, &defaults, shared);
-        let TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot } = typed;
-        (Overlay { core, rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot }, handle)
+        let TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot, after_presented_slot } = typed;
+        (Overlay { core, rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot, after_presented_slot }, handle)
     }
 
     pub(super) fn deliver_outside_press(&mut self, button: crate::PointerButton) {
@@ -690,6 +796,22 @@ impl<T: 'static> Overlay<T> {
     pub(super) fn poll_after_hidden(&mut self) { with_app!(self, |core, app| core.poll_after_hidden(&mut app)) }
     pub(super) fn cancel_after_hidden(&mut self) { with_app!(self, |core, app| core.cancel_after_hidden(&mut app)) }
     pub(super) fn close_after_hidden(&mut self) { with_app!(self, |core, app| core.close_after_hidden(&mut app)) }
+    pub(super) fn sync_after_presented(&mut self) {
+        with_app!(self, |core, app| {
+            if app.take_after_presented() && core.presence.drawing() {
+                core.dirty = true;
+                core.release_frame_hold();
+            }
+        })
+    }
+    pub(super) fn record_overlay_presented(&mut self, ids: Vec<u64>, wait: Option<crate::frame::after_presented::WaitKind>) {
+        with_app!(self, |core, app| core.record_overlay_presented(&mut app, ids, wait))
+    }
+    pub(super) fn after_presented_new_turn(&mut self) { self.core.after_presented_new_turn(); }
+    pub(super) fn poll_after_presented(&mut self) { with_app!(self, |core, app| core.poll_after_presented(&mut app)) }
+    pub(super) fn on_layer_frames_done(&mut self, done_ids: &[u64]) { with_app!(self, |core, app| core.on_layer_frames_done(&mut app, done_ids)) }
+    pub(super) fn close_after_presented(&mut self) { with_app!(self, |core, app| core.close_after_presented(&mut app)) }
+    pub(super) fn close_host(&mut self) { with_app!(self, |core, app| core.close_host(&mut app)) }
     pub(super) fn accent_changed(&mut self, accent: crate::SystemAccent) { self.core.accent_changed(self.rt.core_mut(), accent) }
     pub(super) fn scroll_bars_changed(&mut self, bars: crate::platform::scroll_bars::SystemScrollBars) { self.core.scroll_bars_changed(self.rt.core_mut(), bars) }
     pub(super) fn theme_changed(&mut self, dark: bool) { self.core.theme_changed(self.rt.core_mut(), dark) }

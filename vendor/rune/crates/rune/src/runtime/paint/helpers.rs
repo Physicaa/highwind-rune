@@ -8,6 +8,7 @@ pub(in crate::runtime) struct TextPaint<'a> {
     pub(in crate::runtime) spec: &'a TextSpec,
     pub(in crate::runtime) layout: TextFlow<'a>,
     pub(in crate::runtime) origin: [f32; 2],
+    pub(in crate::runtime) still_origin: Option<[f32; 2]>,
     pub(in crate::runtime) x: (f32, f32),
     pub(in crate::runtime) s: f32,
     pub(in crate::runtime) tk: f32,
@@ -30,7 +31,7 @@ pub(in crate::runtime) fn emit_block_decorations(
     paint: &TextPaint<'_>,
 ) {
     let &TextPaint {
-        spec, layout, origin, x: (x0, x1), s, tk, raster, scale_motion, glide, color: text_color, o, srgb, clip, fade,
+        spec, layout, origin, still_origin, x: (x0, x1), s, tk, raster, scale_motion, glide, color: text_color, o, srgb, clip, fade,
     } = paint;
     use crate::edit::{Block, MAX_LIST_LEVEL};
     let line_h_default = spec.style.line_px() * s * tk;
@@ -240,7 +241,15 @@ pub(in crate::runtime) fn emit_block_decorations(
                 let nx = origin[0] + (geom.number_right_x - nw) * tk;
                 let ny = baseline_y - n_base * tk;
                 let n_origin = if tk == 1.0 { [nx.round(), ny.round()] } else { [nx, ny] };
-                let n_r_origin = if scale_motion == ScaleMotion::Still { n_origin } else { [0.0, 0.0] };
+                let n_r_origin = match (scale_motion, still_origin) {
+                    (ScaleMotion::Still, _) => n_origin,
+                    (ScaleMotion::Moving, Some(so)) if tk > 1e-4 => {
+                        let sx = so[0] + (geom.number_right_x - nw) * raster;
+                        let sy = so[1] + (baseline_y - origin[1]) * (raster / tk) - n_base * raster;
+                        if (raster - 1.0).abs() <= 1e-5 { [sx.round(), sy.round()] } else { [sx, sy] }
+                    }
+                    _ => [0.0, 0.0],
+                };
                 glyph_scratch.clear();
                 text_sys.set_glyph_inks(num_color, &[]);
                 text_sys.set_glide(glide);
@@ -278,7 +287,15 @@ pub(in crate::runtime) fn emit_block_decorations(
                     let mx = origin[0] + (indent_px - (5.0 * s).round() - mw) * tk;
                     let my = baseline_y - m_base * tk;
                     let m_origin = if tk == 1.0 { [mx.round(), my.round()] } else { [mx, my] };
-                    let m_r_origin = if scale_motion == ScaleMotion::Still { m_origin } else { [0.0, 0.0] };
+                    let m_r_origin = match (scale_motion, still_origin) {
+                        (ScaleMotion::Still, _) => m_origin,
+                        (ScaleMotion::Moving, Some(so)) if tk > 1e-4 => {
+                            let sx = so[0] + (indent_px - (5.0 * s).round() - mw) * raster;
+                            let sy = so[1] + (baseline_y - origin[1]) * (raster / tk) - m_base * raster;
+                            if (raster - 1.0).abs() <= 1e-5 { [sx.round(), sy.round()] } else { [sx, sy] }
+                        }
+                        _ => [0.0, 0.0],
+                    };
                     glyph_scratch.clear();
                     text_sys.set_glyph_inks(marker_color, &[]);
                     text_sys.set_glide(glide);
@@ -572,6 +589,17 @@ pub(in crate::runtime) fn rect_inst(rect: [f32; 4], fill: [f32; 4], radius: f32,
         clip,
         fade: crate::render::pack_fade(fade, clip, clip),
     }
+}
+
+/// Whether the box `r` (`[x0, y0, x1, y1]` in physical pixels) has positive area and strictly
+/// overlaps the intersection of `clip` and `vp`.
+#[inline]
+pub(in crate::runtime) fn box_reaches_clip(r: [f32; 4], clip: [f32; 4], vp: [f32; 4]) -> bool {
+    let x0 = clip[0].max(vp[0]);
+    let y0 = clip[1].max(vp[1]);
+    let x1 = clip[2].min(vp[2]);
+    let y1 = clip[3].min(vp[3]);
+    r[2] > r[0] && r[3] > r[1] && x1 > x0 && y1 > y0 && r[2] > x0 && r[0] < x1 && r[3] > y0 && r[1] < y1
 }
 
 /// A misspelled word's marker: Chromium's red, on macOS a row of dots and elsewhere a wavy line.

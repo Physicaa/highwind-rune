@@ -40,6 +40,7 @@ pub(super) struct NodeFinish<'a> {
     pub(super) screen_r: [f32; 4],
     pub(super) sc: f32,
     pub(super) scale_target: f32,
+    pub(super) scale_lands_at_one: bool,
     pub(super) p_scale_tracked: bool,
     pub(super) unscaled: bool,
     pub(super) can_snap: bool,
@@ -215,7 +216,7 @@ impl RuntimeCore {
         let NodeFinish {
             i, n_nodes, s, p, pinh, pcold, parent_cold, first_instance, primitive_start,
             surface_start, faded_slot, text_start, glyphs_clear, r, r_exact, r_paint_exact, rect_pt,
-            screen_r, sc, scale_target, p_scale_tracked, unscaled, can_snap, gliding, steps,
+            screen_r, sc, scale_target, scale_lands_at_one, p_scale_tracked, unscaled, can_snap, gliding, steps,
             snap_disabled, opens_snap_layer, snap_layer, snap_rest, off_d_rest, un_snapped_offset,
             direct_shape_turn, mut clip, mut fade, mut fade_origin, rounded, mut hit_clip,
             mut hit_fade, mut hit_origin, mark, o, effective_opacity, hit_opacity, kids_fade,
@@ -292,6 +293,12 @@ impl RuntimeCore {
                 self.paint.note_slide(&self.tree.nodes, &self.motion, &self.scene, self.instances.len(), s, self.viewport, self.reduced_motion, root_inh, i, outer, rect_pt, rs, (if unscaled { 1.0 } else { sc }, sc));
             } else if n.collapsing {
                 clip = intersect(r, clip);
+            }
+            if self.paint.row_mask[i] >= 0.0 && self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) {
+                let inset = self.fold_lift_clip_top(i);
+                if inset > 0.0 {
+                    clip[1] = clip[1].max((r[1] + inset * sc * s).floor());
+                }
             }
             let n = &self.tree.nodes[i];
             let mut dy = pinh.dy;
@@ -379,6 +386,7 @@ impl RuntimeCore {
             next_cold.still = if scale_motion == ScaleMotion::Still { (scale, anchor, anchor_to) } else { pcold.still };
             next_cold.held = if !held_moving { (scale, anchor, anchor_to) } else { pcold.held };
             next_cold.scale_target = if cover.is_some() { scale } else { scale_target };
+            next_cold.scale_lands_at_one = if cover.is_some() { false } else { scale_lands_at_one };
             next_cold.press_off_by = if cover.is_some() { [0.0; 2] } else { press_off_by };
             next_cold.snap_offset = if cover.is_some() { [0.0; 2] } else { off_d_rest };
             next_cold.snap_layer = if cover.is_some() { 0 } else { snap_layer };
@@ -470,6 +478,7 @@ impl RuntimeCore {
         let held = self.pointer.pos.map(|(x, y)| self.refresh_hover_for_build(x, y));
         self.frame.queue.observe_since(queued);
         self.update_help();
+        self.paint_app_drag_preview();
         self.paint.layer_scratch = layers;
         self.tree.built = true;
         self.tree.build_gen = self.tree.build_gen.wrapping_add(1);

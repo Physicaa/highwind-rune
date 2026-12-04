@@ -183,6 +183,7 @@ impl Host {
         self.app.set_live_visible(true);
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = Arc::downgrade(&window);
         self.native_handle.native.number.store(native_window_number(&window).unwrap_or(0), Ordering::Release);
+        self.native_handle.native.concealed.store(false, Ordering::Release);
         self.win = Some(Win {
             a11y,
             native: Native {
@@ -190,6 +191,7 @@ impl Host {
                 wayland_present: (self.wayland && self.frame_presented.wanted())
                     .then(|| crate::platform::wayland::presentation::SurfacePresentation::for_window(&window))
                     .flatten(),
+                wayland_present_probed: self.frame_presented.wanted(),
                 wayland_transient,
                 float_on_open: crate::window::chrome::float_on_open::State::new(self.float_on_open),
                 ..Default::default()
@@ -222,7 +224,7 @@ impl Host {
             let scale = w.window.scale_factor() as f32;
             let rt = self.app.rt_mut();
             if size.width > 0 && size.height > 0 {
-                w.resize_surface(None, size);
+                w.resize_surface(None, size, &mut self.meter);
                 rt.set_viewport((w.config.width as f32 / scale, w.config.height as f32 / scale), scale);
             }
             sync_screen_origin_core(rt, &w.window);
@@ -440,6 +442,10 @@ impl FrameHost for CpuWindowFrame<'_> {
     fn submit_and_present(&mut self, prepared: Option<Vec<[u32; 4]>>, _info: &StepInfo) -> Instant {
         self.encoded = self.host.frame_reports.stamp();
         crate::window::frame_presented();
+        if prepared.is_some() {
+            let ids = self.host.app.rt_mut().take_after_presented();
+            self.host.record_window_presented(ids, Some(crate::frame::after_presented::WaitKind::NextTurn { ready: false }));
+        }
         if prepared.is_some() && let Some(l) = self.host.win.as_mut() {
             crate::marks::mark_once(&FIRST_CPU, "frame.first.cpu");
             if !l.first_frame.ready() { l.first_frame.gpu_done(); }

@@ -2,6 +2,16 @@
 
 use super::*;
 
+pub(super) fn wayland_input_rect(r: &[f32; 4]) -> Option<[i32; 4]> {
+    if r.iter().any(|v| v.is_nan()) { return None; }
+    let x0 = (r[0].floor() as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    let y0 = (r[1].floor() as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    let x1 = (r[2].ceil() as i64).clamp(x0, i64::from(i32::MAX));
+    let y1 = (r[3].ceil() as i64).clamp(y0, i64::from(i32::MAX));
+    let (w, h) = ((x1 - x0).min(i64::from(i32::MAX)) as i32, (y1 - y0).min(i64::from(i32::MAX)) as i32);
+    (w > 0 && h > 0).then_some([x0 as i32, y0 as i32, w, h])
+}
+
 impl LayerSurface {
     /// Creates and commits a Wayland layer-shell surface without waiting for the compositor's
     /// initial `configure`. The caller holds it without a GPU surface until `dispatch()`
@@ -96,6 +106,17 @@ impl LayerSurface {
                 }
             }
         }
+        let shortcuts_inhibit = Arc::new(std::sync::Mutex::new(
+            shortcuts_inhibit::ShortcutsInhibitorSlot::default(),
+        ));
+        if options.inhibit_shortcuts
+            && keyboard::supports_keys(options.keys, layer.version(), seat.is_some())
+            && let Some(seat_ref) = seat.as_ref()
+            && let Some(manager) = globals.shortcuts_inhibit_manager()
+        {
+            crate::sync::lock_unpoisoned(&shortcuts_inhibit)
+                .create_if_requested(&manager, &surface, seat_ref, &qh);
+        }
         let (scale, current_scale, fractional_scale, viewport) =
             if let Some((frac_mgr, viewporter)) = globals.fractional_scale_globals() {
                 (
@@ -124,6 +145,7 @@ impl LayerSurface {
             text_input,
             idle_inhibit,
             idle_inhibitor,
+            shortcuts_inhibit,
             scale,
             fractional_scale,
             viewport,
@@ -148,11 +170,13 @@ impl LayerSurface {
             seen_drain_gen,
             close_reason: None,
             wake: None,
+            secure_focus: false,
             key_watchdog: None,
             #[cfg(test)]
             key_watchdog_stall: key_watchdog::STALL_TIMEOUT,
             globals,
         };
+        this.sync_data_device();
         this.place(at);
         this.surface.commit();
         this.flush_checked();
@@ -164,12 +188,25 @@ impl LayerSurface {
     /// stall watchdog (`layer_shell_machine::key_watchdog`). Pass the same `hold_keys` given to
     /// [`LayerSurface::new`]: a recreated surface already holding exclusive keys is armed at once.
     pub(crate) fn watch_exclusive_keys(&mut self, wake: Waker, hold_keys: bool) {
+        self.state.dnd.set_wake(wake.clone());
         self.wake = Some(wake);
+        if !self.options.release_keys_on_stall {
+            return;
+        }
         let Some(layer) = self.role.layer() else { return };
         if keyboard::interactivity(self.options.keys, layer.version(), hold_keys)
             == keyboard::Interactivity::Exclusive
         {
             self.arm_key_watchdog(|| {});
+        }
+    }
+
+    /// Publishes whether keyboard focus is inside a secure (password) field so the watchdog never
+    /// releases exclusive keys while secrets may be typed.
+    pub(crate) fn set_secure_focus(&mut self, secure: bool) {
+        self.secure_focus = secure;
+        if let Some(watchdog) = &self.key_watchdog {
+            watchdog.set_secure_focus(secure);
         }
     }
 
@@ -180,8 +217,12 @@ impl LayerSurface {
     }
 
     /// Runs `send` and arms the exclusive-keyboard watchdog under its lock, lazily spawning the
-    /// watchdog thread on the first exclusive hold when a loop waker is attached.
+    /// watchdog thread on the first exclusive hold when enabled and a loop waker is attached.
     fn arm_key_watchdog(&mut self, send: impl FnOnce()) {
+        if !self.options.release_keys_on_stall {
+            send();
+            return;
+        }
         if self.key_watchdog.is_none()
             && !self.state.readiness.closed()
             && let Some(wake) = &self.wake
@@ -195,15 +236,24 @@ impl LayerSurface {
                 return;
             };
             let conn = self.globals.conn().clone();
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&std::os::fd::AsFd::as_fd(&conn));
             let surface = self.surface.clone();
-            self.key_watchdog = key_watchdog::KeyWatchdog::spawn(stall, wake.clone(), move || {
-                layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-                surface.commit();
-                conn.flush().ok();
-                eprintln!(
-                    "rune: overlay event loop stalled for {stall:?} while holding exclusive keyboard; released keys"
-                );
-            });
+            let shortcuts_inhibit = Arc::clone(&self.state.shortcuts_inhibit);
+            self.key_watchdog = key_watchdog::KeyWatchdog::spawn_fd(
+                fd,
+                stall,
+                self.secure_focus,
+                wake.clone(),
+                move || {
+                    crate::sync::lock_unpoisoned(&shortcuts_inhibit).watchdog_release();
+                    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                    surface.commit();
+                    conn.flush().ok();
+                    eprintln!(
+                        "rune: overlay event loop stalled for {stall:?} while holding exclusive keyboard; released keys"
+                    );
+                },
+            );
         }
         match &self.key_watchdog {
             Some(watchdog) => watchdog.arm_with(send),
@@ -283,25 +333,29 @@ impl LayerSurface {
 
     /// Sets the surface's pending input region; true when it changed, so it waits for a commit.
     pub fn input_regions(&self, regions: &[[f32; 4]], interactive: bool) -> bool {
-        let next = match self.options.input.resolved(interactive) {
-            OverlayInput::All => None,
-            OverlayInput::Regions => Some(regions.iter().filter_map(|r| {
-                let (x, y) = (r[0].floor() as i32, r[1].floor() as i32);
-                let (w, h) = (r[2].ceil() as i32 - x, r[3].ceil() as i32 - y);
-                (w > 0 && h > 0).then_some([x, y, w, h])
-            }).collect()),
-            _ => Some(Vec::new()),
-        };
-        if *self.regions.borrow() == next { return false; }
-        if let Some(rects) = &next {
-            let region = self.globals.compositor().create_region(&self.queue.handle(), ());
-            for &[x, y, w, h] in rects { region.add(x, y, w, h); }
-            self.surface.set_input_region(Some(&region));
-            region.destroy();
-        } else {
-            self.surface.set_input_region(None);
+        match self.options.input.resolved(interactive) {
+            OverlayInput::All => {
+                let mut cur = self.regions.borrow_mut();
+                if cur.is_none() { return false; }
+                *cur = None;
+                drop(cur);
+                self.surface.set_input_region(None);
+            }
+            mode => {
+                let src = if mode == OverlayInput::Regions { regions } else { &[] };
+                let mapped = || src.iter().filter_map(wayland_input_rect);
+                let mut cur = self.regions.borrow_mut();
+                if cur.as_ref().is_some_and(|prev| mapped().eq(prev.iter().copied())) { return false; }
+                let buf = cur.get_or_insert_with(Vec::new);
+                buf.clear();
+                buf.extend(mapped());
+                let region = self.globals.compositor().create_region(&self.queue.handle(), ());
+                for &[x, y, w, h] in buf.iter() { region.add(x, y, w, h); }
+                drop(cur);
+                self.surface.set_input_region(Some(&region));
+                region.destroy();
+            }
         }
-        *self.regions.borrow_mut() = next;
         // No commit here: a drawn frame's presentation commits input and pixels together, and a
         // frame that draws nothing commits it alone (`Overlay::unchanged_frame`).
         true
@@ -322,6 +376,7 @@ impl LayerSurface {
             self.seat = self.globals.bind_seat(&self.queue.handle());
         }
         if let Some(seat) = &self.seat { self.state.update_seat(seat, &self.queue.handle()); }
+        self.sync_data_device();
     }
 
     /// Asks for keyboard interactivity: exclusive for `KeyPolicy::Exclusive`, else on demand.
@@ -347,6 +402,7 @@ impl LayerSurface {
                 None => send(),
             }
         }
+        self.restore_shortcuts_inhibit_on_key_request();
         self.queue.flush().ok();
         let effects = keyboard::step(&mut self.state.keyboard_focus, keyboard::FocusEvent::Requested);
         effects.into_iter().any(|keyboard::FocusEffect::Focus(focused)| focused)
@@ -475,9 +531,11 @@ impl LayerSurface {
     }
 
     /// Requests a `wl_surface.frame` callback on this surface's private queue without committing,
-    /// so it commits alongside the buffer in the immediately following `queue.present`.
-    pub fn request_frame(&mut self) {
-        if self.state.readiness.closed() || self.state.readiness.closing() { return; }
+    /// so it commits alongside the buffer in the immediately following `queue.present`, returning
+    /// its callback id when requested.
+    pub fn request_frame(&mut self) -> Option<u64> {
+        if self.state.readiness.closed() || self.state.readiness.closing() { return None; }
+        let mut requested = None;
         for effect in frame_callback::step(&mut self.state.frame, frame_callback::Event::Request) {
             let frame_callback::Effect::Request(id) = effect;
             if let Some((_, prev)) = self.state.frame_callback.take() {
@@ -485,7 +543,9 @@ impl LayerSurface {
             }
             let cb = self.surface.frame(&self.queue.handle(), id);
             self.state.frame_callback = Some((id, cb));
+            requested = Some(id);
         }
+        requested
     }
 
     /// True when acquiring and presenting a buffer is still permitted on this surface.
@@ -583,7 +643,8 @@ impl LayerSurface {
     /// dropping any prepared-read guard.
     pub fn has_pending_events(&self) -> bool {
         !self.state.readiness.closed()
-            && self.globals.has_pending_events(self.seen_drain_gen, self.queue.prepare_read().is_none())
+            && (self.state.dnd.has_pending_replies()
+                || self.globals.has_pending_events(self.seen_drain_gen, self.queue.prepare_read().is_none()))
     }
 
     /// Next held-key repeat deadline for the overlay's wake timer, or `None` when idle.
@@ -604,6 +665,7 @@ impl LayerSurface {
             input: std::mem::take(&mut self.state.input),
             scale: self.state.readiness.take_scale(),
             closed: self.state.readiness.close_kind(),
+            frame_done: std::mem::take(&mut self.state.frame_done),
         }
     }
 
@@ -621,6 +683,7 @@ impl LayerSurface {
             self.flush_checked();
         }
         self.state.input.clear();
+        self.state.frame_done.clear();
         self.state.readiness.close_kind()
     }
 
@@ -653,6 +716,10 @@ impl LayerSurface {
             self.state.step_readiness(readiness::Event::CloseSyncDone, self.globals.conn(), &qh);
         }
         self.reconcile_catcher();
+        self.pump_dnd();
+        if self.state.readiness.closed() {
+            self.teardown_dnd(true);
+        }
         if !self.state.readiness.closed()
             && self.key_watchdog.as_ref().is_some_and(key_watchdog::KeyWatchdog::take_released)
         {
@@ -692,13 +759,16 @@ impl LayerSurface {
         if let Some((_, cb)) = self.state.frame_callback.take() {
             self.globals.conn().backend().destroy_object(&cb.id()).ok();
         }
+        self.state.frame_done.clear();
         if let CloseSyncState::Pending(cb) = std::mem::take(&mut self.state.close_sync) {
             self.globals.conn().backend().destroy_object(&cb.id()).ok();
         } else {
             self.state.close_sync = CloseSyncState::Idle;
         }
+        self.teardown_dnd(false);
         self.end_catcher();
         self.state.end_idle_inhibit();
+        self.state.end_shortcuts_inhibit();
         self.state.step_repeat(repeat::Event::Stop);
         self.state.reset_text_input_gone();
         self.state.input.clear();
@@ -743,8 +813,10 @@ impl Drop for LayerSurface {
         let backend = self.globals.conn().backend();
         if let Some((_, cb)) = self.state.frame_callback.take() { backend.destroy_object(&cb.id()).ok(); }
         if let CloseSyncState::Pending(cb) = std::mem::take(&mut self.state.close_sync) { backend.destroy_object(&cb.id()).ok(); }
+        self.teardown_dnd(true);
         self.end_catcher();
         self.state.end_idle_inhibit();
+        self.state.end_shortcuts_inhibit();
         if let Some(fs) = self.state.fractional_scale.take() { fs.destroy(); }
         if let Some(vp) = self.state.viewport.take() { vp.destroy(); }
         if let Some(ti) = self.state.text_input.take() { ti.destroy(); }
@@ -777,3 +849,8 @@ impl Drop for LayerSurface {
         self.queue.flush().ok();
     }
 }
+
+#[cfg(test)]
+#[path = "surface_tests.rs"]
+mod tests;
+

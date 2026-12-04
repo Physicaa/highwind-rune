@@ -55,21 +55,19 @@ pub struct Tx {
     pub(crate) key_rtl: bool,
     /// `Tx::drag_repeat`.
     pub(crate) drag_repeat: bool,
-    /// `Tx::drag_repeat_after`.
-    pub(crate) drag_repeat_after: Option<std::time::Duration>,
     /// `Tx::input_time`.
     pub(crate) input_time: Option<crate::time::Instant>,
     /// `Tx::input_waiting`.
     pub(crate) input_waiting: bool,
     pub(crate) physical_key: Option<crate::PhysicalKeyCode>,
     pub(crate) key_base: Option<char>,
-    pub(crate) focused: Option<String>,
+    pub(crate) focused: Option<Box<str>>,
     /// `Tx::text_focused`.
     pub(crate) text_focused: bool,
     /// Full tree path of the focused element, for [`Tx::focus_within`].
-    pub(crate) focused_path: Option<String>,
+    pub(crate) focused_path: Option<Box<str>>,
     /// Focused inline link id (when focus sits on a [`Link`](crate::Link)), for [`Tx::focus_within`].
-    pub(crate) focused_link: Option<String>,
+    pub(crate) focused_link: Option<Box<str>>,
     /// Hovered element(s) and link snapshot, for [`Tx::hovered`] and [`Tx::is_hovered`].
     pub(crate) hover: Option<Rc<HoverSnapshot>>,
     /// What this change does with motion ([`Tx::instant`], [`Tx::animated`], [`Tx::settle`]).
@@ -113,8 +111,6 @@ pub struct Tx {
     pub(crate) touch_tap: bool,
     /// `Tx::press_point`.
     pub(crate) press_point: Option<PointerEvent>,
-    /// `Tx::link_rect`.
-    pub(crate) link_rect: Option<[f32; 4]>,
     /// Modifier keys held as the handler runs.
     pub(crate) mods: crate::Mods,
     /// Extended lock and modifier state as the handler runs (`Tx::key_modifier_state`).
@@ -126,6 +122,8 @@ pub struct Tx {
     pub(crate) assistive: bool,
     /// Not `Tx::window_visible`, so a `Tx` no runtime made reads as visible.
     pub(crate) window_hidden: bool,
+    /// Key of the host window (`Tx::window_key`).
+    pub(crate) window_key: Option<Rc<str>>,
     /// Confirmed maximized state of the host window (`Tx::window_maximized`).
     pub(crate) window_maximized: bool,
     /// Platform-applied programmatic pointer mode (`Tx::pointer_mode`).
@@ -142,6 +140,9 @@ pub struct Tx {
     pub(crate) selection: Option<Rc<crate::TextSelection>>,
     /// `Tx::live_only`: this handler changed nothing the view reads.
     pub(crate) live_only: bool,
+    /// `Tx::local_only`: this handler's changes only affect the active window, not peer shared
+    /// windows or sibling web islands.
+    pub(crate) local_only: bool,
     /// `Tx::clock`.
     pub(crate) clock: f64,
     /// `Tx::scale` (0 when unset on `Tx::default()`, which reads as 1.0).
@@ -185,7 +186,7 @@ impl Tx {
         self.cold().is_some_and(|cold| {
             !cold.scroll_to.is_empty() || !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty()
                 || !cold.scroll_stops.is_empty() || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
-                || !cold.pick_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || cold.recover_panic
+                || !cold.pick_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic
         })
     }
 
@@ -413,9 +414,40 @@ impl Tx {
         self.live_only = true;
     }
 
-    /// A handler that declined its event (`taken` false) takes back its `live_only`.
+    /// This handler's state changes only affect the window it ran in, not peer shared windows
+    /// ([`App::shared_window`](crate::App::shared_window), [`Tx::open_shared_window`]) or sibling
+    /// web islands ([`WebIsland`](crate::WebIsland)).
+    ///
+    /// Unlike [`Tx::live_only`], the active window still commits and rebuilds its own view
+    /// normally, while the shared revision is not bumped and peer windows are not woken. Use this
+    /// when per-window UI state (an open menu, hovered row, filter text, local selection) lives
+    /// in shared `S` and other windows do not read it.
+    ///
+    /// A handler that declines its event (returns `false`) takes back its `local_only`, and an
+    /// event or frame with multiple handlers stays local only if every handler that ran asked for
+    /// `local_only` (or `live_only`). Works across input handlers, `poll`, `update` / `update_if`,
+    /// `on_mount`, `on_focus`, `on_visibility`, popup callbacks, and pick reads.
+    ///
+    /// For `Tx`-less handlers such as [`El::on_edit`], [`El::on_press`], and [`El::on_hover`],
+    /// mark the element (or its enclosing subtree) with [`El::local_only`]`(true)`.
+    pub fn local_only(&mut self) {
+        self.local_only = true;
+    }
+
+    /// Whether this transaction's changes stay local to the active window (either `live_only` or
+    /// `local_only`) and should not bump the shared revision or wake peer windows.
+    #[inline]
+    pub(crate) fn stays_local(&self) -> bool {
+        self.live_only || self.local_only
+    }
+
+    /// A handler that declined its event (`taken` false) takes back its `live_only` and
+    /// `local_only`.
     pub(crate) fn took(taken: bool, tx: &mut Tx) -> bool {
-        if !taken { tx.live_only = false; }
+        if !taken {
+            tx.live_only = false;
+            tx.local_only = false;
+        }
         taken
     }
 
@@ -482,5 +514,18 @@ impl Tx {
     /// Animate this change's colours with `spring` (a theme change uses `tok::motion::CALM`).
     pub fn color_motion(&mut self, spring: Spring) {
         self.color_motion = Some(spring);
+    }
+
+    /// Whether an in-app payload drag session is currently active in this process.
+    #[inline]
+    pub fn is_app_dragging(&self) -> bool {
+        crate::app_drag::is_globally_active()
+    }
+
+    /// Read-only snapshot of the currently active in-app payload drag session (including the
+    /// pointer's current position in this window's logical points, when inside the window).
+    #[inline]
+    pub fn active_app_drag(&self) -> Option<crate::ActiveAppDragInfo> {
+        crate::app_drag::active_info_at(self.cold().and_then(|cold| cold.app_drag_pointer))
     }
 }

@@ -17,6 +17,109 @@ fn tray_icon_template_defaults_false_and_toggles() {
 }
 
 #[test]
+fn tray_icon_multi_scale_builders_preserve_representations_point_size_and_eq() {
+    let px_1x = vec![10; 22 * 22 * 4];
+    let px_2x = vec![20; 44 * 44 * 4];
+    let px_3x = vec![30; 66 * 66 * 4];
+
+    let via_with_rgba = TrayIcon::rgba(22, 22, px_1x.clone())
+        .with_rgba(44, 44, px_2x.clone())
+        .with_rgba(66, 66, px_3x.clone())
+        .point_size(22.0, 22.0)
+        .template(true);
+
+    let extra = TrayIcon::rgba(44, 44, px_2x.clone())
+        .with_rgba(66, 66, px_3x.clone())
+        .point_size(99.0, 99.0)
+        .template(false);
+    let via_with_rep = TrayIcon::rgba(22, 22, px_1x.clone())
+        .point_size(22.0, 22.0)
+        .template(true)
+        .with_representation(extra);
+
+    assert_eq!(via_with_rgba, via_with_rep);
+    assert_eq!(via_with_rgba.bitmap_count(), 3);
+    let dims: Vec<(u32, u32, usize)> =
+        via_with_rgba.bitmaps().map(|b| (b.width, b.height, b.rgba.len())).collect();
+    assert_eq!(dims, vec![(22, 22, 22 * 22 * 4), (44, 44, 44 * 44 * 4), (66, 66, 66 * 66 * 4)]);
+
+    // Signed zero and NaN canonicalize cleanly so Eq holds.
+    let neg_zero = TrayIcon::rgba(1, 1, vec![0; 4]).point_size(-0.0, 18.0);
+    let pos_zero = TrayIcon::rgba(1, 1, vec![0; 4]).point_size(0.0, 18.0);
+    assert_eq!(neg_zero, pos_zero);
+    let nan = TrayIcon::rgba(1, 1, vec![0; 4]).point_size(f32::NAN, 18.0);
+    assert_eq!(nan, nan.clone());
+}
+
+#[test]
+fn validate_icon_checks_additional_representations_and_point_size() {
+    let valid = TrayIcon::rgba(18, 18, vec![255; 18 * 18 * 4])
+        .with_rgba(36, 36, vec![255; 36 * 36 * 4])
+        .point_size(18.0, 18.0);
+    assert!(validate_icon(&valid).is_ok());
+
+    let short_variant = TrayIcon::rgba(18, 18, vec![255; 18 * 18 * 4]).with_rgba(36, 36, vec![0; 12]);
+    assert!(matches!(validate_icon(&short_variant), Err(TrayError::Backend(_))));
+
+    let overflow_variant =
+        TrayIcon::rgba(18, 18, vec![255; 18 * 18 * 4]).with_rgba(u32::MAX, 2, Vec::new());
+    assert!(matches!(validate_icon(&overflow_variant), Err(TrayError::Backend(_))));
+
+    for (w, h) in [
+        (0.0, 18.0),
+        (18.0, 0.0),
+        (-18.0, 18.0),
+        (18.0, -1.0),
+        (f32::NAN, 18.0),
+        (18.0, f32::INFINITY),
+        (f32::NEG_INFINITY, 18.0),
+    ] {
+        let bad = TrayIcon::rgba(18, 18, vec![255; 18 * 18 * 4]).point_size(w, h);
+        assert!(matches!(validate_icon(&bad), Err(TrayError::Backend(_))), "({w}, {h})");
+        let spec = TraySpec::new("t", "T", bad);
+        assert!(matches!(Tray::new(spec, |_| {}), Err(TrayError::Backend(_))), "({w}, {h})");
+    }
+}
+
+#[test]
+fn macos_resolved_point_size_uses_explicit_point_size_or_bar_thickness() {
+    let bar_sized = TrayIcon::rgba(22, 22, vec![0; 22 * 22 * 4]).with_rgba(44, 44, vec![0; 44 * 44 * 4]);
+    assert_eq!(macos_resolved_point_size(&bar_sized, 22.0), Some((22.0, 22.0)));
+
+    let wide = TrayIcon::rgba(30, 22, vec![0; 30 * 22 * 4]).with_rgba(60, 44, vec![0; 60 * 44 * 4]);
+    assert_eq!(macos_resolved_point_size(&wide, 22.0), Some((30.0, 22.0)));
+
+    let explicit = TrayIcon::rgba(18, 18, vec![0; 18 * 18 * 4])
+        .with_rgba(36, 36, vec![0; 36 * 36 * 4])
+        .point_size(18.0, 18.0);
+    assert_eq!(macos_resolved_point_size(&explicit, 22.0), Some((18.0, 18.0)));
+
+    let invalid = TrayIcon::rgba(18, 18, vec![0; 18 * 18 * 4]).point_size(0.0, 18.0);
+    assert_eq!(macos_resolved_point_size(&invalid, 22.0), None);
+}
+
+#[test]
+fn select_bitmap_for_size_picks_smallest_covering_or_largest_fallback() {
+    let icon = TrayIcon::rgba(22, 22, vec![1; 22 * 22 * 4]).with_rgba(44, 44, vec![2; 44 * 44 * 4]);
+    assert_eq!(select_bitmap_for_size(&icon, 16, 16).width, 22);
+    assert_eq!(select_bitmap_for_size(&icon, 22, 22).width, 22);
+    assert_eq!(select_bitmap_for_size(&icon, 24, 24).width, 44);
+    assert_eq!(select_bitmap_for_size(&icon, 32, 32).width, 44);
+    assert_eq!(select_bitmap_for_size(&icon, 64, 64).width, 44);
+
+    // Independent of insertion order (2x first, 1x second).
+    let reversed =
+        TrayIcon::rgba(44, 44, vec![2; 44 * 44 * 4]).with_rgba(22, 22, vec![1; 22 * 22 * 4]);
+    assert_eq!(select_bitmap_for_size(&reversed, 16, 16).width, 22);
+    assert_eq!(select_bitmap_for_size(&reversed, 32, 32).width, 44);
+
+    // Wide aspect ratio chooses 1x at 16px and 2x at 32px.
+    let wide = TrayIcon::rgba(32, 16, vec![1; 32 * 16 * 4]).with_rgba(64, 32, vec![2; 64 * 32 * 4]);
+    assert_eq!((select_bitmap_for_size(&wide, 16, 16).width, select_bitmap_for_size(&wide, 16, 16).height), (32, 16));
+    assert_eq!((select_bitmap_for_size(&wide, 32, 32).width, select_bitmap_for_size(&wide, 32, 32).height), (64, 32));
+}
+
+#[test]
 fn macos_icon_point_size_preserves_aspect_ratio_and_rejects_invalid() {
     assert_eq!(macos_icon_point_size(32, 32, 22.0), Some((22.0, 22.0)));
     assert_eq!(macos_icon_point_size(44, 44, 22.0), Some((22.0, 22.0)));
@@ -378,4 +481,156 @@ fn windows_tooltip_truncation_keeps_utf16_surrogate_pairs_intact() {
     let len = d.szTip.iter().position(|&c| c == 0).unwrap();
     assert!(String::from_utf16(&d.szTip[..len]).is_ok(), "tooltip split a UTF-16 surrogate pair: {:?}", &d.szTip[len.saturating_sub(2)..len]);
     assert_eq!(len, 126);
+}
+
+#[test]
+fn scaled_icon_size_preserves_aspect_ratio_and_clamps_to_at_least_one() {
+    assert_eq!(scaled_icon_size(64, 64, 32), (32, 32));
+    assert_eq!(scaled_icon_size(16, 16, 32), (32, 32));
+    assert_eq!(scaled_icon_size(32, 32, 32), (32, 32));
+    assert_eq!(scaled_icon_size(64, 32, 32), (32, 16));
+    assert_eq!(scaled_icon_size(32, 64, 32), (16, 32));
+    assert_eq!(scaled_icon_size(16, 8, 32), (32, 16));
+    assert_eq!(scaled_icon_size(100, 1, 32), (32, 1));
+    assert_eq!(scaled_icon_size(1, 100, 32), (1, 32));
+    assert_eq!(scaled_icon_size(0, 32, 32), (0, 0));
+    assert_eq!(scaled_icon_size(32, 0, 32), (0, 0));
+    assert_eq!(scaled_icon_size(32, 32, 0), (0, 0));
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+fn encode_test_png(width: u32, height: u32, color: ::png::ColorType, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = ::png::Encoder::new(&mut out, width, height);
+    enc.set_color(color);
+    enc.set_depth(::png::BitDepth::Eight);
+    let mut writer = enc.write_header().expect("valid PNG header");
+    writer.write_image_data(data).expect("valid PNG pixel data");
+    drop(writer);
+    out
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[test]
+fn tray_icon_from_png_decodes_rgba_rgb_and_transparent_pixels() {
+    let rgba = vec![
+        255, 0, 0, 255,     // opaque red
+        0, 255, 0, 128,     // semi-transparent green (straight alpha)
+        0, 0, 255, 0,       // fully transparent blue
+        10, 20, 30, 255,    // opaque dark
+        200, 150, 100, 64,  // translucent warm
+        0, 0, 0, 0,         // transparent black
+    ];
+    let png = encode_test_png(3, 2, ::png::ColorType::Rgba, &rgba);
+    let icon = TrayIcon::from_png(&png).expect("decode 3x2 RGBA PNG");
+    assert_eq!(icon.width, 3);
+    assert_eq!(icon.height, 2);
+    assert_eq!(icon.rgba, rgba);
+    assert!(!icon.template);
+    assert!(validate_icon(&icon).is_ok());
+
+    let templated = icon.clone().template(true);
+    assert!(templated.template);
+
+    // 3-channel opaque RGB PNG expands to straight RGBA with alpha = 255.
+    let rgb = vec![12, 34, 56, 200, 210, 220];
+    let rgb_png = encode_test_png(2, 1, ::png::ColorType::Rgb, &rgb);
+    let rgb_icon = TrayIcon::from_png(&rgb_png).expect("decode 2x1 RGB PNG");
+    assert_eq!(rgb_icon.width, 2);
+    assert_eq!(rgb_icon.height, 1);
+    assert_eq!(rgb_icon.rgba, vec![12, 34, 56, 255, 200, 210, 220, 255]);
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[test]
+fn tray_icon_from_png_resized_downscales_upscales_keeps_aspect_and_avoids_dark_halos() {
+    // 64x64: left half opaque white, right half fully transparent black.
+    // Downscaling to 16x16 must keep opaque white on the left, fully transparent on the right,
+    // and never darken edge RGB pixels by mixing transparent black RGB.
+    let mut src = vec![0u8; 64 * 64 * 4];
+    for y in 0..64 {
+        for x in 0..32 {
+            let i = (y * 64 + x) * 4;
+            src[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+    }
+    let png = encode_test_png(64, 64, ::png::ColorType::Rgba, &src);
+    let down = TrayIcon::from_png_resized(&png, 16).expect("downscale 64x64 -> 16x16");
+    assert_eq!((down.width, down.height), (16, 16));
+    assert_eq!(down.rgba.len(), 16 * 16 * 4);
+    assert!(validate_icon(&down).is_ok());
+    for y in 0..16 {
+        for x in 0..16 {
+            let p = &down.rgba[(y * 16 + x) * 4..(y * 16 + x + 1) * 4];
+            if x < 8 {
+                assert_eq!(p, &[255, 255, 255, 255], "opaque left side at ({x}, {y})");
+            } else {
+                assert_eq!(p, &[0, 0, 0, 0], "transparent right side at ({x}, {y})");
+            }
+        }
+    }
+
+    // Odd ratio (3x1: white opaque + transparent black + white opaque -> 2x1) exercises premul
+    // blending at the transparent boundary: visible pixels must stay bright white (no gray halo).
+    let edge_src = vec![
+        255, 255, 255, 255,
+        0, 0, 0, 0,
+        255, 255, 255, 255,
+    ];
+    let edge_png = encode_test_png(3, 1, ::png::ColorType::Rgba, &edge_src);
+    let edge_down = TrayIcon::from_png_resized(&edge_png, 2).expect("downscale 3x1 -> 2x1");
+    assert_eq!((edge_down.width, edge_down.height), (2, 1));
+    for p in edge_down.rgba.as_chunks::<4>().0 {
+        assert_eq!(&p[..3], &[255, 255, 255], "transparent neighbor must not darken RGB");
+        assert!(p[3] > 0 && p[3] < 255, "partial alpha expected at boundary, got {}", p[3]);
+    }
+
+    // Identity size returns exact pixels unchanged.
+    let same = TrayIcon::from_png_resized(&png, 64).expect("identity 64x64 -> 64x64");
+    assert_eq!((same.width, same.height), (64, 64));
+    assert_eq!(same.rgba, src);
+
+    // Upscale small 4x4 PNG to 16x16.
+    let small_rgba = [40, 120, 220, 255].repeat(4 * 4);
+    let small_png = encode_test_png(4, 4, ::png::ColorType::Rgba, &small_rgba);
+    let up = TrayIcon::from_png_resized(&small_png, 16).expect("upscale 4x4 -> 16x16");
+    assert_eq!((up.width, up.height), (16, 16));
+    assert_eq!(up.rgba, [40, 120, 220, 255].repeat(16 * 16));
+
+    // Rectangular PNG preserves aspect ratio (64x32 -> 32x16 and 32x64 -> 16x32).
+    let wide_png = encode_test_png(64, 32, ::png::ColorType::Rgba, &[10, 20, 30, 255].repeat(64 * 32));
+    let wide = TrayIcon::from_png_resized(&wide_png, 32).expect("resize 64x32 -> 32x16");
+    assert_eq!((wide.width, wide.height), (32, 16));
+    assert!(validate_icon(&wide).is_ok());
+
+    let tall_png = encode_test_png(32, 64, ::png::ColorType::Rgba, &[10, 20, 30, 255].repeat(32 * 64));
+    let tall = TrayIcon::from_png_resized(&tall_png, 32).expect("resize 32x64 -> 16x32");
+    assert_eq!((tall.width, tall.height), (16, 32));
+    assert!(validate_icon(&tall).is_ok());
+
+    // Fully transparent PNG stays fully transparent.
+    let clear_png = encode_test_png(16, 16, ::png::ColorType::Rgba, &vec![0u8; 16 * 16 * 4]);
+    let clear = TrayIcon::from_png_resized(&clear_png, 8).expect("resize clear 16x16 -> 8x8");
+    assert_eq!((clear.width, clear.height), (8, 8));
+    assert_eq!(clear.rgba, vec![0u8; 8 * 8 * 4]);
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[test]
+fn tray_icon_from_png_rejects_invalid_bytes_and_out_of_range_sizes() {
+    let valid_png = encode_test_png(4, 4, ::png::ColorType::Rgba, &[255; 4 * 4 * 4]);
+    let mut corrupted = valid_png.clone();
+    let mid = corrupted.len() / 2;
+    corrupted[mid] ^= 0xFF;
+
+    for bad in [&[][..], b"not a png", &valid_png[..12], &corrupted] {
+        assert!(matches!(TrayIcon::from_png(bad), Err(TrayError::Backend(_))));
+        assert!(matches!(TrayIcon::from_png_resized(bad, 32), Err(TrayError::Backend(_))));
+    }
+
+    assert!(matches!(TrayIcon::from_png_resized(&valid_png, 0), Err(TrayError::Backend(_))));
+    assert!(matches!(
+        TrayIcon::from_png_resized(&valid_png, MAX_PNG_SIDE + 1),
+        Err(TrayError::Backend(_))
+    ));
 }

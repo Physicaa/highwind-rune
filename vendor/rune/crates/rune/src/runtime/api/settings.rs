@@ -4,6 +4,28 @@ use super::*;
 
 #[allow(dead_code)]
 impl<S: 'static> Runtime<S> {
+    /// The key of the window hosting this runtime, matching [`Cx::window_key`] and
+    /// [`Tx::window_key`]. Returns `None` for a standalone headless `Runtime` unless set with
+    /// [`Self::set_window_key`].
+    #[inline(always)]
+    pub fn window_key(&self) -> Option<&str> { self.core().window_key() }
+
+    /// Sets what [`Cx::window_key`] and [`Tx::window_key`] report in headless tests, marking the
+    /// view and its memos dirty when it changes.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     el().key(cx.window_key().unwrap_or("none"))
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.set_window_key(Some("panel-1"));
+    /// rt.frame(0.0);
+    /// assert!(rt.find("panel-1").is_some());
+    /// ```
+    #[inline(always)]
+    pub fn set_window_key(&mut self, key: Option<&str>) { self.core_mut().set_window_key(key); }
+
     #[inline(always)]
     pub fn set_system_dark(&mut self, dark: bool) { self.core_mut().set_system_dark(dark); }
 
@@ -139,6 +161,16 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub fn set_tab_visits_controls(&mut self, on: bool) { self.core_mut().set_tab_visits_controls(on); }
+
+    /// Whether pop-up and text-field menus route to
+    /// [`App::on_popup_menu`](crate::App::on_popup_menu) /
+    /// [`App::on_field_menu`](crate::App::on_field_menu) on macOS and Windows too (default `false`).
+    #[inline(always)]
+    pub fn in_window_popup_menus(&self) -> bool { self.core().in_window_popup_menus() }
+
+    /// Configures [`App::in_window_popup_menus`](crate::App::in_window_popup_menus) on this runtime.
+    #[inline(always)]
+    pub fn set_in_window_popup_menus(&mut self, enabled: bool) { self.core_mut().set_in_window_popup_menus(enabled); }
 
     #[inline(always)]
     pub fn set_system_contrast(&mut self, contrast: Option<crate::SystemContrast>) { self.core_mut().set_system_contrast(contrast); }
@@ -340,6 +372,29 @@ impl<S: 'static> Runtime<S> {
     /// Whether this runtime blends colours in sRGB-encoded space (`true` by default).
     #[inline(always)]
     pub fn srgb_blend(&self) -> bool { self.core().srgb_blend() }
+
+    /// Enables or disables a transparent alpha background for this runtime, matching
+    /// [`WindowOptions::transparent`](crate::WindowOptions::transparent) (`false` by default).
+    ///
+    /// When enabled (and no opaque backdrop fallback is active), [`Self::clear_color`] returns
+    /// `[0.0, 0.0, 0.0, 0.0]` instead of the root element's opaque fill, allowing headless and
+    /// offscreen renders to exercise transparent compositing.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 1.0));
+    /// assert!(!rt.transparent());
+    /// rt.set_transparent(true);
+    /// assert!(rt.transparent());
+    /// assert_eq!(rt.clear_color(), [0.0, 0.0, 0.0, 0.0]);
+    /// ```
+    #[inline(always)]
+    pub fn set_transparent(&mut self, transparent: bool) { self.core_mut().set_transparent(transparent); }
+
+    /// Whether this runtime uses a transparent alpha background (`false` by default).
+    #[inline(always)]
+    pub fn transparent(&self) -> bool { self.core().transparent() }
 
     /// Set the maximum number of native `El::system_material` views this runtime admits per frame
     /// (default [`crate::MAX_NATIVE_MATERIALS`], clamped to 64), as

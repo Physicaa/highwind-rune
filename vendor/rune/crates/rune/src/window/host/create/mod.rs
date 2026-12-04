@@ -50,8 +50,8 @@ pub(in crate::window) use plan::{macos_defers_initial_show, x11_defers_initial_s
 #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use surface::alpha_mode;
-#[allow(unused_imports)] // named in `Host::reattach`
-pub(in crate::window) use surface::{ReattachError, install_gpu};
+#[allow(unused_imports)] // named in `Host::reattach` and handover paths
+pub(in crate::window) use surface::{ReattachError, evict_stale_gpu_pool, install_gpu};
 pub(in crate::window::host) use surface::set_window_alpha;
 
 impl Host {
@@ -60,6 +60,8 @@ impl Host {
         if self.poll_gpu_loss() {
             return Err(self.terminal_loss.reason().unwrap_or_else(|| "the GPU device was lost".into()));
         }
+        #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+        self.evict_stale_parked_gpu();
         // A released window reopens at the height its content reached while it was gone.
         crate::marks::mark("window.create");
         let built = self.shown && self.build_for_show();
@@ -88,7 +90,8 @@ impl Host {
         };
         #[cfg(not(target_os = "windows"))]
         let created = event_loop.create_window(attrs);
-        let window = Arc::new(created.map_err(|e| e.to_string())?);
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut window = Arc::new(created.map_err(|e| e.to_string())?);
         crate::window::displays::track(&window);
         self.applied_theme = effective_theme;
         crate::marks::mark("window.native");
@@ -172,7 +175,7 @@ impl Host {
             mac_opts.restorable_state = initial_restorable_state;
         }
         #[cfg(target_os = "macos")]
-        let panel = if mac_opts.nonactivating_panel {
+        let mut panel = if mac_opts.nonactivating_panel {
             Some(crate::platform::macos::Panel::adopt_window(&window, size, &mac_opts, self.wide_color).ok_or("could not create nonactivating panel")?)
         } else { None };
         #[cfg(target_os = "macos")]
@@ -211,7 +214,7 @@ impl Host {
             rt.host.document_edited.mark_applied();
         }
         #[cfg(target_os = "macos")]
-        let drop_target = crate::platform::macos::drop::install(&window);
+        let mut drop_target = crate::platform::macos::drop::install(&window);
         if self.options.click_through {
             if let Err(error) = window.set_cursor_hittest(false) {
                 eprintln!("click-through unavailable for {}: {error}", self.native_handle.key());
@@ -297,6 +300,25 @@ impl Host {
                 window.set_maximized(true);
             }
         }
+        #[cfg(target_os = "macos")]
+        if !self.is_terminal_gpu_policy() && crate::window::macos::opens_on_cpu(self) {
+            match self.open_on_cpu(
+                event_loop,
+                window,
+                a11y,
+                panel,
+                drop_target,
+                crate::window::macos::OpenStage { built, visible, launcher, focus },
+            ) {
+                Ok(()) => return Ok(()),
+                Err((w, a, p, d)) => {
+                    window = w;
+                    a11y = a;
+                    panel = p;
+                    drop_target = d;
+                }
+            }
+        }
         #[cfg(target_os = "linux")]
         let (window, mut a11y, mut wayland_transient) = if visible && !self.is_terminal_gpu_policy() && crate::window::linux::cpu_frame::opens_on_cpu(self) {
             match self.open_on_cpu(event_loop, window, a11y, wayland_transient, built) {
@@ -312,6 +334,7 @@ impl Host {
         let Some(parts) = gpu_parts else { return Ok(()) };
         #[cfg(target_os = "windows")]
         let dcomp_handover = parts.dcomp_handover;
+        self.meter.configured();
         let (gpu, surface, configured) = (parts.gpu, parts.surface, parts.configured);
         #[cfg(target_os = "macos")]
         let (config, launch_drawables, renderer) = configured;
@@ -355,6 +378,7 @@ impl Host {
         self.app.set_live_visible(visible);
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = Arc::downgrade(&window);
         self.native_handle.native.number.store(native_window_number(&window).unwrap_or(0), Ordering::Release);
+        self.native_handle.native.concealed.store(false, Ordering::Release);
         #[cfg(target_os = "macos")]
         let resamples = crate::platform::macos::window_shape::resamples(&window, self.options.transparent);
         #[cfg(target_os = "macos")]
@@ -398,6 +422,7 @@ impl Host {
             prime,
             launch_drawables,
             hidden_drawable: crate::window::HiddenDrawable::Full,
+            mode: crate::window::macos::SurfaceMode::Gpu,
             _spot: crate::platform::macos::traffic_lights::Spot::new(&window),
             _drop: drop_target,
         };
@@ -424,6 +449,7 @@ impl Host {
             wayland_present: (self.wayland && self.frame_presented.wanted())
                 .then(|| crate::platform::wayland::presentation::SurfacePresentation::for_window(&window))
                 .flatten(),
+            wayland_present_probed: self.frame_presented.wanted(),
             wayland_transient,
             #[cfg(x11)]
             x11_drag_window: (!self.wayland)

@@ -41,6 +41,8 @@ use crate::el::Tx;
 use crate::tooling::Chrome;
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod app_drag;
+#[cfg(not(target_arch = "wasm32"))]
 mod app_events;
 mod backdrop;
 #[cfg(not(target_arch = "wasm32"))]
@@ -86,6 +88,8 @@ pub(crate) mod titlebar;
 mod wake;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "macos", all(test, not(target_arch = "wasm32"))))]
+mod macos;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod warm_frame;
 #[cfg(not(target_arch = "wasm32"))]
@@ -99,8 +103,9 @@ pub(crate) fn warm_gpu_cache() -> Result<(), String> { win32::handover::warm_gpu
 
 pub use backdrop::WindowBackdrop;
 pub use color_scheme::ColorScheme;
+pub(crate) use color_scheme::{app_color_scheme, set_app_color_scheme_state};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use color_scheme::{ThemePlatform, app_color_scheme, set_app_color_scheme_state, sync_window_theme, window_theme_for_platform};
+pub(crate) use color_scheme::{ThemePlatform, sync_window_theme, window_theme_for_platform};
 pub use cpu_first::CpuFirst;
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(unused_imports))]
 pub(crate) use cpu_first::WebStart;
@@ -118,9 +123,9 @@ pub use event_loop::run;
 #[cfg(test)]
 pub(crate) use event_loop::finish_run;
 pub(crate) use event_loop::run_windows;
-#[cfg(any(test, target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
-pub(crate) use file_drop::FileStep;
-#[cfg(any(test, target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use file_drop::{DROP_SAMPLE, FileDrop, FileStep};
+#[cfg(any(test, target_arch = "wasm32", target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "android"))))]
 pub(crate) use keys::consumed_from;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 pub(crate) use keys::pick_typed_text;
@@ -187,7 +192,7 @@ use host::Host;
 use chrome::uses_drag_regions;
 #[cfg(test)]
 use host::setup_waker;
-#[cfg(all(test, feature = "hot"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use host::app::{TypedWindowApp, WindowApp};
 #[cfg(test)]
 use state::{WakeFacts, WakeWork};
@@ -225,6 +230,8 @@ pub(in crate::window) use startup::{Windows, start_all};
 pub(crate) use startup::{Start, start, start_shared};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use wake::AnyHost;
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+pub(crate) use wake::ParkedGpuInfo;
 pub(crate) use wake::{WakeEvent, WakeGate};
 
 #[cfg(test)]

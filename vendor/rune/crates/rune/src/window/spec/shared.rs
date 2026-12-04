@@ -1,6 +1,6 @@
 //! Secondary native windows that share an existing app's state `S`.
 
-use super::{ConfiguredWindowOptions, MacWindowOptions, ResizeAnchor, ResizeEdges, TransientSpec, WindowOptions, WindowsWindowOptions};
+use super::{ConfiguredWindowOptions, MacWindowOptions, OpenAs, ResizeAnchor, ResizeEdges, TransientSpec, WindowOptions, WindowPlacement, WindowsWindowOptions};
 use crate::{Chrome, CloseResponse, ColorScheme, Cx, El, FontSmoothing, Ime, KeyEvent, Mods, Titlebar, Tx, WindowBackdrop, WindowHandle};
 
 /// Description of a secondary native window that renders and mutates an existing app's shared
@@ -34,6 +34,10 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     pub(crate) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(crate) options: WindowOptions,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) placement: crate::window::placement::AppPlacement<S>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) open_as: OpenAs,
     pub(crate) macos_window: MacWindowOptions,
     pub(crate) windows_window: WindowsWindowOptions,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -46,6 +50,8 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) window_backdrop: WindowBackdrop,
     pub(crate) srgb_blend: Option<bool>,
     pub(crate) font_smoothing: Option<FontSmoothing>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) vsync: Option<bool>,
     pub(crate) resize_anchor: ResizeAnchor,
     pub(crate) aspect_ratio: Option<(f32, f32)>,
     pub(crate) fit_content_height: bool,
@@ -55,6 +61,18 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) on_created: Option<Box<dyn FnOnce(WindowHandle) + Send>>,
     #[allow(clippy::type_complexity)]
     pub(crate) on_ready: Option<Box<dyn FnMut(&WindowHandle) + Send>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_frame_encoded: Option<Box<dyn FnMut(&crate::FrameEncoded) + Send>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_frame_presented: Option<Box<dyn FnMut(&crate::FramePresented) + Send>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_frame_drawn: Option<Box<dyn FnMut(&crate::Runtime<S>) + Send>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_frame_stage: Option<Box<dyn FnMut(&crate::FrameStageEvent) + Send>>,
 }
 
 impl<S: 'static> SharedWindowSpec<S> {
@@ -82,6 +100,8 @@ impl<S: 'static> SharedWindowSpec<S> {
             on_close_request: None,
             on_close: None,
             options: WindowOptions::default(),
+            placement: Default::default(),
+            open_as: OpenAs::Normal,
             macos_window: MacWindowOptions::default(),
             windows_window: WindowsWindowOptions::default(),
             resize_edges: ResizeEdges::Auto,
@@ -92,6 +112,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             window_backdrop: WindowBackdrop::None,
             srgb_blend: None,
             font_smoothing: None,
+            vsync: None,
             resize_anchor: ResizeAnchor::TopLeft,
             aspect_ratio: None,
             fit_content_height: false,
@@ -99,6 +120,10 @@ impl<S: 'static> SharedWindowSpec<S> {
             keep_running: false,
             on_created: None,
             on_ready: None,
+            on_frame_encoded: None,
+            on_frame_presented: None,
+            on_frame_drawn: None,
+            on_frame_stage: None,
         }
     }
 
@@ -128,6 +153,7 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// Sets portable window creation options.
     pub fn options(mut self, options: WindowOptions) -> Self {
         self.options = options;
+        self.placement.override_from_options(&self.options);
         self.macos_window = MacWindowOptions::default();
         self.windows_window = WindowsWindowOptions::default();
         self
@@ -137,12 +163,76 @@ impl<S: 'static> SharedWindowSpec<S> {
     pub fn configured_options(mut self, options: ConfiguredWindowOptions) -> Self {
         let ConfiguredWindowOptions { options, native, windows, resize_edges, transient } = options;
         self.options = options;
+        self.placement.override_from_options(&self.options);
         self.macos_window = native;
         self.windows_window = windows;
         if let Some(edges) = resize_edges {
             self.resize_edges = edges;
         }
         self.transient.merge_from(transient);
+        self
+    }
+
+    /// Reopens this window at a previously saved [`WindowPlacement`] (from
+    /// [`Self::on_placement`] or [`WindowHandle::placement`](crate::WindowHandle::placement)),
+    /// like [`WindowSpec::window_placement`](crate::WindowSpec::window_placement).
+    ///
+    /// Uses each platform's unambiguous desktop coordinate space: logical points
+    /// (`position / scale`, `content_size / scale`) on macOS, physical desktop pixels
+    /// (preferring `restore` when saved while maximized or minimized) on Windows and X11, and
+    /// logical size on Wayland (where position is compositor-owned). Restores `maximized` and
+    /// `full_screen` state; `minimized` is ignored so the window opens visible.
+    pub fn window_placement(mut self, placement: WindowPlacement) -> Self {
+        self.options.position = None;
+        if crate::window::placement::placement_has_size(&placement) {
+            self.options.physical_size = None;
+        }
+        self.placement.logical_position = None;
+        self.placement.initial_placement = Some(placement);
+        self.placement.centered = false;
+        self.open_as = OpenAs::Normal
+            .maximized(placement.maximized)
+            .full_screen(placement.full_screen);
+        self
+    }
+
+    /// Hears this window's placement whenever it moves, resizes, changes scale, or enters or
+    /// leaves maximized, minimized, or full-screen state, like
+    /// [`WindowSpec::on_placement`](crate::WindowSpec::on_placement).
+    ///
+    /// Events are coalesced once per event-loop idle turn and deduplicated against the last
+    /// placement delivered. The handler can identify which shared window moved from
+    /// [`Tx::window_key`](crate::Tx::window_key). Return whether state the view reads changed
+    /// (normally `false` when saving placement, so dragging causes zero redraws while still
+    /// scheduling any `Tx::wake_after` debounce timer).
+    ///
+    /// Native windows only: Wayland, headless tooling, and the web never call it.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    pub fn on_placement(mut self, f: fn(&mut S, WindowPlacement, &mut Tx) -> bool) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.placement.on_placement = Some(f);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = f;
+        self
+    }
+
+    /// Sets this window's initial outer position in logical desktop points, like
+    /// [`WindowSpec::logical_position`](crate::WindowSpec::logical_position).
+    pub fn logical_position(mut self, position: (f64, f64)) -> Self {
+        self.options.position = None;
+        self.placement.logical_position = Some(position);
+        self.placement.centered = false;
+        self
+    }
+
+    /// Opens this window centred on its screen without an initial jump, like
+    /// [`WindowSpec::centered`](crate::WindowSpec::centered).
+    pub fn centered(mut self) -> Self {
+        self.options.position = None;
+        self.placement.logical_position = None;
+        self.placement.centered = true;
         self
     }
 
@@ -179,6 +269,14 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// Overrides font smoothing for this window (defaults to the primary app's setting).
     pub fn font_smoothing(mut self, mode: FontSmoothing) -> Self {
         self.font_smoothing = Some(mode);
+        self
+    }
+
+    /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD), like
+    /// [`App::vsync`](crate::App::vsync) (defaults to the primary app's setting). Ignored on
+    /// iOS, Android, and the web.
+    pub fn vsync(mut self, enabled: bool) -> Self {
+        self.vsync = Some(enabled);
         self
     }
 
@@ -278,6 +376,41 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// Runs on the UI thread after this window's first frame.
     pub fn on_ready(mut self, f: impl FnMut(&WindowHandle) + Send + 'static) -> Self {
         self.on_ready = Some(Box::new(f));
+        self
+    }
+
+    /// Runs on the UI thread after each frame of this window, like
+    /// [`App::on_frame_encoded`](crate::App::on_frame_encoded).
+    pub fn on_frame_encoded(mut self, f: impl FnMut(&crate::FrameEncoded) + Send + 'static) -> Self {
+        self.on_frame_encoded = Some(Box::new(f));
+        self
+    }
+
+    /// Runs on the UI thread once each drawn frame of this window reaches the screen, like
+    /// [`App::on_frame_presented`](crate::App::on_frame_presented).
+    pub fn on_frame_presented(
+        mut self,
+        f: impl FnMut(&crate::FramePresented) + Send + 'static,
+    ) -> Self {
+        self.on_frame_presented = Some(Box::new(f));
+        self
+    }
+
+    /// Runs on the UI thread after each drawn frame of this window with its runtime
+    /// (`Runtime::window_key` identifies this window), like
+    /// [`App::on_frame_drawn`](crate::App::on_frame_drawn).
+    pub fn on_frame_drawn(mut self, f: impl FnMut(&crate::Runtime<S>) + Send + 'static) -> Self {
+        self.on_frame_drawn = Some(Box::new(f));
+        self
+    }
+
+    /// Runs on the UI thread at each CPU wall-time frame, runtime, glyph/atlas, and text stage
+    /// boundary of this window, like [`App::on_frame_stage`](crate::App::on_frame_stage).
+    pub fn on_frame_stage(
+        mut self,
+        f: impl FnMut(&crate::FrameStageEvent) + Send + 'static,
+    ) -> Self {
+        self.on_frame_stage = Some(Box::new(f));
         self
     }
 }

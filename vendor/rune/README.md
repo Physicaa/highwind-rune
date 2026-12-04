@@ -1,11 +1,11 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`4d7069f273a20e5e68065a5542f742a06577b30b` (MIT, see `LICENSE`). Its `Cargo.toml`
+`620d56244a984a620395381f599833ab6e4361cb` (MIT, see `LICENSE`). Its `Cargo.toml`
 expands inherited package fields and dependencies, pins internal dependencies
 to that revision, and drops the standalone crate's workspace lint reference.
-All other Rune crates and registry patches come from the same git revision,
-with [winit](../winit/REX-RUNE.md) copied locally for the XKB patch below.
+All other Rune crates and the nine upstream registry patches, `winit`
+included, come from the same git revision.
 
 Rex Rune enables `accessibility`, `dbus`, `metal-backend`, `ogg-audio`, `svg`,
 `tooling` and `x11`. It does not use Hunspell or Rune's default embedded faces.
@@ -20,7 +20,10 @@ where the compositor has no data control (GNOME). With `x11` on, as in Rex,
 Rune skips the window clipboard hold whenever `DISPLAY` is set without checking
 reachability (`window/host/stepping.rs`), so Rex can use the window clipboard
 on Wayland without data control when `DISPLAY` is unset; a stale `DISPLAY`
-skips that fallback.
+skips that fallback. Since `fa69e1fa`
+([#3435](https://github.com/anomalyco/rune/pull/3435)) upstream probes XKB
+virtual modifiers forward, which works on libxkbcommon before 1.8, in both
+`src/input/xkb_mods.rs` and its `winit`, so Rex patches neither any more.
 
 To refresh the copy: replace `crates/rune` with upstream's at the new revision,
 expand `workspace = true` in its `Cargo.toml` from upstream's workspace table
@@ -28,21 +31,20 @@ expand `workspace = true` in its `Cargo.toml` from upstream's workspace table
 table, then re-apply the patches below. The patched tests run in an upstream
 checkout with this `src/` copied over it: `cargo test -p rune --lib` filtered to
 `window::present`, `present_mode`, `titlebar`, `ime_purpose`,
-`platform::preferences`, `caret_blink` and `text_scale`. Run them without the
-desktop's session bus (`env -u DBUS_SESSION_BUS_ADDRESS`): upstream's
+`platform::preferences`, `caret_blink`, `text_scale` and `cold_tests` (the
+`Tx` size guard, which `Tx::system_dark` must stay within). Run them with the
+desktop's session bus out of reach
+(`DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/rex-no-bus`): upstream's
 `the_desktops_layout_is_kept_and_a_new_one_is_reported` expects the default
-button layout. At `a3a375c8` it failed with a session bus in reach, holding
-a Close-only layout, and passed without one. At `4d7069f2` the 90 filtered
-tests passed without the bus, and that test passed with it too; the outcome
-follows whatever layout the desktop holds, so keep the bus out.
+button layout, and an earlier test in the set starts the settings portal
+listener, which stores the desktop's own layout. Unsetting the variable is not
+enough, since zbus then finds the bus under `/run/user/<uid>/bus`. At
+`620d5624` the 98 filtered tests passed that way. With the bus in reach on a
+desktop holding a Close-only layout, that one test passed alone but failed in
+the set, even with one test thread, so keep the bus out.
 
 ## Local patches
 
-- **XKB virtual modifiers on older libxkbcommon:** `src/input/xkb_mods.rs`
-  reads each virtual modifier's real mask by depressing the virtual bit.
-  This fixes the Wayland layer-shell input path, alongside the same fix
-  in [winit](../winit/REX-RUNE.md) for ordinary windows. Drop both patches
-  when the Rune pin includes [#3435](https://github.com/anomalyco/rune/pull/3435).
 - **System appearance in `Tx`:** native host events already update `Cx::system_dark`
   and wake the frame. `Tx::system_dark` gives the same snapshot to `AppSpec::poll`
   so Rex Rune can change its workspace palette and terminal declaration before
@@ -98,6 +100,7 @@ follows whatever layout the desktop holds, so keep the bus out.
   now handles release, focus loss and double-click pairing. AppKit still starts
   moves on mouse-down; touch, Windows non-client hit testing and native edge
   resizing keep upstream policy. The implementation is in `src/runtime/input/titlebar.rs`
-  and `src/window/host.rs`.
+  and `Host::from_app` in `src/window/host/init.rs` (moved out of
+  `src/window/host.rs` upstream).
   Bare-region window menus no longer need a patch: X11 opens on release when
   the WM supports the menu, Wayland on press while the compositor serial is valid.

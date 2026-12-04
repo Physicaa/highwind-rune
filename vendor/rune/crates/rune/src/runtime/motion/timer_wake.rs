@@ -114,7 +114,7 @@ impl FrameState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn frame_target(&self) -> Option<crate::time::Instant> {
+    pub(crate) fn frame_target(&self) -> Option<crate::time::Instant> {
         self.frame_target
     }
 
@@ -470,12 +470,19 @@ impl RuntimeCore {
         if !has_poll && !has_playground { return patched; }
         let queued = self.frame.queue.len();
         let mut one = self.transaction(app);
+        let mut shared_changed = false;
         let mut changed = if has_poll {
             match self.run_poll_step(app, self.clock, &mut one, false) {
-                Some(changed) => changed,
+                Some(changed) => {
+                    if changed && !one.stays_local() {
+                        shared_changed = true;
+                    }
+                    changed
+                }
                 None => {
                     drop(one);
                     self.commit.dirty = true;
+                    app.notify_state_changed();
                     return true;
                 }
             }
@@ -485,11 +492,15 @@ impl RuntimeCore {
         if has_playground {
             let mut stage = self.transaction(app);
             let clock = self.clock;
-            changed |= self.poll_playground(app, clock, &mut stage);
+            let pg = self.poll_playground(app, clock, &mut stage);
+            if pg && !stage.stays_local() {
+                shared_changed = true;
+            }
+            changed |= pg;
             merge(&mut one, stage);
         }
         self.commit.dirty |= changed;
-        if changed {
+        if shared_changed {
             app.notify_state_changed();
         }
         if changed && !self.live_visible() {
@@ -574,6 +585,7 @@ impl RuntimeCore {
         else if self.pointer.hover_delays.waiting() || self.tooltip_waiting() || self.press_repeat_waiting() || self.drag_ends_pending() || self.pointer.drag_out_request.is_some() { Some("pointer work") }
         else if self.files_held() { Some("files") }
         else if self.live_pending() { Some("a live value") }
+        else if self.has_pending_after_presented() { Some("an after_presented callback") }
         else if self.text.async_fallbacks_ready() { Some("async system font fallbacks") }
         else if !self.surfaces.is_empty() { Some("a native surface") }
         else if self.steps_frames() { Some("a poll that steps every frame") }

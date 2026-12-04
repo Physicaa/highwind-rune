@@ -106,6 +106,60 @@ impl MotionState {
         }
     }
 
+    pub(in crate::runtime) fn rest(&mut self, node_index: &NodeIndex) {
+        use crate::runtime::rest::{shrink_clear, shrink_map, shrink_vec};
+        shrink_vec(&mut self.flying, 16);
+        shrink_vec(&mut self.flights, 16);
+        shrink_map(&mut self.loops, 16);
+        self.launches.rest();
+        shrink_map(&mut self.grows, 32);
+        for stack in self.stacks.values_mut() {
+            shrink_vec(&mut stack.order, 16);
+            shrink_map(&mut stack.closing, 8);
+            shrink_map(&mut stack.tops, 16);
+            shrink_map(&mut stack.pending_heights, 8);
+            shrink_vec(&mut stack.seams, 8);
+            shrink_vec(&mut stack.runs, 8);
+        }
+        shrink_map(&mut self.stacks, 16);
+        self.fold_headers.retain(|id, _| node_index.contains_key(id));
+        shrink_map(&mut self.fold_headers, 16);
+        self.landing_holds.rest();
+        shrink_map(&mut self.reveals, 32);
+        shrink_vec(&mut self.reveals_kept, 16);
+        shrink_vec(&mut self.matched, 16);
+        shrink_vec(&mut self.handovers, 16);
+        if let Ok(mut scratch) = self.motion_scratch.try_borrow_mut() {
+            shrink_clear(&mut scratch, 32);
+        }
+        #[cfg(debug_assertions)]
+        crate::runtime::rest::shrink_set(&mut self.matched_warned, 16);
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn bloat_for_rest_test(&mut self, live: NodeId, live_path: String, dead: NodeId) {
+        self.flying.reserve(512);
+        self.grows.reserve(512);
+        self.reveals.reserve(512);
+        self.matched.reserve(512);
+        self.fold_headers.reserve(512);
+        self.fold_headers.insert(live, live_path);
+        self.fold_headers.insert(dead, "dead/header".to_owned());
+        self.motion_scratch.borrow_mut().reserve(512);
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn rest_test_state(&self, id: NodeId) -> (usize, usize, usize, usize, usize, bool) {
+        (
+            self.flying.capacity(),
+            self.grows.capacity(),
+            self.reveals.capacity(),
+            self.matched.capacity(),
+            self.motion_scratch.borrow().capacity(),
+            self.fold_headers.contains_key(&id),
+        )
+    }
+
     #[inline]
     pub(in crate::runtime) fn flights(&self) -> &[TextFlight] {
         &self.flights
@@ -252,6 +306,9 @@ impl MotionState {
     #[inline]
     pub(in crate::runtime) fn launches_mut(&mut self) -> &mut flights::Launches {
         &mut self.launches
+    }
+    pub(crate) fn take_launch_trace_events(&mut self) -> Vec<flights::LaunchTraceEvent> {
+        self.launches.take_trace_events()
     }
 
     #[inline]
@@ -502,10 +559,11 @@ impl MotionState {
         }
     }
 
-    /// Drops landed matched/launch flights from `flying` and `launches`; returns whether any left.
-    pub(in crate::runtime) fn prune_landed_flights(&mut self, scene: &Scene) -> bool {
+    /// Drops landed matched/launch flights from `flying` and `launches`; returns
+    /// `(any_pruned, any_gate_flipped)`.
+    pub(in crate::runtime) fn prune_landed_flights(&mut self, scene: &Scene, tracing: bool) -> (bool, bool) {
         if self.flying.is_empty() {
-            return false;
+            return (false, false);
         }
         let before = self.flying.len();
         // Screen travel ends once it lands and no ancestor still moves. An exiting flight
@@ -513,10 +571,10 @@ impl MotionState {
         self.flying.retain(|(id, _)| scene.store().has(*id, prop::TRAVEL)
             || matches!(scene.phase(*id), Some(PresencePhase::Exiting { .. })));
         if self.flying.len() != before {
-            self.launches.keep(&self.flying);
-            true
+            let flipped = self.launches.keep(&self.flying, tracing);
+            (true, flipped)
         } else {
-            false
+            (false, false)
         }
     }
 
@@ -552,6 +610,7 @@ impl MotionState {
         scene: &Scene,
         node_index: &NodeIndex,
         reveals_limit: usize,
+        tracing: bool,
     ) {
         if !self.loops.is_empty() {
             self.loops.retain(|id, _| scene.contains(*id));
@@ -571,7 +630,7 @@ impl MotionState {
         }
         // A flight that left the tree stays lifted and covered while it exits, so it doesn't pop.
         self.flying.retain(|(id, _)| node_index.contains_key(id));
-        self.launches.keep(&self.flying);
+        self.launches.keep(&self.flying, tracing);
     }
 
     #[inline]
@@ -606,16 +665,22 @@ impl MotionState {
         any
     }
 
+    /// Presented content extent of a growth stack from its `order` and `grows` (points).
+    #[inline]
+    pub(in crate::runtime) fn stack_presented_h(stack: &Stack, order: &[NodeId], grows: &HashMap<NodeId, GrowTrack>) -> f64 {
+        let mut count = 0usize;
+        let rows: f64 = order.iter().filter_map(|id| grows.get(id)).map(|g| { count += 1; f64::from(g.h) }).sum();
+        let gaps = f64::from(stack.gap) * count.saturating_sub(1) as f64;
+        f64::from(stack.pad_top) + rows + gaps + f64::from(stack.pad_bottom)
+    }
+
     /// Presented content extent of node `c` if it is a growth stack (points).
     #[inline]
     pub(in crate::runtime) fn stack_extent(&self, nodes: &[Node], c: usize) -> Option<f64> {
         let n = &nodes[c];
         n.growth.as_ref()?;
         let stack = self.stacks.get(&n.id)?;
-        let mut count = 0usize;
-        let rows: f64 = stack.order.iter().filter_map(|id| self.grows.get(id)).map(|g| { count += 1; f64::from(g.h) }).sum();
-        let gaps = f64::from(stack.gap) * count.saturating_sub(1) as f64;
-        Some(f64::from(stack.pad_top) + rows + gaps + f64::from(stack.pad_bottom))
+        Some(Self::stack_presented_h(stack, &stack.order, &self.grows))
     }
 }
 
@@ -746,12 +811,12 @@ impl RuntimeCore {
                 if let Some(share) = g.give { gave.push((*id, (h0 - g.h) * share)); }
                 let now_moving = g.moving();
                 if !now_moving { g.give = None; }
-                if g.was_moving && !now_moving {
-                    if let Some(&ri) = self.tree.node_index.get(id)
-                        && self.tree.nodes[ri].handlers.on_growth_settled.is_some()
-                    {
-                        self.frame.queue.push(Action::GrowthSettled(self.tree.nodes[ri].path.clone()));
-                    }
+                if g.was_moving
+                    && !now_moving
+                    && let Some(&ri) = self.tree.node_index.get(id)
+                    && self.tree.nodes[ri].handlers.on_growth_settled.is_some()
+                {
+                    self.frame.queue.push(Action::GrowthSettled(self.tree.nodes[ri].path.clone()));
                 }
                 g.was_moving = now_moving;
                 stack.grown += (g.h - h0).max(0.0);

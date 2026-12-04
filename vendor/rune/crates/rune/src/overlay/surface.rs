@@ -244,9 +244,13 @@ impl OverlayCore {
         }
         // The overlay's own device was already the best for its surface, translucent or not; a
         // device shared from another overlay must composite this one's translucent pixels.
-        let pooled = self.gpu.clone().map(|gpu| (gpu, false)).or_else(|| self.gpu_pool.borrow().upgrade().filter(|gpu| {
-            !gpu.is_lost() && gpu.device.features().contains(features & gpu.adapter.features())
-        }).map(|gpu| (gpu, true)));
+        let pooled = self.gpu.clone().map(|gpu| (gpu, false)).or_else(|| {
+            self.gpu_pool.borrow().upgrade()
+                .filter(|gpu| !gpu.is_lost())
+                .or_else(crate::render::live_surface_gpu)
+                .filter(|gpu| gpu.device.features().contains(features & gpu.adapter.features()))
+                .map(|gpu| (gpu, true))
+        });
         let reused = pooled.and_then(|(gpu, translucent)| make(&gpu.instance).filter(|s| crate::render::translucency::serves(&gpu, s, features, translucent)).map(|s| (gpu, s)));
         let logical = self.at.size;
         let srgb_blend = app.rt().srgb_blend();
@@ -331,6 +335,8 @@ impl OverlayCore {
                             }
                             return None;
                         }
+                        *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
+                        crate::render::surface_gpu(&gpu);
                         self.gpu = Some(gpu);
                         (surface, configured, had_own)
                     }
@@ -435,6 +441,7 @@ impl OverlayCore {
                 (surface, configured, false)
             }
         };
+        self.meter.configured();
         let gpu = self.gpu.clone()?;
         let rt = app.rt_mut();
         if opaque_fallback {
@@ -461,6 +468,20 @@ impl OverlayCore {
         rt.transparent = true;
         rt.set_renderer_kind(crate::RendererKind::Gpu);
         rt.set_viewport(self.at.size, scale);
+        let os_drag = match &backing {
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            Backing::Layer(_) => crate::drag_out::supported_overlay_backing(true, false, false),
+            #[cfg(x11)]
+            Backing::Xwayland(_) => crate::drag_out::supported_overlay_backing(false, true, false),
+            Backing::Window(window) => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                let is_wayland_toplevel = super::toplevel::is_toplevel(window);
+                #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+                let is_wayland_toplevel = { let _ = window; false };
+                crate::drag_out::supported_overlay_backing(false, false, is_wayland_toplevel)
+            }
+        };
+        rt.set_os_drag(os_drag);
         #[cfg(target_os = "macos")]
         let pacing = self.frame_wake.clone().and_then(|wake| {
             let Backing::Window(window) = &backing;
@@ -512,6 +533,10 @@ impl OverlayCore {
             poll_pace: crate::window::poll_pace::PollPace::default(),
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             wayland_backdrop: None,
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            wayland_present: None,
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            wayland_present_probed: false,
             #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
             present_damage,
             a11y, alpha, surface, config, damage: Default::default(), presented_once: false, backing, scale,
@@ -555,6 +580,7 @@ impl OverlayCore {
             }
             return;
         }
+        self.meter.configured();
         #[cfg(target_os = "macos")]
         {
             let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
@@ -636,6 +662,7 @@ impl OverlayCore {
     pub(super) fn surface_refused(&mut self, app: &mut dyn OverlayApp, reason: String) {
         self.drain_tokens_none();
         self.hide(app);
+        self.discard_after_presented_on_hide(app);
         self.release();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         app.rt_mut().clear_wayland_backdrop();
@@ -664,6 +691,8 @@ impl OverlayCore {
                 let Live {
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     wayland_backdrop,
+                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                    wayland_present,
                     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
                     materials,
                     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -672,9 +701,9 @@ impl OverlayCore {
                 } = live;
                 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
                 drop(materials);
-                // Destroy per-surface Wayland blur proxy strictly before `backing`'s `wl_surface`.
+                // Destroy per-surface Wayland proxies strictly before `backing`'s `wl_surface`.
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                drop(wayland_backdrop);
+                drop((wayland_present, wayland_backdrop));
                 drop(alpha);
                 drop(surface);
                 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -692,8 +721,12 @@ impl OverlayCore {
             self.native.take();
             self.backdrop_tracker = Default::default();
         }
+        self.files = Default::default();
         #[cfg(x11)]
-        self.x11.take();
+        {
+            self.x11.take();
+            self.x11_drag_window.take();
+        }
         drop(backing);
         self.wayland_resize.step(super::sizing::WaylandResizeEvent::Reset);
         self.position_owner.step(input::PositionEvent::WindowReleased);

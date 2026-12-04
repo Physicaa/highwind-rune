@@ -289,6 +289,18 @@ impl window_requests::HostState {
     }
 
     #[inline]
+    pub(crate) fn window_key(&self) -> Option<&str> {
+        self.window_key.as_deref()
+    }
+
+    pub(super) fn set_window_key(&mut self, key: Option<&str>) -> bool {
+        if self.window_key.as_deref() == key { return false; }
+        self.window_key = key.map(Rc::from);
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    #[inline]
     pub(super) fn set_window_manager_state(&mut self, state: crate::WindowManagerState) -> bool {
         if state == self.wm_state { return false; }
         self.wm_state = state;
@@ -305,6 +317,20 @@ impl window_requests::HostState {
 }
 
 impl RuntimeCore {
+    /// The key of the window hosting this runtime, reported by [`Cx::window_key`] and
+    /// [`Tx::window_key`].
+    #[inline]
+    pub fn window_key(&self) -> Option<&str> {
+        self.host.window_key()
+    }
+
+    /// Sets what [`Cx::window_key`] and [`Tx::window_key`] report; a change re-runs the view
+    /// and its memos.
+    #[inline]
+    pub fn set_window_key(&mut self, key: Option<&str>) {
+        if self.host.set_window_key(key) { self.commit.dirty = true; }
+    }
+
     /// Updates [`Cx::keep_awake`] and marks the view dirty when it changes; returns `true`
     /// when the state changed.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -320,6 +346,36 @@ impl RuntimeCore {
             self.env.system_dark = dark;
             self.commit.dirty = true;
         }
+    }
+
+    /// Effective [`ColorScheme`](crate::ColorScheme) for this window given an app-wide `app`
+    /// scheme: a CLI `--theme` override wins, otherwise an explicit per-window `Light`/`Dark`
+    /// overrides `app`, and `System` inherits `app`.
+    #[inline]
+    pub(crate) fn effective_color_scheme_with_app(&self, app: crate::ColorScheme) -> crate::ColorScheme {
+        self.host.theme_override.unwrap_or_else(|| self.host.color_scheme.effective_for_window(app))
+    }
+
+    /// Effective [`ColorScheme`](crate::ColorScheme) for this window against the process-wide
+    /// app scheme (`AppHandle::set_color_scheme`).
+    #[inline]
+    pub(crate) fn effective_color_scheme(&self) -> crate::ColorScheme {
+        self.effective_color_scheme_with_app(crate::window::app_color_scheme())
+    }
+
+    /// Whether native pop-up menus, system tooltips, and system-styled drag labels should draw
+    /// dark for this window given an app-wide `app` scheme: matches an opaque root fill
+    /// (`backdrop_dark`) when present, otherwise honors the window's effective
+    /// [`ColorScheme`](crate::ColorScheme) before falling back to `env.system_dark`.
+    #[inline]
+    pub(crate) fn surface_dark_with_app(&self, app: crate::ColorScheme) -> bool {
+        self.effective_color_scheme_with_app(app).surface_dark(self.backdrop_dark(), self.env.system_dark)
+    }
+
+    /// Like [`Self::surface_dark_with_app`], reading the process-wide app scheme.
+    #[inline]
+    pub(crate) fn surface_dark(&self) -> bool {
+        self.surface_dark_with_app(crate::window::app_color_scheme())
     }
 
     /// What [`Cx::titlebar_inset`] reports. Native macOS windows set it from AppKit's buttons on

@@ -7,13 +7,59 @@ use super::app::TypedWindowApp;
 use super::{Host, HostInit, HostWaker, SpecGeometry};
 use crate::SharedWindowSpec;
 use crate::app::Shared;
-use crate::runtime::{Env, HostRuntime, SharedState, shared_runtime_for_spec};
+use crate::runtime::{Env, HostRuntime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
 use crate::tooling::Args;
 use crate::window::WindowHandle;
 
+pub(super) struct SharedFrameConfig<S: 'static> {
+    pub(super) vsync: bool,
+    pub(super) on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
+    pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
+    pub(super) on_frame_presented: Option<crate::frame::presented::OnFramePresented>,
+    pub(super) observability: crate::frame::stage::HostObservability,
+}
+
+pub(super) fn take_shared_frame_config<S: 'static>(
+    spec: &mut SharedWindowSpec<S>,
+    defaults: &SharedWindowDefaults,
+    window_key: &str,
+) -> SharedFrameConfig<S> {
+    let vsync = spec.vsync.unwrap_or(defaults.vsync);
+    let on_frame_drawn = spec
+        .on_frame_drawn
+        .take()
+        .map(|mut f| Box::new(move |rt: &crate::Runtime<S>| f(rt)) as crate::frame::encoded::OnFrameDrawn<S>);
+    let on_frame_encoded = spec
+        .on_frame_encoded
+        .take()
+        .map(|mut f| Box::new(move |e: &crate::FrameEncoded| f(e)) as crate::frame::encoded::OnFrameEncoded);
+    let on_frame_presented = spec
+        .on_frame_presented
+        .take()
+        .map(|mut f| Box::new(move |p: &crate::FramePresented| f(p)) as crate::frame::presented::OnFramePresented);
+    let on_frame_stage = spec
+        .on_frame_stage
+        .take()
+        .map(|mut f| Box::new(move |e: &crate::FrameStageEvent| f(e)) as crate::frame::stage::OnFrameStage);
+    let observability = crate::frame::stage::HostObservability::new(
+        crate::frame::stage::WindowObservability {
+            on_frame_stage,
+            ..Default::default()
+        },
+        Some(window_key),
+    );
+    SharedFrameConfig {
+        vsync,
+        on_frame_drawn,
+        on_frame_encoded,
+        on_frame_presented,
+        observability,
+    }
+}
+
 impl Host {
     pub(in crate::window) fn new_shared<S: 'static>(
-        spec: SharedWindowSpec<S>,
+        mut spec: SharedWindowSpec<S>,
         shared_state: Rc<SharedState<S>>,
         handle: WindowHandle,
         args: Args,
@@ -35,19 +81,30 @@ impl Host {
         let shortcuts = crate::shortcuts::Guard::attach(&shared, prepared.waker.clone(), false, wayland);
         let menus = crate::native_menu::MenuGuard::attach(&shared, false);
 
+        let SharedFrameConfig {
+            vsync,
+            on_frame_drawn,
+            on_frame_encoded,
+            on_frame_presented,
+            observability,
+        } = take_shared_frame_config(&mut spec, &defaults, native_handle.key());
+
         let rt_size = args.size.unwrap_or(spec.size);
         let env = Env::new(args.theme.as_deref() != Some("light"), 1.0);
-        let mut shared_rt = shared_runtime_for_spec(
-            &spec,
-            shared_state,
-            rt_size,
-            env,
-            prepared.waker.clone(),
-            args.font_smoothing,
-            args.font_smoothing.is_none(),
-        );
+        let mut shared_rt = {
+            let _startup_stages = observability.scope_stages(None);
+            shared_runtime_for_spec(
+                &spec,
+                shared_state,
+                rt_size,
+                env,
+                prepared.waker.clone(),
+                args.font_smoothing,
+                args.font_smoothing.is_none(),
+            )
+        };
         shared_rt.core.set_resize_edges_config(spec.resize_edges, spec.options.borderless);
-        shared_rt.core.set_trackpad_momentum(crate::runtime::NATIVE_TRACKPAD_MOMENTUM);
+        shared_rt.core.set_trackpad_momentum(defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
 
         let SharedWindowSpec {
             size,
@@ -55,6 +112,8 @@ impl Host {
             on_close_request,
             on_close,
             options,
+            placement,
+            open_as,
             macos_window,
             windows_window,
             transient,
@@ -72,12 +131,18 @@ impl Host {
             ..
         } = spec;
 
+        let crate::window::placement::AppPlacement {
+            on_placement,
+            logical_position,
+            initial_placement,
+            centered,
+        } = placement;
+
         let on_created_erased: Option<Box<dyn FnOnce(WindowHandle)>> =
             on_created.map(|f| Box::new(f) as Box<dyn FnOnce(WindowHandle)>);
         let on_ready_erased: Option<crate::app::OnWindow> =
             on_ready.map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
         let hooks = crate::window::geometry::WindowHooks::new(on_created_erased, None, None, on_ready_erased);
-        let observability = crate::frame::stage::HostObservability::new(Default::default(), Some(native_handle.key()));
         let overlay_defaults = crate::overlay::OverlayDefaults {
             fonts: defaults.fonts,
             families: defaults.families,
@@ -87,6 +152,8 @@ impl Host {
                 wheel_glide: defaults.wheel_glide,
                 wheel_curve: defaults.wheel_curve,
                 wheel_line: defaults.wheel_line,
+                trackpad_momentum: defaults.trackpad_momentum,
+                in_window_popup_menus: defaults.in_window_popup_menus,
             },
             emoji_family: defaults.emoji_family.clone(),
             prewarm_effects: defaults.prewarm_effects,
@@ -103,7 +170,7 @@ impl Host {
             shared_waker: prepared.waker.clone(),
             shared_defaults: Some(defaults.clone()),
             comp: None,
-            on_frame_drawn: None,
+            on_frame_drawn,
             on_close_request,
             on_quit_request: None,
             on_close,
@@ -114,7 +181,7 @@ impl Host {
             on_open_args: None,
             on_spotlight_open: None,
             on_geometry: None,
-            on_placement: None,
+            on_placement,
             turn_scope: None,
             keep_layout: None,
             kept_layout: None,
@@ -130,9 +197,9 @@ impl Host {
                 chrome,
                 titlebar,
                 options,
-                logical_position: None,
-                initial_placement: None,
-                centered: false,
+                logical_position,
+                initial_placement,
+                centered,
                 macos_window,
                 windows_window,
                 exclude_from_capture: None,
@@ -143,12 +210,12 @@ impl Host {
                 aspect_ratio,
                 frame_latency: None,
                 wide_color: false,
-                vsync: true,
+                vsync,
                 native_handle,
                 hooks,
-                on_frame_encoded: None,
+                on_frame_encoded,
                 observability,
-                on_frame_presented: None,
+                on_frame_presented,
                 #[cfg(target_os = "macos")]
                 ambient_period: None,
                 #[cfg(target_os = "macos")]
@@ -157,7 +224,7 @@ impl Host {
                 args,
                 keep_running,
                 release_gpu: false,
-                #[cfg(any(target_os = "windows", target_os = "linux"))]
+                #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 cpu_first: crate::CpuFirst::Auto,
                 keyboard_dispatch: crate::KeyboardDispatch::Batched,
                 pointer_dispatch: crate::PointerDispatch::Batched,
@@ -172,7 +239,7 @@ impl Host {
                 app_id: None,
                 transient,
                 open_inactive,
-                open_as: crate::windows::OpenAs::Normal,
+                open_as,
                 shortcuts,
                 menus,
                 slot,
@@ -185,3 +252,7 @@ impl Host {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "shared_tests.rs"]
+mod tests;

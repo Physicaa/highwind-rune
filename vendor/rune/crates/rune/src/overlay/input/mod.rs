@@ -109,22 +109,37 @@ pub(in crate::overlay) fn drop_window_requests(rt: &mut RuntimeCore) -> Option<(
 }
 
 impl OverlayCore {
-    /// The size this turn's requests (`size`, `fit_size`) give the overlay. Fitted axes come
-    /// from content measurement (`fit_size` or the current `canvas_size`); fixed axes come
-    /// from `OverlayHandle::resize` (`size`).
+    /// The size this turn's requests (`size`, `fit_size`) give the overlay. Compositor-sized
+    /// axes (`FullScreen`, `span_edge`) keep `self.at.size`; fitted axes come from content
+    /// measurement (`fit_size` or the current `canvas_size`); fixed client axes come from
+    /// `OverlayHandle::resize` (`size`).
+    #[cfg(test)]
     pub(in crate::overlay) fn requested_size(&self, rt: &RuntimeCore, size: Option<(f32, f32)>, fit_size: Option<(f32, f32)>) -> Option<(f32, f32)> {
+        self.requested_size_for(rt, self.compositor_sized_axes(), size, fit_size)
+    }
+
+    pub(in crate::overlay) fn requested_size_for(
+        &self,
+        rt: &RuntimeCore,
+        stretched: wayland_layer::CompositorSizedAxes,
+        size: Option<(f32, f32)>,
+        fit_size: Option<(f32, f32)>,
+    ) -> Option<(f32, f32)> {
         let mode = rt.host.content_sizing;
-        if mode.is_fixed() { return size; }
+        let fit_size = (!mode.is_fixed()).then_some(fit_size).flatten();
         if size.is_none() && fit_size.is_none() { return None; }
-        let stretched = self.compositor_sized_axes();
         let cur_w = if stretched.width { self.at.size.0 } else { self.canvas_size.0 };
         let cur_h = if stretched.height { self.at.size.1 } else { self.canvas_size.1 };
-        let w = if mode.fits_width() {
+        let w = if stretched.width {
+            cur_w
+        } else if mode.fits_width() {
             fit_size.map_or(cur_w, |s| s.0)
         } else {
             size.map_or(cur_w, |s| s.0)
         };
-        let h = if mode.fits_height() {
+        let h = if stretched.height {
+            cur_h
+        } else if mode.fits_height() {
             fit_size.map_or(cur_h, |s| s.1)
         } else {
             size.map_or(cur_h, |s| s.1)
@@ -161,8 +176,14 @@ impl OverlayCore {
         self.shared.request(|q| q.fit_size = Some(resolved));
     }
 
-    /// Applies requests from other threads: updates, edge, show and hide.
-    pub(in crate::overlay) fn sync(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop) {
+    /// Applies requests from other threads: updates, edge, show and hide. Uses `staged` when
+    /// requests were already snapshotted before polling the session lock.
+    pub(in crate::overlay) fn sync_with_requests(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        event_loop: &ActiveEventLoop,
+        staged: Option<super::requests::Requests>,
+    ) {
         if self.shared.is_closed() {
             self.close_host(app);
             return;
@@ -170,6 +191,7 @@ impl OverlayCore {
         if self.poll_terminal_gpu_loss(app) {
             self.close_tokens();
             self.close_after_hidden(app);
+            self.close_after_presented(app);
             return;
         }
         self.record_wayland_display(event_loop);
@@ -185,7 +207,9 @@ impl OverlayCore {
             self.release_frame_hold();
         }
         self.drag_ends_due(app);
-        let mut requests = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.shared.requests));
+        let mut requests = staged.unwrap_or_else(|| {
+            std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.shared.requests))
+        });
         let new_after_hidden = app.take_after_hidden();
         self.start_tokens(requests.tokens.take(), crate::time::now());
         if let Some(input) = requests.input { self.pending_input = Some(input); }
@@ -193,6 +217,7 @@ impl OverlayCore {
         if let Some(exclude) = requests.exclude_from_capture { self.set_capture_exclusion(exclude); }
         if let Some(allow) = requests.xwayland_input { self.options.xwayland_input = allow; }
         if let Some(inhibit) = requests.inhibit_idle { self.options.inhibit_idle = inhibit; }
+        if let Some(inhibit) = requests.inhibit_shortcuts { self.options.inhibit_shortcuts = inhibit; }
         if let Some(area) = requests.outside.clone() { self.outside_area = area; }
         if let Some(follow) = requests.follow_pointer {
             self.options.follow_pointer = follow;
@@ -290,18 +315,19 @@ impl OverlayCore {
             (at.align, at.inset) = (align, inset);
         }
         let old_size = self.at.size;
-        let size = self.requested_size(app.rt(), requests.size, requests.fit_size);
+        let next_stretched = wayland_layer::CompositorSizedAxes::for_placement(
+            at.edge,
+            self.options.placement,
+            self.wayland_layer.span_edge,
+        );
+        let size = self.requested_size_for(app.rt(), next_stretched, requests.size, requests.fit_size);
         if let Some(size) = size {
-            if requests.size.is_some() {
-                self.canvas_size = size;
-            } else {
-                self.record_client_size(size);
-            }
+            if !next_stretched.width { self.canvas_size.0 = size.0; }
+            if !next_stretched.height { self.canvas_size.1 = size.1; }
         }
         at.size = size.unwrap_or(at.size);
         if at != self.at || options_changed || layer_changed || reset_position {
             self.at = at;
-            let next_stretched = self.compositor_sized_axes();
             let newly_stretched = (next_stretched.width && !prev_stretched.width)
                 || (next_stretched.height && !prev_stretched.height);
             let sizing_mode_changed = self.sync_runtime_sizing(app.rt_mut());
@@ -390,6 +416,10 @@ impl OverlayCore {
         if new_after_hidden {
             self.after_hidden_queued(app);
         }
+        if app.take_after_presented() && self.presence.drawing() {
+            self.dirty = true;
+            self.release_frame_hold();
+        }
         if requests.refollow && self.presence.shown() && let Some(point) = Self::sample_pointer(event_loop) {
             self.refollow(app, event_loop, point);
         }
@@ -420,6 +450,21 @@ impl OverlayCore {
             if let Some(layer) = layer {
                 let supported = layer.set_inhibit_idle(inhibit);
                 crate::sync::lock_unpoisoned(&self.shared.native).1.idle_inhibit = if supported {
+                    OverlaySupport::Supported
+                } else {
+                    OverlaySupport::Unsupported
+                };
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(inhibit) = requests.inhibit_shortcuts && had_live_layer && !recreate_layer {
+            let layer = match self.surface.live_mut() {
+                Some(Live { backing: Backing::Layer(layer), .. }) => Some(layer.as_mut()),
+                _ => self.pending_layer.layer_mut(),
+            };
+            if let Some(layer) = layer {
+                let supported = layer.set_inhibit_shortcuts(inhibit);
+                crate::sync::lock_unpoisoned(&self.shared.native).1.shortcuts_inhibit = if supported {
                     OverlaySupport::Supported
                 } else {
                     OverlaySupport::Unsupported

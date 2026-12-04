@@ -96,7 +96,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
     let crate::el::ElCold {
         focus, looping, loop_times, trace_name, trace_namespace, ride_bottom, role, label, live, above, above_boundary, motion, frame_motion, opacity_motion, lead,
         animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize, transition, transition_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_rows,
-        virtual_rows_version, virtual_rows_append_only, virtual_overscan, virtual_row_set_pos, virtual_sticky_headers, virtual_items, glide, input, time_scale, help, help_icons, help_cut, help_side, help_delay, help_anchor, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, wheel_scrolls, on_path, data,
+        virtual_rows_version, virtual_rows_append_only, virtual_overscan, virtual_row_heights, virtual_row_set_pos, virtual_sticky_headers, virtual_items, glide, input, time_scale, help, help_icons, help_cut, help_side, help_delay, help_anchor, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, wheel_scrolls, on_path, data,
         expanded_memo: _,
         virtual_flat: _,
         #[cfg(debug_assertions)]
@@ -146,6 +146,11 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
         && a.virtual_rows_version == *virtual_rows_version
         && a.virtual_rows_append_only == *virtual_rows_append_only
         && a.virtual_overscan == *virtual_overscan
+        && match (&a.virtual_row_heights, virtual_row_heights) {
+            (Some(x), Some(y)) => x.ptr_eq(y),
+            (None, None) => true,
+            _ => false,
+        }
         && match (&a.virtual_row_set_pos, virtual_row_set_pos) {
             (Some(x), Some(y)) => x.ptr_eq(y),
             (None, None) => true,
@@ -237,6 +242,7 @@ fn same_app_drag(
         (Some(x), Some(y)) => {
             opt_rc_eq(&x.payload, &y.payload)
                 && x.preview == y.preview
+                && opt_rc_eq(&x.preview_el, &y.preview_el)
                 && opt_rc_eq(&x.on_start, &y.on_start)
                 && opt_rc_eq(&x.on_end, &y.on_end)
         }
@@ -322,6 +328,7 @@ fn same_handlers(
         cursor,
         press_scale,
         press_offset,
+        local_only,
         #[cfg(debug_assertions)]
         sites: _,
     } = &**b;
@@ -405,6 +412,7 @@ fn same_handlers(
         && a.cursor == *cursor
         && a.press_scale == *press_scale
         && a.press_offset == *press_offset
+        && a.local_only == *local_only
 }
 
 /// Exhaustively checks that `el` has not been mutated by builders after `Built::placeholder`

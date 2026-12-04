@@ -136,9 +136,24 @@ pub(crate) fn step(
 }
 
 impl RuntimeCore {
+    /// Whether this runtime routes pop-up and text-field menus to `App::on_popup_menu` and
+    /// `App::on_field_menu` even on platforms with native pop-up menus (macOS and Windows).
+    #[inline]
+    pub(crate) fn in_window_popup_menus(&self) -> bool {
+        self.host.in_window_popup_menus
+    }
+
+    /// Configures whether pop-up and text-field menus route to `App::on_popup_menu` and
+    /// `App::on_field_menu` even on platforms with native pop-up menus (macOS and Windows).
+    #[inline]
+    pub(crate) fn set_in_window_popup_menus(&mut self, enabled: bool) {
+        self.host.in_window_popup_menus = enabled;
+    }
+
     /// Whether the opt-in in-window pop-up menu fallback (`App::on_popup_menu`) is active for
-    /// this runtime: only when native pop-up menus are unavailable, NOT on `wasm32` (where
-    /// `bridge.js:showMenu` renders `take_popup()`), and the app registered `on_popup_menu`.
+    /// this runtime: when `App::on_popup_menu` is registered, NOT on `wasm32` (where
+    /// `bridge.js:showMenu` renders `take_popup()`), and either native pop-up menus are
+    /// unavailable or the app opted in via `App::in_window_popup_menus(true)`.
     pub(crate) fn popup_menu_fallback_active(&self, app: &dyn AppDriver) -> bool {
         if !app.has_on_popup_menu() {
             return false;
@@ -147,7 +162,7 @@ impl RuntimeCore {
         if self.host.force_popup_menu_fallback {
             return true;
         }
-        !crate::popup_menu_supported() && !cfg!(target_arch = "wasm32")
+        !cfg!(target_arch = "wasm32") && (self.host.in_window_popup_menus || !crate::popup_menu_supported())
     }
 
     /// Latches `Tx::resolve_popup_menu` during request latching.
@@ -379,22 +394,25 @@ impl RuntimeCore {
                 );
                 for effect in effects {
                     if matches!(effect, PopupFallbackEffect::Deliver) {
+                        let mut one = self.transaction(app);
+                        one.cold_mut().popup_menu_opened = true;
                         if self.panic_recovery_enabled() {
-                            let mut one = self.transaction(app);
-                            one.cold_mut().popup_menu_opened = true;
                             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.on_popup_menu(request.clone(), &mut one))) {
                                 Ok(()) => {
+                                    if !one.stays_local() { app.notify_state_changed(); }
                                     merge(post_tx, one);
                                     self.latch_requests(app, post_tx);
                                 }
                                 Err(payload) => {
                                     drop(one);
                                     self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                                    app.notify_state_changed();
                                 }
                             }
                         } else {
-                            post_tx.cold_mut().popup_menu_opened = true;
-                            app.on_popup_menu(request.clone(), post_tx);
+                            app.on_popup_menu(request.clone(), &mut one);
+                            if !one.stays_local() { app.notify_state_changed(); }
+                            merge(post_tx, one);
                             self.latch_requests(app, post_tx);
                         }
                     }
@@ -424,8 +442,12 @@ impl RuntimeCore {
                     self.frame.queue.push_queued(queued);
                     continue;
                 }
-                if self.run_action(app, queued.action, &mut post_tx) {
+                let res = self.run_action(app, queued.action, &mut post_tx);
+                if res.ran {
                     self.commit.dirty = true;
+                }
+                if res.shared {
+                    app.notify_state_changed();
                 }
             }
             deferred.extend_from(&mut post_tx);

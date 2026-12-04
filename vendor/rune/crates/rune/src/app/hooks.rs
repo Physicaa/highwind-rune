@@ -106,12 +106,23 @@ impl<S: 'static> App<S> {
     }
 
     /// Runs when a window rests: it has drawn nothing for 10 s (1 s while the system says memory
-    /// is low), or it was hidden, minimised or covered whole. By then its renderer and Rune's
-    /// own caches have given back what they keep for frames to come (`window::rest`); this is
-    /// for the app's caches of what isn't on screen. Return whether state the view reads changed
-    /// (normally false: nothing on screen should).
+    /// is low), or it was hidden, minimised or covered whole (and on iOS when the app enters the
+    /// background or receives `UIApplicationDidReceiveMemoryWarningNotification`). By then its
+    /// renderer and Rune's own caches have given back what they keep for frames to come
+    /// (`window::rest`); this is for the app's caches of what isn't on screen. Return whether
+    /// state the view reads changed (normally false: nothing on screen should).
     pub fn on_rest(mut self, f: fn(&mut S, &mut Tx) -> bool) -> Self {
         self.on_rest = Some(f);
+        self
+    }
+
+    /// Runs when the operating system reports memory pressure
+    /// (`UIApplicationDidReceiveMemoryWarningNotification` on iOS), after Rune has trimmed its
+    /// own image atlases, glyph/text caches, and GPU scratch buffers (and after [`Self::on_rest`]
+    /// if registered). Drop non-essential app caches here and return whether visible state
+    /// changed (normally `false`).
+    pub fn on_memory_warning(mut self, f: fn(&mut S, &mut Tx) -> bool) -> Self {
+        self.on_memory_warning = Some(f);
         self
     }
 
@@ -131,14 +142,15 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Fallback handler for a text field's context menu (right-click, Menu key, Shift+F10) on
-    /// platforms where [`crate::popup_menu_supported`] is false (such as Linux).
+    /// In-window handler for a text field's context menu (right-click, Menu key, Shift+F10) on
+    /// platforms where [`crate::popup_menu_supported`] is false (such as Linux), or on macOS
+    /// and Windows when opted in via [`Self::in_window_popup_menus`].
     ///
-    /// When set and `!popup_menu_supported()`, Rune hands the ready-built
-    /// [`crate::FieldMenuRequest`] to `f` instead of queuing a native pop-up menu, so the app
-    /// can render it in-window (for example with `rune_kit::Menu`) and answer with
-    /// [`Tx::resolve_field_menu`]. On macOS and Windows (`popup_menu_supported()` is true),
-    /// native field menus continue to open as usual and `f` is not called.
+    /// When active, Rune hands the ready-built [`crate::FieldMenuRequest`] to `f` (taking
+    /// precedence over [`Self::on_popup_menu`] for text fields) instead of queuing a native
+    /// pop-up menu, so the app can render it in-window (for example with `rune_kit::Menu`) and
+    /// answer with [`Tx::resolve_field_menu`]. By default (`in_window_popup_menus(false)`),
+    /// macOS and Windows continue to open native field menus and `f` is not called.
     ///
     /// ```
     /// use rune::{App, AppSpec, FieldMenuRequest, Tx, el};
@@ -306,8 +318,10 @@ impl<S: 'static> App<S> {
     /// scheme itself (`HKEY_CURRENT_USER\Software\Classes\<scheme>`, usually at install), and
     /// names it with `rune::url_schemes` so only arguments on it are links: without that a flag's
     /// URL value (`--server http://localhost:4096`) is one too. Linux: the same (never a `file:`
-    /// URI), and `org.freedesktop.Application.Open`'s links; see the README. Never called on
-    /// other platforms.
+    /// URI), and `org.freedesktop.Application.Open`'s links; see the README. iOS: custom URL
+    /// schemes and universal links delivered to `RuneIosAppDelegate`, `RuneIosSceneDelegate`,
+    /// embedded `RuneView`, or `rune::ios::handle_open_url` / `rune_ios_open_url`. Never called
+    /// on other platforms.
     pub fn on_open_url(mut self, f: fn(&mut S, &str, &mut Tx)) -> Self {
         self.on_open_url = Some(f);
         self

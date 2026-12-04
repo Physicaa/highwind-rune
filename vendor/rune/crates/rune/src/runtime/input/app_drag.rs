@@ -5,7 +5,7 @@
 //! cancelled, escaped, or completed remotely in another window).
 
 use crate::app_drag::{
-    ActiveAppDrag, ActiveAppDragInfo, AppDragId, AppDragWindowId, DragPayload, PayloadDragEndFn,
+    ActiveAppDrag, AppDragId, AppDragWindowId, DragPayload, PayloadDragEndFn,
     PayloadDragOutcome, PayloadHover, PayloadHoverFn, PayloadHoverPhase,
 };
 use crate::machine::Effects;
@@ -166,6 +166,8 @@ pub(in crate::runtime) enum AppDragAction {
         id: AppDragId,
         payload: DragPayload,
         at: (f32, f32),
+        outside: bool,
+        screen: Option<(i32, i32)>,
         source_window: AppDragWindowId,
         source_path: String,
     },
@@ -190,6 +192,7 @@ pub(in crate::runtime) struct AppDragState {
     phase: AppDragPhase,
     end_handler: Option<PayloadDragEndFn>,
     hovered: Option<HoveredAppDrop>,
+    pub(in crate::runtime) preview: super::paint::build::drag_preview::AppDragPreviewState,
 }
 
 impl AppDragState {
@@ -199,24 +202,14 @@ impl AppDragState {
             phase: AppDragPhase::Idle,
             end_handler: None,
             hovered: None,
+            preview: Default::default(),
         }
     }
 
-    #[inline]
-    pub(in crate::runtime) fn is_idle(&self) -> bool {
-        matches!(self.phase, AppDragPhase::Idle)
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn is_pending(&self) -> bool {
-        matches!(self.phase, AppDragPhase::Pending { .. })
-    }
-
-
-    #[inline]
-    pub(in crate::runtime) fn has_hover(&self) -> bool {
-        self.hovered.is_some()
-    }
+    #[inline] pub(in crate::runtime) fn is_idle(&self) -> bool { matches!(self.phase, AppDragPhase::Idle) }
+    #[inline] pub(in crate::runtime) fn is_pending(&self) -> bool { matches!(self.phase, AppDragPhase::Pending { .. }) }
+    #[inline] pub(in crate::runtime) fn owns_active(&self) -> bool { matches!(&self.phase, AppDragPhase::Dragging { id, .. } if crate::app_drag::is_global_id(*id)) }
+    #[inline] pub(in crate::runtime) fn has_hover(&self) -> bool { self.hovered.is_some() }
 
     pub(in crate::runtime) fn rebind_path(&mut self, old: &str, next: &str) {
         if let AppDragPhase::Pending { path, .. } = &mut self.phase
@@ -234,6 +227,7 @@ impl AppDragState {
         self.phase = AppDragPhase::Idle;
         self.end_handler = None;
         self.hovered = None;
+        self.preview.clear_all();
     }
 }
 
@@ -249,6 +243,8 @@ impl Drop for AppDragState {
 impl RuntimeCore {
     /// Arms a pending in-app drag on primary press-down over an `app_drag` source element.
     pub(super) fn arm_app_drag(&mut self, path: String, origin: (f32, f32), threshold: f32) {
+        let armed_rect = self.live_index(&path).and_then(|i| self.source_drag_rect(i));
+        self.pointer.app_drag.preview.note_armed_rect(armed_rect);
         let effects = step_app_drag(
             &mut self.pointer.app_drag.phase,
             AppDragEvent::Arm { path, origin, threshold },
@@ -302,14 +298,12 @@ impl RuntimeCore {
             let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Declined);
             return false;
         };
-        let id = crate::app_drag::alloc_drag_id();
-        let source_window = self.pointer.app_drag.window_id;
+        let origin = match self.pointer.app_drag.phase { AppDragPhase::Pending { origin, .. } => origin, _ => at };
+        let (grab_offset, source_size, prepared) = self.init_app_drag_preview(i, origin, &spec);
+        let (id, source_window) = (crate::app_drag::alloc_drag_id(), self.pointer.app_drag.window_id);
         crate::app_drag::publish_global(ActiveAppDrag {
-            id,
-            payload: payload.clone(),
-            preview: spec.preview,
-            source_window,
-            source_path: path.to_owned(),
+            id, payload: payload.clone(), preview: spec.preview, source_window,
+            source_path: path.to_owned(), grab_offset, source_size, prepared,
         });
         self.pointer.app_drag.end_handler = spec.on_end;
         let effects = step_app_drag(
@@ -326,17 +320,19 @@ impl RuntimeCore {
             }
         }
         self.queue_app_drag_hover_move(id, payload, at);
+        self.drag_edge_scroll_moved(at.0, at.1);
         true
     }
 
     /// Routes pointer motion over this window while an in-app drag is globally active (same
     /// window or cross-window).
     pub(super) fn app_drag_pointer_move(&mut self, x: f32, y: f32) {
+        self.pointer.app_drag.preview.set_pointer_left(false);
         let Some(active) = crate::app_drag::peek_global() else { return };
         self.queue_app_drag_hover_move(active.id, active.payload, (x, y));
     }
 
-    fn queue_app_drag_hover_move(&mut self, id: AppDragId, payload: DragPayload, at: (f32, f32)) {
+    pub(in crate::runtime) fn queue_app_drag_hover_move(&mut self, id: AppDragId, payload: DragPayload, at: (f32, f32)) {
         if let Some(Action::AppDrag(AppDragAction::HoverMove {
             id: prev_id,
             at: prev_at,
@@ -353,6 +349,8 @@ impl RuntimeCore {
     /// Pointer left this window: clear any hovered in-app drop target here without cancelling the
     /// active cross-window drag session.
     pub(super) fn app_drag_pointer_leave(&mut self) {
+        self.stop_drag_edge_scroll();
+        self.pointer.app_drag.preview.set_pointer_left(true);
         self.frame.queue.retain(|a| !matches!(a, Action::AppDrag(AppDragAction::HoverMove { .. })));
         if self.pointer.app_drag.has_hover()
             && !matches!(self.frame.queue.last_mut(), Some(Action::AppDrag(AppDragAction::HoverLeave)))
@@ -368,6 +366,9 @@ impl RuntimeCore {
             let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Release);
             return false;
         }
+        self.stop_drag_edge_scroll();
+        let outside = !self.in_viewport(x, y);
+        let screen = outside.then(|| self.screen_at(x, y)).flatten();
         if let AppDragPhase::Dragging { id, .. } = &self.pointer.app_drag.phase {
             let id = *id;
             if crate::app_drag::take_global_if_id(id).is_some() {
@@ -378,6 +379,8 @@ impl RuntimeCore {
                             id,
                             payload,
                             at: (x, y),
+                            outside,
+                            screen,
                             source_window: self.pointer.app_drag.window_id,
                             source_path,
                         }));
@@ -391,6 +394,8 @@ impl RuntimeCore {
                 id: active.id,
                 payload: active.payload,
                 at: (x, y),
+                outside,
+                screen,
                 source_window: active.source_window,
                 source_path: active.source_path,
             }));
@@ -446,6 +451,9 @@ impl RuntimeCore {
     /// Reconciles cross-window drag outcomes and stale hovers at the start of a frame.
     /// Zero lock acquisition when this window is neither dragging nor hovering a drop target.
     pub(in crate::runtime) fn sync_remote_app_drag(&mut self) {
+        if self.scroll.drag_edge.active() && !crate::app_drag::is_globally_active() && self.pointer.press.held().is_none() {
+            self.stop_drag_edge_scroll();
+        }
         if self.pointer.app_drag.is_idle() && !self.pointer.app_drag.has_hover() {
             return;
         }
@@ -462,6 +470,8 @@ impl RuntimeCore {
             );
             for effect in effects {
                 if let AppDragEffect::Finish { id: _, source_path, outcome } = effect {
+                    self.pointer.note_button_up(crate::PointerButton::Primary);
+                    self.leave_after_release(false);
                     self.frame.queue.push(Action::AppDrag(AppDragAction::End {
                         path: source_path,
                         outcome,
@@ -475,6 +485,11 @@ impl RuntimeCore {
     /// already ended in another window.
     #[inline]
     pub(crate) fn has_app_drag_pending(&self) -> bool {
+        if self.pointer.app_drag.preview.has_stale_drawn()
+            || (self.scroll.drag_edge.active() && !crate::app_drag::is_globally_active() && self.pointer.press.held().is_none())
+        {
+            return true;
+        }
         if self.pointer.app_drag.is_idle() && !self.pointer.app_drag.has_hover() {
             return false;
         }
@@ -492,11 +507,6 @@ impl RuntimeCore {
         crate::app_drag::is_globally_active()
     }
 
-    /// Read-only snapshot of the currently active in-app payload drag session, if any.
-    pub fn active_app_drag(&self) -> Option<ActiveAppDragInfo> {
-        crate::app_drag::active_info()
-    }
-
     /// Key (or path when unkeyed) of the currently hovered in-app drop target in this window.
     pub fn app_drag_hovered(&self) -> Option<String> {
         let hovered = self.pointer.app_drag.hovered.as_ref()?;
@@ -511,7 +521,7 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn owns_active_app_drag(&self) -> bool {
-        matches!(&self.pointer.app_drag.phase, AppDragPhase::Dragging { id, .. } if crate::app_drag::is_global_id(*id))
+        self.pointer.app_drag.owns_active()
     }
 
     /// Whether this window currently tracks a hovered in-app drop target.
@@ -522,12 +532,80 @@ impl RuntimeCore {
     }
 
     /// Desktop pixel coordinates for logical point `(x, y)` when this window owns an active
-    /// in-app drag and `(x, y)` lies outside its viewport.
+    /// in-app drag (whether `(x, y)` lies inside or outside this window's viewport, so another
+    /// window overlapping the source can still receive hover and drop).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn app_drag_outside_screen_point(&self, x: f32, y: f32) -> Option<(i32, i32)> {
-        (self.owns_active_app_drag() && !self.in_viewport(x, y))
+    pub(crate) fn app_drag_screen_point(&self, x: f32, y: f32) -> Option<(i32, i32)> {
+        self.owns_active_app_drag()
             .then(|| self.screen_at(x, y))
             .flatten()
+    }
+
+    /// Desktop pixel coordinates for logical point `(x, y)` when this window owns an active
+    /// in-app drag and `(x, y)` lies outside its viewport.
+    #[cfg(test)]
+    pub(crate) fn app_drag_outside_screen_point(&self, x: f32, y: f32) -> Option<(i32, i32)> {
+        (!self.in_viewport(x, y))
+            .then(|| self.app_drag_screen_point(x, y))
+            .flatten()
+    }
+
+    /// Records pointer coordinates `(x, y)` on the drag source while another window covers that
+    /// point (or while the pointer is outside every Rune window), clearing local hover without
+    /// hovering drop targets underneath the covering window. Returns `true` if hover changed.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn track_covered_app_drag_move(&mut self, x: f32, y: f32) -> bool {
+        let had_hover = self.pointer.app_drag.has_hover()
+            || self.pointer.hovered.is_some()
+            || self.pointer.app_drag.preview.drawn_rect().is_some();
+        self.pointer.pos = Some((x, y));
+        self.pointer_leave();
+        had_hover
+    }
+
+    /// Ends an active in-app drag owned by this window when primary release landed outside every
+    /// visible Rune content viewport (`outside = true` -> `ReleasedOutside { screen }`) or on a
+    /// Rune window's non-content chrome (`outside = false` -> `Cancelled`), without hit-testing
+    /// local drop targets underneath a covering window.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn finish_covered_app_drag_release(
+        &mut self,
+        outside: bool,
+        screen: Option<(i32, i32)>,
+    ) -> bool {
+        if !self.owns_active_app_drag() {
+            return false;
+        }
+        if !self.pointer.is_touch_input() {
+            self.sync_primary_pointer(cx::PrimaryPointer::Hover);
+        }
+        self.pointer.note_button_up(crate::PointerButton::Primary);
+        #[cfg(target_os = "linux")]
+        self.primary_released();
+        self.host.titlebar.release_primary();
+        let outcome = if outside {
+            log_event!(self, "app-drag-release-outside");
+            PayloadDragOutcome::ReleasedOutside { screen }
+        } else {
+            PayloadDragOutcome::Cancelled
+        };
+        if let AppDragPhase::Dragging { id, .. } = &self.pointer.app_drag.phase {
+            let id = *id;
+            if crate::app_drag::take_global_if_id(id).is_some() {
+                let effects = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Cancel);
+                self.app_drag_pointer_leave();
+                for effect in effects {
+                    if let AppDragEffect::Finish { source_path, .. } = effect {
+                        self.frame.queue.push(Action::AppDrag(AppDragAction::End {
+                            path: source_path,
+                            outcome,
+                        }));
+                    }
+                }
+            }
+        }
+        self.leave_after_release(true);
+        true
     }
 
     /// Maps desktop pixel coordinates `(sx, sy)` into this window's logical points when they
@@ -571,24 +649,29 @@ impl RuntimeCore {
                 self.update_app_drag_hover(app, id, payload, at, tx)
             }
             AppDragAction::HoverLeave => self.clear_app_drag_hover(app, tx),
-            AppDragAction::Drop { id, payload, at, source_window, source_path } => {
-                let chain = self.drop_hit_chain(Some(at));
-                let target = self.app_drop_target_in_chain(&chain, app.states_ref(), &payload, true);
+            AppDragAction::Drop { id, payload, at, outside, screen, source_window, source_path } => {
                 let mut ran = self.clear_app_drag_hover(app, tx);
-                let outcome = if let Some(ti) = target
-                    && let Some(drop_fn) = self.tree.nodes[ti]
-                        .handlers
-                        .app_drop
-                        .as_ref()
-                        .and_then(|d| d.on_drop.clone())
-                {
-                    let point = self.pointer_event(ti, at.0, at.1);
-                    log_event!(self, "app-drag-drop {}", self.tree.nodes[ti].path);
-                    drop_fn(app.states(), &payload, point, tx);
-                    ran = true;
-                    PayloadDragOutcome::Dropped
+                let outcome = if outside {
+                    log_event!(self, "app-drag-release-outside");
+                    PayloadDragOutcome::ReleasedOutside { screen }
                 } else {
-                    PayloadDragOutcome::Cancelled
+                    let chain = self.drop_hit_chain(Some(at));
+                    let target = self.app_drop_target_in_chain(&chain, app.states_ref(), &payload, true);
+                    if let Some(ti) = target
+                        && let Some(drop_fn) = self.tree.nodes[ti]
+                            .handlers
+                            .app_drop
+                            .as_ref()
+                            .and_then(|d| d.on_drop.clone())
+                    {
+                        let point = self.pointer_event(ti, at.0, at.1);
+                        log_event!(self, "app-drag-drop {}", self.tree.nodes[ti].path);
+                        drop_fn(app.states(), &payload, point, tx);
+                        ran = true;
+                        PayloadDragOutcome::Dropped
+                    } else {
+                        PayloadDragOutcome::Cancelled
+                    }
                 };
                 if source_window == self.pointer.app_drag.window_id {
                     ran |= self.deliver_app_drag_end(app, &source_path, outcome, tx);
@@ -701,6 +784,7 @@ impl RuntimeCore {
         tx: &mut Tx,
     ) -> bool {
         log_event!(self, "app-drag-end {outcome:?} {path}");
+        self.pointer.app_drag.preview.clear_session();
         let fallback = self.pointer.app_drag.end_handler.take();
         let live = self
             .node(path)

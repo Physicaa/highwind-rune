@@ -199,6 +199,9 @@ impl Host {
         // Linux: so does one there (`linux::cpu_frame`).
         #[cfg(target_os = "linux")]
         if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) { return self.draw_cpu(resizing); }
+        // macOS: a window opened on the CPU renderer (no Metal device or `CpuFirst::Only`).
+        #[cfg(target_os = "macos")]
+        if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) { return self.draw_cpu(resizing); }
         let seq = self.frame_reports.next_seq();
         let _stage_scope = self.observability.scope_stages(seq);
         let mut frame = WindowFrame {
@@ -248,7 +251,7 @@ impl WindowFrame<'_> {
     fn reblend_surface(&mut self) -> bool {
         let (Some(l), Some((gpu, renderer))) = (self.host.win.as_mut(), self.host.gpu.as_mut()) else { return false };
         let Some(surface) = l.surface.as_ref() else { return false };
-        let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.host.app.rt_mut());
+        let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.host.app.rt_mut(), Some(&mut self.host.meter));
         l.damage.reset();
         #[cfg(target_os = "windows")]
         l.native.slot.reconfigured(ok);

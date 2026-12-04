@@ -545,11 +545,12 @@ pub(super) fn submit_and_present_window(
         );
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    if host.wayland
-        && host.frame_presented.wanted()
-        && let Some(wp) = l.native.wayland_present.as_mut()
-    {
-        *drawable = wp.request_feedback();
+    if host.wayland && (host.frame_presented.wanted() || host.app.rt().has_pending_after_presented()) {
+        if l.native.wayland_present.is_none() && !l.native.wayland_present_probed {
+            l.native.wayland_present_probed = true;
+            l.native.wayland_present = crate::platform::wayland::presentation::SurfacePresentation::for_window(&l.window);
+        }
+        if let Some(wp) = l.native.wayland_present.as_mut() { *drawable = wp.request_feedback(); }
     }
     #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     let _ = drawable;
@@ -583,30 +584,34 @@ pub(super) fn submit_and_present_window(
     #[cfg(target_os = "windows")]
     l.native.slot.presented();
     #[cfg(target_os = "windows")]
-    if host.frame_presented.wanted()
+    if (host.frame_presented.wanted() || host.app.rt().has_pending_after_presented())
         && !gpu.is_lost()
         && let Some(surface) = l.surface.as_ref()
     {
         let hz = super::draw::display_hz(l);
         *drawable = l.native.dxgi_present.record_present(surface, crate::time::now(), hz);
     }
+    let mut idle_wait = FrameIdleWait::default();
     // A swap chain made again on a handed-over window's visual takes over now (`cpu_frame`).
     #[cfg(target_os = "windows")]
-    if matches!(l.native.mode, handover::SurfaceMode::Rebinding { .. }) {
-        let polled = rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely());
-        if should_commit_rebind(&polled, gpu.is_lost())
-            && let handover::SurfaceMode::Rebinding { handover } = std::mem::take(&mut l.native.mode)
-        {
-            if let Err(error) = handover.commit() { eprintln!("rune: the window's new swap chain couldn't take over: {error}"); }
-            l.native.mode = handover::SurfaceMode::Handed { handover };
-        }
+    if matches!(l.native.mode, handover::SurfaceMode::Rebinding { .. })
+        && idle_wait.wait_live(
+            || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+            || gpu.is_lost(),
+        )
+        && let handover::SurfaceMode::Rebinding { handover } = std::mem::take(&mut l.native.mode)
+    {
+        if let Err(error) = handover.commit() { eprintln!("rune: the window's new swap chain couldn't take over: {error}"); }
+        l.native.mode = handover::SurfaceMode::Handed { handover };
     }
     // Synchronized drag resize exit (`RUNE_RESIZE_SYNC=1`): once this normal flip-model frame
     // finishes on the GPU, re-attach DirectComposition and free drag resources.
     #[cfg(target_os = "windows")]
     let drag_exit_completed = if l.native.resize_sync.is_leaving() {
-        let polled = rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely());
-        Some(should_commit_rebind(&polled, gpu.is_lost()))
+        Some(idle_wait.wait_live(
+            || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+            || gpu.is_lost(),
+        ))
     } else {
         None
     };
@@ -619,8 +624,11 @@ pub(super) fn submit_and_present_window(
             gpu.queue.on_submitted_work_done(|| crate::marks::mark("frame.first.gpu_done"));
         }
     } else if !l.first_frame.ready()
-        && rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).is_ok()
-        && !gpu.is_lost() {
+        && idle_wait.wait_live(
+            || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+            || gpu.is_lost(),
+        )
+    {
         l.first_frame.gpu_done();
         crate::marks::mark("frame.first.gpu_done");
         #[cfg(target_os = "windows")]
@@ -635,10 +643,11 @@ pub(super) fn submit_and_present_window(
             (inner.width, inner.height),
             crate::window::surface::max_surface_dim(Some(gpu)),
         )
-    } && rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).is_ok()
-        && !gpu.is_lost()
-    {
-        l.native.cloak.lift(&l.window);
+    } && idle_wait.wait_live(
+        || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+        || gpu.is_lost(),
+    ) {
+        l.native.cloak.lift(&l.window, host.native_handle.is_concealed());
         crate::marks::mark("window.shown");
     }
     // The frame reached the screen only if the device stayed alive through submit, present, and
@@ -671,9 +680,26 @@ pub(super) fn submit_and_present_window(
     crate::time::now()
 }
 
+/// Per-frame memo of a synchronous `PollType::wait_indefinitely()` drain after submit/present so
+/// sequential post-present gates poll the device at most once in the same frame.
+#[derive(Default)]
+pub(super) struct FrameIdleWait {
+    polled_ok: Option<bool>,
+}
+
+impl FrameIdleWait {
+    pub(super) fn wait_live(
+        &mut self,
+        poll: impl FnOnce() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
+        is_lost: impl FnOnce() -> bool,
+    ) -> bool {
+        let ok = *self.polled_ok.get_or_insert_with(|| should_commit_rebind(&poll(), false));
+        ok && !is_lost()
+    }
+}
+
 /// Whether a rebinding DirectComposition swap chain's first frame finished on a live device and
 /// may be committed over the window's previous content.
-#[cfg(any(test, target_os = "windows"))]
 pub(super) fn should_commit_rebind(
     polled: &Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
     lost: bool,

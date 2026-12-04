@@ -14,7 +14,7 @@ use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push
 use crate::{OverlayOptions, SessionLockEvent};
 
 #[derive(Debug, PartialEq, Eq)]
-enum ServerEvent {
+pub(crate) enum ServerEvent {
     ManagerBound { manager_id: u32 },
     LockRequested { lock_id: u32 },
     LockDestroy { lock_id: u32 },
@@ -26,14 +26,14 @@ enum ServerEvent {
     SyncRequested { callback_id: u32 },
 }
 
-struct MockLockCompositor {
+pub(crate) struct MockLockCompositor {
     server_tx: UnixStream,
     rx: mpsc::Receiver<ServerEvent>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl MockLockCompositor {
-    fn spawn(advertise_manager: bool, outputs: Vec<u32>, auto_reply_sync: bool) -> std::io::Result<(Connection, RawDisplayHandle, WaylandDisplayHandle, Self)> {
+    pub(crate) fn spawn(advertise_manager: bool, outputs: Vec<u32>, auto_reply_sync: bool) -> std::io::Result<(Connection, RawDisplayHandle, WaylandDisplayHandle, Self)> {
         let (client, mut server) = UnixStream::pair()?;
         let server_tx = server.try_clone()?;
         let (tx, rx) = mpsc::channel();
@@ -174,7 +174,11 @@ impl MockLockCompositor {
         send_done(&mut self.server_tx, callback_id, 0)
     }
 
-    fn next_event(&self) -> ServerEvent {
+    fn disconnect(&mut self) -> std::io::Result<()> {
+        self.server_tx.shutdown(std::net::Shutdown::Both)
+    }
+
+    pub(crate) fn next_event(&self) -> ServerEvent {
         self.rx.recv_timeout(Duration::from_secs(2)).expect("expected wire event from client")
     }
 
@@ -182,7 +186,7 @@ impl MockLockCompositor {
         self.rx.recv_timeout(wait).ok()
     }
 
-    fn finish(mut self, conn: Connection) {
+    pub(crate) fn finish(mut self, conn: Connection) {
         drop(conn);
         drop(self.server_tx);
         if let Some(handle) = self.handle.take() {
@@ -448,6 +452,136 @@ fn wire_wait_for_unlock_sync_completes_roundtrip_on_exit() -> std::io::Result<()
     let outcomes = wire.wait_for_unlock_sync(Duration::from_secs(2));
     answerer.join().unwrap();
     assert_eq!(outcomes, vec![WireOutcome::Active(SessionLockEvent::Unlocked)]);
+    assert!(!wire.is_unlocking());
+
+    drop(wire);
+    comp.finish(conn);
+    Ok(())
+}
+
+#[test]
+fn wire_connection_lost_while_locked_reports_connection_lost_and_sends_nothing() -> std::io::Result<()> {
+    let (conn, raw, wl_handle, mut comp) = MockLockCompositor::spawn(true, vec![10], true)?;
+    let mut wire = SessionLockWire::new(wl_handle).expect("wire connects");
+    assert!(wire.request_lock().is_empty());
+    let _ = comp.next_event(); // ManagerBound
+    let lock_id = match comp.next_event() {
+        ServerEvent::LockRequested { lock_id } => lock_id,
+        other => panic!("expected LockRequested, got {other:?}"),
+    };
+    let options = OverlayOptions::default();
+    let mut surface = LayerSurface::new_session_lock(raw, "lock-drop-conn", true, &options, 10)
+        .expect("lock surface");
+    let lock_surface_id = match comp.next_event() {
+        ServerEvent::GetLockSurface { lock_surface_id, .. } => lock_surface_id,
+        other => panic!("expected GetLockSurface, got {other:?}"),
+    };
+    comp.send_configure(lock_surface_id, 1, 1920, 1080)?;
+    comp.send_locked(lock_id)?;
+    host_read_once(&conn);
+    let _ = surface.dispatch();
+    assert_eq!(comp.next_event(), ServerEvent::LockSurfaceAckConfigure { lock_surface_id, serial: 1 });
+    assert_eq!(wire.dispatch(), vec![WireOutcome::Active(SessionLockEvent::Locked)]);
+    assert!(surface.can_present());
+
+    // Close the compositor's end while Locked: must report ConnectionLost (not Finished),
+    // stop presenting immediately, and send no unlock or destroy request.
+    comp.disconnect()?;
+    host_read_once(&conn);
+    assert_eq!(wire.dispatch(), vec![WireOutcome::Active(SessionLockEvent::ConnectionLost)]);
+    assert!(!surface.can_present());
+    assert!(!wire.needs_wayland_wake());
+    assert!(!wire.is_supported());
+    assert!(wire.dispatch().is_empty(), "ConnectionLost must be emitted at most once");
+    assert_eq!(comp.try_next_event(Duration::from_millis(60)), None);
+
+    // Requesting a new lock on the dead connection reports ConnectionLost, not Unsupported.
+    assert_eq!(wire.request_lock(), vec![WireOutcome::Active(SessionLockEvent::ConnectionLost)]);
+
+    drop(surface);
+    drop(wire);
+    comp.finish(conn);
+    Ok(())
+}
+
+#[test]
+fn wire_connection_lost_while_locking_reports_connection_lost() -> std::io::Result<()> {
+    let (conn, _raw, wl_handle, mut comp) = MockLockCompositor::spawn(true, vec![10], true)?;
+    let mut wire = SessionLockWire::new(wl_handle).expect("wire connects");
+    assert!(wire.request_lock().is_empty());
+    let _ = comp.next_event(); // ManagerBound
+    assert!(matches!(comp.next_event(), ServerEvent::LockRequested { .. }));
+
+    // Disconnect before `locked` arrives.
+    comp.disconnect()?;
+    host_read_once(&conn);
+    assert_eq!(wire.dispatch(), vec![WireOutcome::Active(SessionLockEvent::ConnectionLost)]);
+    assert_eq!(comp.try_next_event(Duration::from_millis(60)), None);
+    assert_eq!(wire.request_lock(), vec![WireOutcome::Active(SessionLockEvent::ConnectionLost)]);
+
+    drop(wire);
+    comp.finish(conn);
+    Ok(())
+}
+
+#[test]
+fn wire_connection_lost_while_unlocking_before_sync_reports_connection_lost() -> std::io::Result<()> {
+    let (conn, _raw, wl_handle, mut comp) = MockLockCompositor::spawn(true, vec![10], false)?;
+    let mut wire = SessionLockWire::new(wl_handle).expect("wire connects");
+    assert!(wire.request_lock().is_empty());
+    let _ = comp.next_event(); // ManagerBound
+    let lock_id = match comp.next_event() {
+        ServerEvent::LockRequested { lock_id } => lock_id,
+        other => panic!("expected LockRequested, got {other:?}"),
+    };
+    comp.send_locked(lock_id)?;
+    host_read_once(&conn);
+    assert_eq!(wire.dispatch(), vec![WireOutcome::Active(SessionLockEvent::Locked)]);
+
+    assert!(wire.request_unlock().is_empty());
+    assert!(wire.is_unlocking());
+    assert_eq!(comp.next_event(), ServerEvent::LockUnlockAndDestroy { lock_id });
+    assert!(matches!(comp.next_event(), ServerEvent::SyncRequested { .. }));
+
+    // Close the compositor's end before answering the unlock sync roundtrip.
+    comp.disconnect()?;
+    host_read_once(&conn);
+    assert_eq!(wire.dispatch(), vec![WireOutcome::Active(SessionLockEvent::ConnectionLost)]);
+    assert!(!wire.is_unlocking());
+    assert!(!wire.needs_wayland_wake());
+    assert_eq!(wire.request_lock(), vec![WireOutcome::Active(SessionLockEvent::ConnectionLost)]);
+
+    drop(wire);
+    comp.finish(conn);
+    Ok(())
+}
+
+#[test]
+fn wire_wait_for_unlock_sync_reports_connection_lost_on_disconnect() -> std::io::Result<()> {
+    let (conn, _raw, wl_handle, mut comp) = MockLockCompositor::spawn(true, vec![10], false)?;
+    let mut wire = SessionLockWire::new(wl_handle).expect("wire connects");
+    assert!(wire.request_lock().is_empty());
+    let _ = comp.next_event(); // ManagerBound
+    let lock_id = match comp.next_event() {
+        ServerEvent::LockRequested { lock_id } => lock_id,
+        other => panic!("expected LockRequested, got {other:?}"),
+    };
+    comp.send_locked(lock_id)?;
+    host_read_once(&conn);
+    assert_eq!(wire.dispatch(), vec![WireOutcome::Active(SessionLockEvent::Locked)]);
+
+    assert!(wire.request_unlock().is_empty());
+    assert_eq!(comp.next_event(), ServerEvent::LockUnlockAndDestroy { lock_id });
+    assert!(matches!(comp.next_event(), ServerEvent::SyncRequested { .. }));
+
+    let tx_clone = comp.server_tx.try_clone()?;
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        tx_clone.shutdown(std::net::Shutdown::Both).ok();
+    });
+    let outcomes = wire.wait_for_unlock_sync(Duration::from_secs(2));
+    killer.join().unwrap();
+    assert_eq!(outcomes, vec![WireOutcome::Active(SessionLockEvent::ConnectionLost)]);
     assert!(!wire.is_unlocking());
 
     drop(wire);

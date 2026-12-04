@@ -143,6 +143,7 @@ pub(crate) mod watch_loop {
 
 pub(crate) mod activation;
 pub(crate) mod compose_cache;
+pub(crate) mod dnd;
 pub(crate) mod frame_callback;
 pub(crate) mod globals_pool;
 pub(crate) mod idle_inhibit;
@@ -157,6 +158,7 @@ pub(crate) mod pointer;
 pub(crate) mod readiness;
 pub(crate) mod repeat;
 pub(crate) mod scale;
+pub(crate) mod shortcuts_inhibit;
 pub(crate) mod text_input;
 
 /// The `zwlr_layer_surface_v1.set_exclusive_zone` value for `placement` and `zone`:

@@ -41,7 +41,7 @@ pub(crate) trait Member {
     /// True after a non-`keep_running` window closed permanently.
     fn finished(&self) -> bool { false }
     fn enable_key_warnings(&mut self) {}
-    fn run_on_ready(&mut self) {}
+    fn run_on_ready(&mut self) -> bool { false }
     fn click_through(&self) -> bool;
     fn on_top(&self) -> bool;
     /// Corner radius in points.
@@ -242,6 +242,7 @@ pub(super) struct WindowInit {
     pub(super) titlebar: Option<crate::Titlebar>,
     pub(super) fit_height: bool,
     pub(super) centered: bool,
+    pub(super) color_scheme: crate::ColorScheme,
     pub(super) resize_anchor: crate::ResizeAnchor,
     pub(super) aspect_ratio: Option<(f32, f32)>,
     pub(super) keep_awake: bool,
@@ -305,6 +306,7 @@ impl Window {
         let on_ready = app.on_ready.take().filter(|_| args.realtime);
         let on_frame_encoded = app.on_frame_encoded.take();
         let keep_awake = app.keep_awake;
+        let color_scheme = app.color_scheme;
         let (open, keep_running, fit_height, centered, resize_anchor, aspect_ratio, on_close_request, on_quit_request, on_close, on_reopen, on_power) = (
             app.open, app.keep_running, app.fit_content_height, app.placement.centered, app.resize_anchor, app.aspect_ratio, app.on_close_request, app.on_quit_request, app.on_close, app.on_reopen, app.on_power,
         );
@@ -323,6 +325,7 @@ impl Window {
         let min_size = spec.min_size;
         let dark = own.theme.as_deref() != Some("light");
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, size, Env::new(dark, scale), Arc::new(|| {}), Some(runtime));
+        rt.core_mut().set_window_key(Some(&key));
         if let Some(attach) = attach_playground {
             attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false);
         }
@@ -345,6 +348,7 @@ impl Window {
             titlebar,
             fit_height,
             centered,
+            color_scheme,
             resize_anchor,
             aspect_ratio,
             keep_awake,
@@ -364,7 +368,7 @@ impl Window {
     pub(super) fn from_app(mut app: Box<dyn DesktopApp>, init: WindowInit) -> Self {
         let WindowInit {
             key, shared_core, shortcuts_core, shortcuts, menus, handle, options, native,
-            chrome, titlebar, fit_height, centered, resize_anchor, aspect_ratio, keep_awake, min_size, initial_gpu, on_ready, on_frame_encoded, fps, scroll_bars,
+            chrome, titlebar, fit_height, centered, color_scheme, resize_anchor, aspect_ratio, keep_awake, min_size, initial_gpu, on_ready, on_frame_encoded, fps, scroll_bars,
             key_warnings, open, keep_running, main, size,
         } = init;
         let has_comp = app.has_compositor();
@@ -374,6 +378,7 @@ impl Window {
             rt.headless_chrome(chrome, titlebar, options.borderless);
             rt.transparent = options.transparent;
             rt.host.set_fit_height(fit_height);
+            rt.host.set_color_scheme(color_scheme);
             rt.host.set_resize_anchor(resize_anchor);
             rt.host.keep_awake = keep_awake;
             if let Some(h) = &handle { h.seed_keep_awake(keep_awake); }

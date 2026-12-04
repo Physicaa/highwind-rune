@@ -1,16 +1,18 @@
-//! Pure lifecycle, surface, `CADisplayLink` pacing, inset, dark-mode, and touch state machine
-//! for the iOS native host (`RuneView`).
+//! Pure lifecycle, surface, `CADisplayLink` pacing, inset, appearance, accessibility, tint,
+//! memory-warning, scroll-to-top, and touch state machine for the iOS native host (`RuneView`).
 //!
 //! Every mode is encoded explicitly in [`State`], [`Surface`], and [`LinkState`]; [`step`]
 //! returns declarative [`Effect`]s instead of touching UIKit, QuartzCore, or Metal directly.
 //! Compiled on every test target so background Metal safety, zero-CPU idle rest, timed wakes,
-//! rotation/resize, safe-area insets, appearance changes, and touch cancellation are verified
-//! without a Mac or simulator.
+//! rotation/resize, safe-area insets, appearance/tint/accessibility changes, memory warnings,
+//! status-bar scroll-to-top, and touch cancellation are verified without a Mac or simulator.
 
-use crate::TouchPhase;
-use crate::machine::{Attempt, Effects};
+use crate::machine::{Attempt, Effects, Seq};
+use crate::{KeyModifierState, Mods, SystemAccent, TouchPhase};
 
 use super::insets;
+use super::keys::{self, HeldKeys, MappedKey, RawUiKey, RepeatEffect, RepeatEvent, RepeatState};
+use super::lifecycle;
 use super::touch::{self, TouchTracker};
 
 /// Attachment state of `RuneView`'s `CAMetalLayer` surface.
@@ -43,16 +45,27 @@ pub(crate) struct State {
     pub(crate) surface: Surface,
     pub(crate) window_attached: bool,
     pub(crate) foreground: bool,
+    pub(crate) active: bool,
+    pub(crate) visible: bool,
     pub(crate) link: LinkState,
     pub(crate) pending_wake: bool,
     pub(crate) wake_timer: Option<Attempt>,
-    next_attempt: u32,
+    wake_seq: Seq,
     pub(crate) dark: bool,
+    pub(crate) accent: SystemAccent,
+    pub(crate) reduced_motion: bool,
+    pub(crate) text_scale: f32,
     /// Hardware safe-area insets `[top, right, bottom, left]` in logical points.
     pub(crate) safe_area: [f32; 4],
     /// Software keyboard bottom overlap in logical points, separate from `safe_area`.
     pub(crate) keyboard_inset: f32,
     pub(crate) touches: TouchTracker,
+    pub(crate) key_repeat: RepeatState,
+    repeat_seq: Seq,
+    pub(crate) held_keys: HeldKeys,
+    pub(crate) last_mods: Mods,
+    pub(crate) last_mod_state: KeyModifierState,
+    pub(crate) terminated: bool,
     pub(crate) destroyed: bool,
 }
 
@@ -62,14 +75,25 @@ impl Default for State {
             surface: Surface::Detached,
             window_attached: false,
             foreground: true,
+            active: true,
+            visible: false,
             link: LinkState::Stopped,
             pending_wake: false,
             wake_timer: None,
-            next_attempt: 1,
+            wake_seq: Seq::default(),
             dark: true,
+            accent: SystemAccent::DEFAULT,
+            reduced_motion: false,
+            text_scale: lifecycle::DEFAULT_TEXT_SCALE,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
             touches: TouchTracker::default(),
+            key_repeat: RepeatState::default(),
+            repeat_seq: Seq::default(),
+            held_keys: HeldKeys::default(),
+            last_mods: Mods::default(),
+            last_mod_state: KeyModifierState::default(),
+            terminated: false,
             destroyed: false,
         }
     }
@@ -83,17 +107,11 @@ impl State {
             && self.window_attached
             && matches!(self.surface, Surface::Attached { .. })
     }
-
-    fn alloc_attempt(&mut self) -> Attempt {
-        let id = self.next_attempt;
-        self.next_attempt = self.next_attempt.wrapping_add(1).max(1);
-        Attempt(id)
-    }
 }
 
 /// Input events delivered by `RuneView`, `CADisplayLink`, `NSNotificationCenter`, timers,
 /// background wakers, and Swift/ObjC host hooks.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Event {
     /// `didMoveToWindow` saw a non-nil `UIWindow`.
     WindowAttached {
@@ -104,12 +122,19 @@ pub(crate) enum Event {
     },
     /// `didMoveToWindow` saw `nil` (view left its window hierarchy).
     WindowDetached,
-    /// `UIApplicationWillEnterForegroundNotification` or `UIApplicationDidBecomeActiveNotification`
-    /// (or explicit host resume).
+    /// `UIApplicationWillResignActiveNotification`.
+    ResignActive,
+    /// `UIApplicationDidBecomeActiveNotification`.
+    BecomeActive,
+    /// `UIApplicationWillEnterForegroundNotification` (or explicit host resume).
     Foregrounded,
     /// `UIApplicationDidEnterBackgroundNotification` (or explicit host pause).
     /// Metal forbids acquiring drawables in the background.
     Backgrounded,
+    /// `UIApplicationDidReceiveMemoryWarningNotification` (or `didReceiveMemoryWarning`).
+    MemoryWarning,
+    /// `UIApplicationWillTerminateNotification`.
+    WillTerminate,
     /// `layoutSubviews` reported bounds and scale in points.
     LayoutChanged {
         viewport: (f32, f32),
@@ -121,8 +146,16 @@ pub(crate) enum Event {
     KeyboardInsetChanged(f32),
     /// `traitCollectionDidChange:` reported a resolved light/dark style.
     TraitDarkChanged(bool),
-    /// `CADisplayLink` vsync callback fired on the main thread.
-    DisplayLinkTick,
+    /// `tintColorDidChange` or `traitCollectionDidChange:` resolved light/dark UIKit tint color.
+    TintChanged(SystemAccent),
+    /// `UIAccessibilityReduceMotionStatusDidChangeNotification` (or launch/foreground sync).
+    ReduceMotionChanged(bool),
+    /// `UIContentSizeCategoryDidChangeNotification` or `traitCollectionDidChange:` Dynamic Type.
+    TextScaleChanged(f32),
+    /// User tapped the iOS status bar (`scrollViewShouldScrollToTop:`).
+    ScrollToTop,
+    /// `CADisplayLink` vsync callback (or fallback timer tick when `None`) fired on the main thread.
+    DisplayLinkTick { target_timestamp: Option<f64> },
     /// Outcome of [`Effect::DrawFrame`].
     FrameDone {
         animating: bool,
@@ -140,12 +173,20 @@ pub(crate) enum Event {
         y: f32,
         time_secs: f64,
     },
+    /// Hardware keyboard press began (`pressesBegan:withEvent:`).
+    KeyDown(RawUiKey),
+    /// Hardware keyboard press changed (`pressesChanged:withEvent:`).
+    KeyChanged(RawUiKey),
+    /// Hardware keyboard press ended or cancelled (`pressesEnded/Cancelled:withEvent:`).
+    KeyUp(RawUiKey),
+    /// One-shot hardware key-repeat timer scheduled by [`Effect::ScheduleKeyRepeat`] fired.
+    KeyRepeatTimer(Attempt),
     /// View is being torn down (`dealloc` or `rune_ios_view_destroy`).
     Destroy,
 }
 
 /// Declarative side effects the UIKit host executes in response to [`step`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Effect {
     AttachSurface {
         viewport: (f32, f32),
@@ -157,8 +198,19 @@ pub(crate) enum Effect {
     },
     DetachSurface,
     SetDark(bool),
+    SetAccent(SystemAccent),
+    SetReduceMotion(bool),
+    SetTextScale(f32),
     SetSafeArea([f32; 4]),
     SetKeyboardInset(f32),
+    SetVisible(bool),
+    SetActive(bool),
+    TrimMemory {
+        all: bool,
+        memory_warning: bool,
+    },
+    ScrollToTop,
+    WillTerminate,
     Touch {
         id: u64,
         phase: TouchPhase,
@@ -172,7 +224,21 @@ pub(crate) enum Effect {
         attempt: Attempt,
         secs: f64,
     },
-    DrawFrame,
+    Key {
+        key: MappedKey,
+        pressed: bool,
+        repeat: bool,
+    },
+    ModifiersChanged {
+        mods: Mods,
+        modifier_state: KeyModifierState,
+    },
+    ScheduleKeyRepeat {
+        attempt: Attempt,
+        secs: f64,
+    },
+    KeysLost,
+    DrawFrame { target_timestamp: Option<f64> },
     Shutdown,
 }
 
@@ -208,6 +274,17 @@ fn cancel_active_touches(state: &mut State, effects: &mut Effects<Effect>) {
     }
 }
 
+fn cancel_hardware_keys(state: &mut State, effects: &mut Effects<Effect>) {
+    let _ = keys::step_repeat(&mut state.repeat_seq, &mut state.key_repeat, RepeatEvent::Cancel);
+    let had_keys = state.held_keys.clear_any();
+    let had_mods = state.last_mods != Mods::default() || !state.last_mod_state.is_empty();
+    state.last_mods = Mods::default();
+    state.last_mod_state = KeyModifierState::default();
+    if had_keys || had_mods {
+        effects.push(Effect::KeysLost);
+    }
+}
+
 fn attach_surface(
     state: &mut State,
     viewport: (f32, f32),
@@ -217,8 +294,16 @@ fn attach_surface(
     state.surface = Surface::Attached { viewport, scale };
     effects.push(Effect::AttachSurface { viewport, scale });
     effects.push(Effect::SetDark(state.dark));
+    effects.push(Effect::SetAccent(state.accent));
+    effects.push(Effect::SetReduceMotion(state.reduced_motion));
+    effects.push(Effect::SetTextScale(state.text_scale));
     effects.push(Effect::SetSafeArea(state.safe_area));
     effects.push(Effect::SetKeyboardInset(state.keyboard_inset));
+    if state.foreground {
+        state.visible = true;
+        effects.push(Effect::SetVisible(true));
+        effects.push(Effect::SetActive(state.active));
+    }
     ensure_link_running(state, effects);
 }
 
@@ -253,7 +338,14 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                             effects.push(Effect::ResizeSurface { viewport: vp, scale });
                         }
                         effects.push(Effect::SetDark(state.dark));
+                        effects.push(Effect::SetAccent(state.accent));
+                        effects.push(Effect::SetReduceMotion(state.reduced_motion));
+                        effects.push(Effect::SetTextScale(state.text_scale));
                         effects.push(Effect::SetSafeArea(state.safe_area));
+                        if state.foreground && !state.visible {
+                            state.visible = true;
+                            effects.push(Effect::SetVisible(true));
+                        }
                         ensure_link_running(state, &mut effects);
                     }
                 }
@@ -264,31 +356,97 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         Event::WindowDetached => {
             state.window_attached = false;
             cancel_active_touches(state, &mut effects);
+            cancel_hardware_keys(state, &mut effects);
+            if state.link == LinkState::Running || state.wake_timer.is_some() {
+                state.pending_wake = true;
+            }
+            state.wake_timer = None;
+            ensure_link_stopped(state, &mut effects);
+            if state.visible {
+                state.visible = false;
+                effects.push(Effect::SetVisible(false));
+            }
+            if matches!(state.surface, Surface::Attached { .. }) {
+                state.surface = Surface::Detached;
+                effects.push(Effect::DetachSurface);
+            }
+        }
+        Event::ResignActive => {
+            if state.active {
+                state.active = false;
+                if matches!(state.surface, Surface::Attached { .. }) {
+                    effects.push(Effect::SetActive(false));
+                }
+            }
+        }
+        Event::BecomeActive => {
+            let was_foreground = state.foreground;
+            let was_active = state.active;
+            state.foreground = true;
+            state.active = true;
+            if matches!(state.surface, Surface::Attached { .. }) {
+                if !state.visible {
+                    state.visible = true;
+                    effects.push(Effect::SetVisible(true));
+                }
+                if !was_active {
+                    effects.push(Effect::SetActive(true));
+                }
+            }
+            if !was_foreground || state.pending_wake {
+                ensure_link_running(state, &mut effects);
+            }
+        }
+        Event::Foregrounded => {
+            let was_foreground = state.foreground;
+            state.foreground = true;
+            if matches!(state.surface, Surface::Attached { .. }) && !state.visible {
+                state.visible = true;
+                effects.push(Effect::SetVisible(true));
+            }
+            if !was_foreground || state.pending_wake {
+                ensure_link_running(state, &mut effects);
+            }
+        }
+        Event::Backgrounded => {
+            let was_foreground = state.foreground;
+            let was_active = state.active;
+            state.foreground = false;
+            state.active = false;
+            cancel_active_touches(state, &mut effects);
+            cancel_hardware_keys(state, &mut effects);
             if state.link == LinkState::Running || state.wake_timer.is_some() {
                 state.pending_wake = true;
             }
             state.wake_timer = None;
             ensure_link_stopped(state, &mut effects);
             if matches!(state.surface, Surface::Attached { .. }) {
-                state.surface = Surface::Detached;
-                effects.push(Effect::DetachSurface);
+                if was_active {
+                    effects.push(Effect::SetActive(false));
+                }
+                if state.visible {
+                    state.visible = false;
+                    effects.push(Effect::SetVisible(false));
+                }
+                if was_foreground {
+                    effects.push(Effect::TrimMemory {
+                        all: true,
+                        memory_warning: false,
+                    });
+                }
             }
         }
-        Event::Foregrounded => {
-            let was_foreground = state.foreground;
-            state.foreground = true;
-            if !was_foreground || state.pending_wake {
-                ensure_link_running(state, &mut effects);
-            }
+        Event::MemoryWarning => {
+            effects.push(Effect::TrimMemory {
+                all: true,
+                memory_warning: true,
+            });
         }
-        Event::Backgrounded => {
-            state.foreground = false;
-            cancel_active_touches(state, &mut effects);
-            if state.link == LinkState::Running || state.wake_timer.is_some() {
-                state.pending_wake = true;
+        Event::WillTerminate => {
+            if !state.terminated {
+                state.terminated = true;
+                effects.push(Effect::WillTerminate);
             }
-            state.wake_timer = None;
-            ensure_link_stopped(state, &mut effects);
         }
         Event::LayoutChanged { viewport, scale } => {
             let scale = insets::sanitize_scale(scale);
@@ -350,9 +508,42 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 }
             }
         }
-        Event::DisplayLinkTick => {
+        Event::TintChanged(accent) => {
+            if accent != state.accent {
+                state.accent = accent;
+                if matches!(state.surface, Surface::Attached { .. }) {
+                    effects.push(Effect::SetAccent(accent));
+                    ensure_link_running(state, &mut effects);
+                }
+            }
+        }
+        Event::ReduceMotionChanged(reduced) => {
+            if reduced != state.reduced_motion {
+                state.reduced_motion = reduced;
+                if matches!(state.surface, Surface::Attached { .. }) {
+                    effects.push(Effect::SetReduceMotion(reduced));
+                    ensure_link_running(state, &mut effects);
+                }
+            }
+        }
+        Event::TextScaleChanged(raw) => {
+            let next = lifecycle::sanitize_text_scale(raw);
+            if next.to_bits() != state.text_scale.to_bits() {
+                state.text_scale = next;
+                if matches!(state.surface, Surface::Attached { .. }) {
+                    effects.push(Effect::SetTextScale(next));
+                    ensure_link_running(state, &mut effects);
+                }
+            }
+        }
+        Event::ScrollToTop => {
             if state.can_draw() {
-                effects.push(Effect::DrawFrame);
+                effects.push(Effect::ScrollToTop);
+            }
+        }
+        Event::DisplayLinkTick { target_timestamp } => {
+            if state.can_draw() {
+                effects.push(Effect::DrawFrame { target_timestamp });
             } else {
                 ensure_link_stopped(state, &mut effects);
             }
@@ -374,7 +565,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                     ensure_link_running(state, &mut effects);
                 } else {
                     ensure_link_stopped(state, &mut effects);
-                    let attempt = state.alloc_attempt();
+                    let attempt = state.wake_seq.next();
                     state.wake_timer = Some(attempt);
                     effects.push(Effect::ScheduleWakeAfter { attempt, secs });
                 }
@@ -419,12 +610,123 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             });
             ensure_link_running(state, &mut effects);
         }
+        Event::KeyDown(raw) => {
+            if !state.can_draw() {
+                return effects;
+            }
+            let Some(mapped) = keys::map_ui_key(&raw, true) else {
+                return effects;
+            };
+            state.held_keys.press(raw.hid_usage, mapped.mods);
+            state.last_mods = mapped.mods;
+            state.last_mod_state = mapped.modifier_state;
+            let repeat_fx = keys::step_repeat(
+                &mut state.repeat_seq,
+                &mut state.key_repeat,
+                RepeatEvent::Press(mapped.clone()),
+            );
+            effects.push(Effect::Key {
+                key: mapped,
+                pressed: true,
+                repeat: false,
+            });
+            for rfx in repeat_fx {
+                if let RepeatEffect::Schedule { attempt, secs } = rfx {
+                    effects.push(Effect::ScheduleKeyRepeat { attempt, secs });
+                }
+            }
+            ensure_link_running(state, &mut effects);
+        }
+        Event::KeyChanged(raw) => {
+            if !state.can_draw() {
+                return effects;
+            }
+            let mods = keys::map_mods(raw.modifier_flags);
+            let modifier_state = keys::map_key_modifier_state(raw.modifier_flags);
+            if mods != state.last_mods || modifier_state != state.last_mod_state {
+                state.last_mods = mods;
+                state.last_mod_state = modifier_state;
+                state.held_keys.note_mods(mods);
+                let _ = keys::step_repeat(
+                    &mut state.repeat_seq,
+                    &mut state.key_repeat,
+                    RepeatEvent::ModifiersChanged(mods),
+                );
+                effects.push(Effect::ModifiersChanged {
+                    mods,
+                    modifier_state,
+                });
+                ensure_link_running(state, &mut effects);
+            }
+        }
+        Event::KeyUp(raw) => {
+            let Some(mapped) = keys::map_ui_key(&raw, false) else {
+                return effects;
+            };
+            state.held_keys.release(raw.hid_usage, mapped.mods);
+            state.last_mods = mapped.mods;
+            state.last_mod_state = mapped.modifier_state;
+            let _ = keys::step_repeat(
+                &mut state.repeat_seq,
+                &mut state.key_repeat,
+                RepeatEvent::Release(mapped.clone()),
+            );
+            if matches!(state.surface, Surface::Attached { .. }) {
+                effects.push(Effect::Key {
+                    key: mapped,
+                    pressed: false,
+                    repeat: false,
+                });
+                ensure_link_running(state, &mut effects);
+            }
+        }
+        Event::KeyRepeatTimer(attempt) => {
+            if !state.can_draw() {
+                let _ = keys::step_repeat(
+                    &mut state.repeat_seq,
+                    &mut state.key_repeat,
+                    RepeatEvent::Cancel,
+                );
+                return effects;
+            }
+            let repeat_fx = keys::step_repeat(
+                &mut state.repeat_seq,
+                &mut state.key_repeat,
+                RepeatEvent::Timer(attempt),
+            );
+            let mut emitted = false;
+            for rfx in repeat_fx {
+                match rfx {
+                    RepeatEffect::EmitRepeat(key) => {
+                        effects.push(Effect::Key {
+                            key,
+                            pressed: true,
+                            repeat: true,
+                        });
+                        emitted = true;
+                    }
+                    RepeatEffect::Schedule { attempt, secs } => {
+                        effects.push(Effect::ScheduleKeyRepeat { attempt, secs });
+                    }
+                }
+            }
+            if emitted {
+                ensure_link_running(state, &mut effects);
+            }
+        }
         Event::Destroy => {
+            if !state.terminated {
+                state.terminated = true;
+                effects.push(Effect::WillTerminate);
+            }
             state.destroyed = true;
             state.foreground = false;
+            state.active = false;
+            state.visible = false;
             state.window_attached = false;
             state.wake_timer = None;
             cancel_active_touches(state, &mut effects);
+            cancel_hardware_keys(state, &mut effects);
             ensure_link_stopped(state, &mut effects);
             if matches!(state.surface, Surface::Attached { .. }) {
                 state.surface = Surface::Detached;

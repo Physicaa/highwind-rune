@@ -3,6 +3,7 @@
 #[cfg(test)]
 use std::sync::Arc;
 
+use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_shm::WlShm;
@@ -12,6 +13,7 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1:
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
 use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
@@ -223,6 +225,29 @@ impl SharedGlobals {
         Some(manager.create_inhibitor(surface, &inner.queue.handle(), ()))
     }
 
+    /// True while `zwp_keyboard_shortcuts_inhibit_manager_v1` (version >= 1) is advertised in the
+    /// shared registry. Reads the registry without binding the manager.
+    pub(in crate::platform::layer_shell) fn has_shortcuts_inhibit_manager(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.drain_globals_queue(&mut inner);
+        inner.globals.as_ref().is_some_and(|globals| {
+            globals.contents().with_list(|list| {
+                list.iter()
+                    .any(|g| g.interface == "zwp_keyboard_shortcuts_inhibit_manager_v1" && g.version >= 1)
+            })
+        })
+    }
+
+    /// Returns the shared `zwp_keyboard_shortcuts_inhibit_manager_v1`, binding it at most once
+    /// while advertised.
+    pub(in crate::platform::layer_shell) fn shortcuts_inhibit_manager(
+        &self,
+    ) -> Option<ZwpKeyboardShortcutsInhibitManagerV1> {
+        self.bind_singleton("zwp_keyboard_shortcuts_inhibit_manager_v1", 1, |s| {
+            &mut s.shortcuts_inhibit_manager
+        })
+    }
+
     /// Returns the shared `zwp_text_input_manager_v3`, binding it at most once while advertised.
     pub(in crate::platform::layer_shell) fn text_input_manager(&self) -> Option<ZwpTextInputManagerV3> {
         self.bind_singleton("zwp_text_input_manager_v3", 1, |s| &mut s.text_input_manager)
@@ -231,6 +256,35 @@ impl SharedGlobals {
     /// Returns the shared `xdg_activation_v1`, binding it at most once while advertised.
     pub(in crate::platform::layer_shell) fn activation(&self) -> Option<XdgActivationV1> {
         self.bind_singleton("xdg_activation_v1", 1, |s| &mut s.activation)
+    }
+
+    /// Returns the shared `wl_data_device_manager` (up to v3), binding it at most once while
+    /// advertised.
+    pub(in crate::platform::layer_shell) fn data_device_manager(&self) -> Option<WlDataDeviceManager> {
+        self.bind_singleton("wl_data_device_manager", 3, |s| &mut s.data_device_manager)
+    }
+
+    /// Returns the shared `wl_shm` (up to v2), lazily binding it at most once while advertised
+    /// (never bound during surface creation so the outside catcher keeps its own fallback path).
+    pub(in crate::platform::layer_shell) fn shm(&self) -> Option<WlShm> {
+        self.bind_singleton("wl_shm", 2, |s| &mut s.shm)
+    }
+
+    /// True while `wp_viewporter` (version >= 1) is advertised in the shared registry. Reads the
+    /// registry without binding it.
+    pub(in crate::platform::layer_shell) fn has_viewporter(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.drain_globals_queue(&mut inner);
+        inner.globals.as_ref().is_some_and(|globals| {
+            globals.contents().with_list(|list| {
+                list.iter().any(|g| g.interface == "wp_viewporter" && g.version >= 1)
+            })
+        })
+    }
+
+    /// Returns the shared `wp_viewporter` (v1), lazily binding it at most once while advertised.
+    pub(in crate::platform::layer_shell) fn viewporter(&self) -> Option<WpViewporter> {
+        self.bind_singleton("wp_viewporter", 1, |s| &mut s.viewporter)
     }
 
     /// Returns the shared `wl_output` proxy for global name `id`, binding it at most once while
@@ -334,8 +388,14 @@ impl SharedGlobals {
         if let Some((_, p)) = &inner.state.shm && let Some(d) = p.object_data() {
             out.push(("wl_shm", Arc::downgrade(d)));
         }
+        if let Some((_, p)) = &inner.state.data_device_manager && let Some(d) = p.object_data() {
+            out.push(("wl_data_device_manager", Arc::downgrade(d)));
+        }
         if let Some((_, p)) = &inner.state.idle_inhibit_manager && let Some(d) = p.object_data() {
             out.push(("idle_inhibit_manager", Arc::downgrade(d)));
+        }
+        if let Some((_, p)) = &inner.state.shortcuts_inhibit_manager && let Some(d) = p.object_data() {
+            out.push(("shortcuts_inhibit_manager", Arc::downgrade(d)));
         }
         if let Some((_, p)) = &inner.state.text_input_manager && let Some(d) = p.object_data() {
             out.push(("text_input_manager", Arc::downgrade(d)));

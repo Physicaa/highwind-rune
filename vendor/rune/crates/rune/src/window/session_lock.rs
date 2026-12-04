@@ -42,6 +42,9 @@ impl SessionLockController {
                 && let RawDisplayHandle::Wayland(wayland) = display.as_raw()
             {
                 self.wire = SessionLockWire::new(wayland);
+                if self.wire.is_none() {
+                    let _ = session_lock_machine::step(&mut self.fallback_state, Event::ConnectionFailed);
+                }
             }
             let supported = self.wire.as_ref().is_some_and(SessionLockWire::is_supported);
             hub().set_supported(supported);
@@ -56,12 +59,16 @@ impl SessionLockController {
 
     /// Drains pending `lock_session` / `unlock_session` commands and dispatches Wayland events.
     pub(super) fn poll(&mut self, _event_loop: &ActiveEventLoop) {
+        self.poll_commands(hub().drain());
+    }
+
+    /// Dispatches Wayland events and processes `commands` in order.
+    pub(super) fn poll_commands(&mut self, commands: impl IntoIterator<Item = HubCommand>) {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(wire) = self.wire.as_mut() {
             let outcomes = wire.dispatch();
             self.deliver_wire_outcomes(outcomes, None);
         }
-        let commands = hub().drain();
         for command in commands {
             self.handle_command(command);
         }
@@ -87,12 +94,18 @@ impl SessionLockController {
                         self.active = Some((on_event, handle));
                         self.deliver_wire_outcomes(outcomes, None);
                     } else {
+                        let lost_connection = outcomes
+                            .iter()
+                            .any(|o| matches!(o, WireOutcome::Active(SessionLockEvent::ConnectionLost)));
                         self.deliver_wire_outcomes(outcomes, Some(&mut on_event));
+                        if lost_connection {
+                            on_event(SessionLockEvent::ConnectionLost);
+                        }
                     }
                     return;
                 }
-                // Non-Wayland (Windows, macOS, X11, Android) or dead Wayland display.
-                self.handle_unsupported_lock(on_event, handle);
+                // Non-Wayland (Windows, macOS, X11, Android) or Wayland display lost before connect.
+                self.handle_fallback_lock(on_event, handle);
             }
             HubCommand::Unlock { target } => {
                 if let Some(ref want) = target
@@ -112,13 +125,19 @@ impl SessionLockController {
         }
     }
 
-    fn handle_unsupported_lock(&mut self, mut on_event: OnSessionLockEvent, _handle: Arc<HandleState>) {
+    fn handle_fallback_lock(&mut self, mut on_event: OnSessionLockEvent, _handle: Arc<HandleState>) {
         for effect in session_lock_machine::step(
             &mut self.fallback_state,
             Event::RequestLock { lock_id: 1, supported: false },
         ) {
-            if effect == Effect::EmitUnsupported {
-                on_event(SessionLockEvent::Unsupported("session lock requires Wayland (ext_session_lock_v1)".into()));
+            match effect {
+                Effect::EmitUnsupported => {
+                    on_event(SessionLockEvent::Unsupported("session lock requires Wayland (ext_session_lock_v1)".into()));
+                }
+                Effect::EmitConnectionLost => {
+                    on_event(SessionLockEvent::ConnectionLost);
+                }
+                _ => {}
             }
         }
     }
@@ -141,13 +160,18 @@ impl SessionLockController {
                         event,
                         SessionLockEvent::Unlocked
                             | SessionLockEvent::Finished
+                            | SessionLockEvent::ConnectionLost
                             | SessionLockEvent::Unsupported(_)
                     );
+                    if matches!(event, SessionLockEvent::ConnectionLost) {
+                        hub().set_supported(false);
+                    }
                     if let Some((ref mut cb, ref handle)) = self.active {
                         match &event {
                             SessionLockEvent::Locked => handle.set_locked(true),
                             SessionLockEvent::Unlocked
                             | SessionLockEvent::Finished
+                            | SessionLockEvent::ConnectionLost
                             | SessionLockEvent::Unsupported(_) => handle.set_locked(false),
                         }
                         cb(event);

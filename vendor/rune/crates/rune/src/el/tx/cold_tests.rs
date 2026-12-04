@@ -25,6 +25,7 @@ fn hot_requests_and_reads_box_nothing() {
     tx.color_motion(Spring::new(0.3, 0.0));
     tx.follow_edge();
     tx.live_only();
+    tx.local_only();
     tx.wake_after(std::time::Duration::from_millis(5));
     tx.wake_at(1.0);
     tx.request_poll();
@@ -37,6 +38,8 @@ fn hot_requests_and_reads_box_nothing() {
     assert!(tx.reveals_asked().is_empty() && tx.growth_asked().is_empty() && tx.tail_rooms_asked().is_empty());
     assert_eq!(tx.activation_token(), None);
     assert!(tx.text_selection().is_none());
+    assert_eq!(tx.link_rect(), None);
+    assert!(tx.active_app_drag().is_none());
     assert_eq!(tx.take_cold(|cold| &mut cold.title), None);
     assert!(tx.take_cold(|cold| &mut cold.scroll_to).is_empty());
     assert_eq!(tx.take_cold(|cold| &mut cold.drop_op_set), None);
@@ -84,7 +87,8 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         assert!(tx.cold.is_some(), "{name} boxes");
         assert!(tx.frame_work(), "{name} is frame work");
     }
-    let others: [(&str, Ask); 9] = [
+    let others: [(&str, Ask); 11] = [
+        ("drag_repeat_after", |tx| tx.drag_repeat_after(std::time::Duration::from_millis(60))),
         ("grow_visible_tail", |tx| tx.grow_visible_tail("rows")),
         ("grow_visible_tail_from", |tx| tx.grow_visible_tail_from("rows", "row", "panel")),
         ("unclipped_flights", |tx| tx.unclipped_flights()),
@@ -92,6 +96,7 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         ("set_font_smoothing", |tx| tx.set_font_smoothing(crate::text::FontSmoothing::default())),
         ("set_wheel_glide", |tx| tx.set_wheel_glide(false)),
         ("set_wheel_curve", |tx| tx.set_wheel_curve(crate::WheelCurve::FastStart)),
+        ("set_trackpad_momentum", |tx| tx.set_trackpad_momentum(false)),
         ("set_drop_operation", |tx| tx.set_drop_operation(None)),
         ("set_drop_description", |tx| tx.set_drop_description(None)),
     ];

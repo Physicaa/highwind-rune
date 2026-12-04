@@ -28,13 +28,29 @@ struct SurfaceLog {
 type CommitLog = Arc<Mutex<Vec<Vec<u32>>>>;
 
 fn spawn_interactivity_compositor(
-    mut server: UnixStream,
+    server: UnixStream,
     shell_version: u32,
 ) -> (CommitLog, CommitLog, std::thread::JoinHandle<()>) {
+    let (first_commits, post_commits, _seat_id, handle) =
+        spawn_interactivity_compositor_with_seat(server, shell_version);
+    (first_commits, post_commits, handle)
+}
+
+fn spawn_interactivity_compositor_with_seat(
+    mut server: UnixStream,
+    shell_version: u32,
+) -> (
+    CommitLog,
+    CommitLog,
+    Arc<std::sync::atomic::AtomicU32>,
+    std::thread::JoinHandle<()>,
+) {
     let first_commits = Arc::new(Mutex::new(Vec::<Vec<u32>>::new()));
     let post_commits = Arc::new(Mutex::new(Vec::<Vec<u32>>::new()));
+    let seat_id = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let first_out = first_commits.clone();
     let post_out = post_commits.clone();
+    let seat_out = seat_id.clone();
 
     let handle = std::thread::spawn(move || {
         let mut registries = HashSet::<u32>::new();
@@ -84,6 +100,7 @@ fn spawn_interactivity_compositor(
                     if name == 2 {
                         shells.insert(new_id);
                     } else if name == 3 {
+                        seat_out.store(new_id, std::sync::atomic::Ordering::Release);
                         // Pointer (1) | Keyboard (2)
                         send_msg(&mut server, new_id, 0, &3u32.to_ne_bytes()).ok();
                     }
@@ -129,7 +146,49 @@ fn spawn_interactivity_compositor(
         }
     });
 
-    (first_commits, post_commits, handle)
+    (first_commits, post_commits, seat_id, handle)
+}
+
+fn drain_until_configured(host: &Connection, layer: &mut super::LayerSurface) {
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+
+    for _ in 0..100 {
+        if let Some(guard) = host.prepare_read() {
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `guard.connection_fd()` is the live socket fd owned by `host` for this poll.
+            #[allow(unsafe_code)]
+            let ret = unsafe { libc::poll(&mut pfd, 1, 10) };
+            if ret > 0 && (pfd.revents & libc::POLLIN != 0) {
+                guard.read().ok();
+            }
+        }
+        let _ = layer.dispatch();
+        if layer.is_configured() {
+            // Drain any trailing bytes queued from the initial handshake.
+            if let Some(guard) = host.prepare_read() {
+                let mut pfd = libc::pollfd {
+                    fd: guard.connection_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `guard.connection_fd()` is the live socket fd owned by `host` for this poll.
+                #[allow(unsafe_code)]
+                let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+                if ret > 0 && (pfd.revents & libc::POLLIN != 0) {
+                    guard.read().ok();
+                    let _ = layer.dispatch();
+                }
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(layer.is_configured(), "layer surface should receive initial configure");
 }
 
 fn test_placement() -> Placement {
@@ -374,14 +433,15 @@ fn stalled_exclusive_layer_releases_keys_and_blurs_on_resume_without_leave() -> 
 
     let mut released = false;
     for _ in 0..100 {
-        if layer.key_watchdog.as_ref().is_some_and(super::key_watchdog::KeyWatchdog::is_released_pending) {
+        if layer.key_watchdog.as_ref().is_some_and(super::key_watchdog::KeyWatchdog::is_released_pending)
+            && wakes.load(Ordering::Relaxed) >= 1
+        {
             released = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(released, "watchdog should release exclusive keys after stall timeout");
-    assert!(wakes.load(Ordering::Relaxed) >= 1, "watchdog should wake idle loop before releasing");
+    assert!(released, "watchdog should release exclusive keys and wake loop after stall timeout");
 
     // When the event loop resumes, dispatch() reconciles focus and emits blur once.
     let changes = layer.dispatch();
@@ -396,6 +456,166 @@ fn stalled_exclusive_layer_releases_keys_and_blurs_on_resume_without_leave() -> 
     server_thread.join().unwrap();
     assert_eq!(*first_commits.lock().unwrap(), vec![vec![1]]);
     assert_eq!(*post_commits.lock().unwrap(), vec![vec![0]]);
+    Ok(())
+}
+
+#[test]
+fn exclusive_layer_with_release_keys_on_stall_false_keeps_keys_without_watchdog() -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let (client, server) = UnixStream::pair()?;
+    let (first_commits, post_commits, server_thread) = spawn_interactivity_compositor(server, 4);
+    let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+    ));
+    let placement = test_placement();
+    let options = OverlayOptions {
+        keys: KeyPolicy::Exclusive,
+        release_keys_on_stall: false,
+        ..Default::default()
+    };
+
+    let mut layer = super::LayerSurface::new(display, "excl-no-wd", placement, false, &options, None, true)
+        .expect("exclusive layer surface");
+    for _ in 0..100 {
+        if !first_commits.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = wakes.clone();
+    layer.watch_exclusive_keys_with_stall(
+        Arc::new(move || { w.fetch_add(1, Ordering::Relaxed); }),
+        true,
+        Duration::from_millis(40),
+    );
+    assert!(layer.key_watchdog.is_none(), "opt-out overlay must never spawn a watchdog thread");
+    let _ = layer.request_keys();
+    assert!(layer.key_watchdog.is_none(), "request_keys must not spawn a watchdog when opted out");
+
+    // Stalled with unread configure on the socket for well past the stall interval.
+    std::thread::sleep(Duration::from_millis(160));
+    assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+    drop(layer);
+    drop(host);
+    server_thread.join().unwrap();
+    assert_eq!(*first_commits.lock().unwrap(), vec![vec![1]]);
+    assert_eq!(*post_commits.lock().unwrap(), vec![vec![1]]);
+    Ok(())
+}
+
+#[test]
+fn stalled_exclusive_layer_keeps_keys_while_secure_field_focused_then_releases() -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let (client, server) = UnixStream::pair()?;
+    let mut server_tx = server.try_clone()?;
+    let (first_commits, post_commits, seat_id, server_thread) =
+        spawn_interactivity_compositor_with_seat(server, 4);
+    let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+    ));
+    let placement = test_placement();
+    let options = OverlayOptions { keys: KeyPolicy::Exclusive, ..Default::default() };
+
+    let mut layer = super::LayerSurface::new(display, "excl-secure", placement, false, &options, None, true)
+        .expect("exclusive layer surface");
+    drain_until_configured(&host, &mut layer);
+    layer.state.keyboard_focus = super::keyboard::FocusState::Focused;
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = wakes.clone();
+    layer.set_secure_focus(true);
+    layer.watch_exclusive_keys_with_stall(
+        Arc::new(move || { w.fetch_add(1, Ordering::Relaxed); }),
+        true,
+        Duration::from_millis(50),
+    );
+
+    // Send unread compositor event while the loop is stalled and a secure field holds focus.
+    let sid = seat_id.load(Ordering::Acquire);
+    assert_ne!(sid, 0, "seat must be bound");
+    let mut name_payload = Vec::new();
+    push_str(&mut name_payload, "seat0");
+    send_msg(&mut server_tx, sid, 1, &name_payload)?;
+
+    std::thread::sleep(Duration::from_millis(180));
+    assert!(
+        !layer.key_watchdog.as_ref().is_some_and(super::key_watchdog::KeyWatchdog::is_released_pending),
+        "watchdog must not release exclusive keys while a secure field has focus"
+    );
+    assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+    // Once focus leaves the secure field, the stalled loop releases keys as usual.
+    layer.set_secure_focus(false);
+    let mut released = false;
+    for _ in 0..100 {
+        if layer.key_watchdog.as_ref().is_some_and(super::key_watchdog::KeyWatchdog::is_released_pending)
+            && wakes.load(Ordering::Relaxed) >= 1
+        {
+            released = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(released, "watchdog should release exclusive keys and wake loop after leaving the secure field");
+
+    let changes = layer.dispatch();
+    assert!(changes.input.iter().any(|ev| matches!(ev, super::Input::Focus(false))));
+    assert!(!layer.has_keyboard_focus());
+
+    drop(layer);
+    drop(server_tx);
+    drop(host);
+    server_thread.join().unwrap();
+    assert_eq!(*first_commits.lock().unwrap(), vec![vec![1]]);
+    assert_eq!(*post_commits.lock().unwrap(), vec![vec![0]]);
+    Ok(())
+}
+
+#[test]
+fn idle_exclusive_layer_wakes_neither_watchdog_nor_loop() -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let (client, server) = UnixStream::pair()?;
+    let (first_commits, post_commits, server_thread) = spawn_interactivity_compositor(server, 4);
+    let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+    ));
+    let placement = test_placement();
+    let options = OverlayOptions { keys: KeyPolicy::Exclusive, ..Default::default() };
+
+    let mut layer = super::LayerSurface::new(display, "excl-idle", placement, false, &options, None, true)
+        .expect("exclusive layer surface");
+    drain_until_configured(&host, &mut layer);
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = wakes.clone();
+    layer.watch_exclusive_keys_with_stall(
+        Arc::new(move || { w.fetch_add(1, Ordering::Relaxed); }),
+        true,
+        Duration::from_millis(50),
+    );
+
+    std::thread::sleep(Duration::from_millis(180));
+    let wd = layer.key_watchdog.as_ref().expect("watchdog spawned");
+    assert_eq!(wd.poll_returns(), 0, "idle exclusive layer must not wake the watchdog");
+    assert_eq!(wakes.load(Ordering::Relaxed), 0, "idle exclusive layer must not wake the loop");
+    assert!(!wd.is_released_pending(), "idle exclusive layer must keep exclusive keys");
+
+    drop(layer);
+    drop(host);
+    server_thread.join().unwrap();
+    assert_eq!(*first_commits.lock().unwrap(), vec![vec![1]]);
+    assert_eq!(*post_commits.lock().unwrap(), vec![Vec::<u32>::new()]);
     Ok(())
 }
 
@@ -468,6 +688,10 @@ fn xkb_virtual_modifiers_distinguish_super_hyper_and_meta_in_layer_shell() {
         assert!(mods.logo, "Super on Mod4 must set Mods::logo");
         assert!(!ext.hyper() && !ext.xkb_meta());
 
+        st.update_mask(MOD1, 0, 0, 0, 0, 0);
+        let mods = super::key_mods(&st, masks);
+        assert!(mods.alt && !mods.logo, "Alt on Mod1 must set Mods::alt on every libxkbcommon");
+
         st.update_mask(MOD3 | MOD4, 0, 0, 0, 0, 0);
         assert!(super::key_mods(&st, masks).logo);
         assert!(super::key_modifier_state(&st, masks).hyper());
@@ -508,6 +732,110 @@ fn xkb_virtual_modifiers_distinguish_super_hyper_and_meta_in_layer_shell() {
         st.update_mask(MOD1, 0, 0, 0, 0, 0);
         assert!(super::key_mods(&st, masks).alt);
         assert!(!super::key_modifier_state(&st, masks).xkb_meta());
+    }
+
+    // 4. LevelThree (AltGraph) on Mod5 and ScrollLock on Mod3 work via forward probing, even on
+    //    libxkbcommon < 1.8 where mod_name_is_active("LevelThree"/"ScrollLock") always returns 0.
+    {
+        const MOD5: u32 = 1 << 7;
+        let map_str = r#"xkb_keymap {
+            xkb_keycodes "test" {
+                minimum = 8;
+                maximum = 255;
+                <LALT> = 64;
+                <RALT> = 108;
+                <SCLK> = 78;
+                <LWIN> = 133;
+                <AD01> = 24;
+            };
+            xkb_types "test" {
+                virtual_modifiers Alt, Super, LevelThree, ScrollLock;
+                type "ONE_LEVEL" {
+                    modifiers = none;
+                    level_name[Level1] = "Any";
+                };
+            };
+            xkb_compat "test" {
+                virtual_modifiers Alt, Super, LevelThree, ScrollLock;
+                interpret Alt_L+AnyOf(all) { virtualModifier = Alt; action = SetMods(modifiers=modMapMods); };
+                interpret Super_L+AnyOf(all) { virtualModifier = Super; action = SetMods(modifiers=modMapMods); };
+                interpret ISO_Level3_Shift+AnyOf(all) { virtualModifier = LevelThree; action = SetMods(modifiers=modMapMods); };
+                interpret Scroll_Lock+AnyOf(all) { virtualModifier = ScrollLock; action = LockMods(modifiers=modMapMods); };
+            };
+            xkb_symbols "test" {
+                key <AD01> { [ q ] };
+                key <LALT> { [ Alt_L ] };
+                key <LWIN> { [ Super_L ] };
+                key <RALT> { [ ISO_Level3_Shift ] };
+                key <SCLK> { [ Scroll_Lock ] };
+                modifier_map Mod1 { <LALT> };
+                modifier_map Mod3 { <SCLK> };
+                modifier_map Mod4 { <LWIN> };
+                modifier_map Mod5 { <RALT> };
+            };
+        };"#;
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_string(
+            &ctx,
+            map_str.to_owned(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::COMPILE_NO_FLAGS,
+        )
+        .expect("valid xkb keymap with LevelThree and ScrollLock");
+        let masks = crate::input::xkb_mods::resolve_keymap_masks(&keymap);
+        assert_eq!(masks.alt, MOD1);
+        assert_eq!(masks.super_mod, MOD4);
+        assert_eq!(masks.alt_graph, MOD5);
+        assert_eq!(masks.scroll_lock, MOD3);
+
+        let mut st = xkb::State::new(&keymap);
+        st.update_mask(MOD5, 0, 0, 0, 0, 0);
+        assert!(super::key_modifier_state(&st, masks).alt_graph());
+        assert!(!super::key_modifier_state(&st, masks).scroll_lock());
+
+        st.update_mask(0, 0, MOD3, 0, 0, 0);
+        assert!(super::key_modifier_state(&st, masks).scroll_lock());
+        assert!(!super::key_modifier_state(&st, masks).alt_graph());
+    }
+
+    // 5. Minimal keymap without any virtual modifier declarations falls back to Mod1/Mod4/Mod5.
+    {
+        const MOD5: u32 = 1 << 7;
+        let map_str = r#"xkb_keymap {
+            xkb_keycodes "test" {
+                minimum = 8;
+                maximum = 255;
+                <LALT> = 64;
+                <LWIN> = 133;
+                <AD01> = 24;
+            };
+            xkb_types "test" {
+                type "ONE_LEVEL" {
+                    modifiers = none;
+                    level_name[Level1] = "Any";
+                };
+            };
+            xkb_compat "test" {};
+            xkb_symbols "test" {
+                key <AD01> { [ q ] };
+                key <LALT> { [ Alt_L ] };
+                key <LWIN> { [ Super_L ] };
+                modifier_map Mod1 { <LALT> };
+                modifier_map Mod4 { <LWIN> };
+            };
+        };"#;
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_string(
+            &ctx,
+            map_str.to_owned(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::COMPILE_NO_FLAGS,
+        )
+        .expect("valid minimal xkb keymap without vmods");
+        let masks = crate::input::xkb_mods::resolve_keymap_masks(&keymap);
+        assert_eq!(masks.alt, MOD1);
+        assert_eq!(masks.super_mod, MOD4);
+        assert_eq!(masks.alt_graph, MOD5);
     }
 }
 

@@ -6,9 +6,9 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::c_void;
+use std::ffi::{CStr, c_char, c_void};
 
-use super::view;
+use super::{links, view};
 
 /// Wakes a live `RuneView` from any thread (for example when Swift delivers asynchronous state).
 ///
@@ -52,6 +52,29 @@ pub unsafe extern "C" fn rune_ios_view_set_keyboard_inset(view_ptr: *mut c_void,
     unsafe { view::dispatch_keyboard_inset(view_ptr, points) };
 }
 
+/// Forwards an OS memory warning (`didReceiveMemoryWarning`) to a `RuneView`, trimming image
+/// atlases, text/layout caches, and GPU scratch buffers and invoking app `on_rest` /
+/// `on_memory_warning` hooks. Must be called on the main thread.
+///
+/// # Safety
+/// `view` must be null or a live `RuneView *` on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_ios_view_memory_warning(view_ptr: *mut c_void) {
+    // SAFETY: caller upholds the main-thread pointer contract.
+    unsafe { view::dispatch_memory_warning(view_ptr) };
+}
+
+/// Triggers a status-bar-style scroll-to-top on the focused or primary vertical scrollable list in
+/// `view`. Must be called on the main thread.
+///
+/// # Safety
+/// `view` must be null or a live `RuneView *` on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_ios_view_scroll_to_top(view_ptr: *mut c_void) {
+    // SAFETY: caller upholds the main-thread pointer contract.
+    unsafe { view::dispatch_scroll_to_top(view_ptr) };
+}
+
 /// Tears down a `RuneView`'s display link and Metal surface and releases the owned +1 reference
 /// returned by [`crate::ios::view`] / [`crate::ios::view_app`]. Must be called on the main thread.
 ///
@@ -61,4 +84,25 @@ pub unsafe extern "C" fn rune_ios_view_set_keyboard_inset(view_ptr: *mut c_void,
 pub unsafe extern "C" fn rune_ios_view_destroy(view_ptr: *mut c_void) {
     // SAFETY: caller transfers ownership of the retained `RuneView *` on the main thread.
     unsafe { view::destroy_view(view_ptr) };
+}
+
+/// Forwards an incoming UTF-8 URL (from `UIApplicationDelegate`, `UISceneDelegate`, or SwiftUI
+/// `.onOpenURL`) into Rune's `App::on_open_url` hook.
+///
+/// Returns `true` if the URL was valid and either delivered to a listening app or buffered before
+/// startup settled.
+///
+/// # Safety
+/// `url_utf8` must be null or point to a valid NUL-terminated UTF-8 C string for the duration of
+/// this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_ios_open_url(url_utf8: *const c_char) -> bool {
+    if url_utf8.is_null() {
+        return false;
+    }
+    // SAFETY: caller guarantees `url_utf8` is a valid NUL-terminated C string for this call.
+    let Ok(url) = (unsafe { CStr::from_ptr(url_utf8) }).to_str() else {
+        return false;
+    };
+    links::handle_open_url(url)
 }

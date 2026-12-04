@@ -6,12 +6,12 @@ use std::time::Duration;
 /// A file drag from another app over the window. winit reports one event per file; the host
 /// gathers them and hands the runtime one drag and one drop (`Host::flush_files`).
 #[derive(Default)]
-pub(super) struct FileDrop {
+pub(crate) struct FileDrop {
     /// What winit reported since the last pass, in order.
-    pub(super) steps: Vec<FileStep>,
+    pub(crate) steps: Vec<FileStep>,
     /// Samples the pointer while the drag is over the window, and where it last was.
-    pub(super) pointer: Option<crate::input::drop_pointer::DropPointer>,
-    pub(super) at: Option<(f32, f32)>,
+    pub(crate) pointer: Option<crate::input::drop_pointer::DropPointer>,
+    pub(crate) at: Option<(f32, f32)>,
 }
 
 /// One step of a file drag over a window. Native drop targets (AppKit, Win32 OLE, Wayland
@@ -20,23 +20,25 @@ pub(super) struct FileDrop {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum FileStep {
     Enter(Vec<PathBuf>, Option<(f32, f32)>),
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     EnterWith {
         paths: Vec<PathBuf>,
         at: (f32, f32),
         mods: crate::Mods,
         allowed: crate::DragOperations,
+        operation: Option<crate::DragOperation>,
     },
-    #[cfg_attr(not(any(test, target_os = "macos", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     Move((f32, f32)),
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     MoveWith {
         at: (f32, f32),
         mods: crate::Mods,
         allowed: crate::DragOperations,
+        operation: Option<crate::DragOperation>,
     },
     Drop(Vec<PathBuf>, Option<(f32, f32)>),
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     DropWith {
         paths: Vec<PathBuf>,
         at: (f32, f32),
@@ -50,7 +52,7 @@ pub(crate) enum FileStep {
 impl FileDrop {
     /// One file of a drag that entered (`drop` false) or dropped: the run of files it belongs
     /// to grows, or a new run starts.
-    pub(super) fn file(&mut self, path: PathBuf, drop: bool) {
+    pub(crate) fn file(&mut self, path: PathBuf, drop: bool) {
         match self.steps.last_mut() {
             Some(FileStep::Enter(files, None)) if !drop => files.push(path),
             Some(FileStep::Drop(files, None)) if drop => files.push(path),
@@ -62,7 +64,7 @@ impl FileDrop {
     /// drop handlers see `Tx::input_time()` and `last_input()` updates. Returns whether any step
     /// queued work for the next frame.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(in crate::window) fn dispatch_steps(
+    pub(crate) fn dispatch_steps(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
         steps: Vec<FileStep>,
@@ -82,12 +84,14 @@ impl FileDrop {
                     rt.drag_files(paths, at);
                     true
                 }
-                FileStep::EnterWith { paths, at, mods, allowed } => {
-                    rt.drag_files_with(paths, Some(view_at(at)), mods, allowed);
+                FileStep::EnterWith { paths, at, mods, allowed, operation } => {
+                    rt.drag_files_with_selected(paths, Some(view_at(at)), mods, allowed, operation);
                     true
                 }
                 FileStep::Move(p) => rt.drag_files_to(Some(view_at(p))),
-                FileStep::MoveWith { at, mods, allowed } => rt.drag_files_to_with(Some(view_at(at)), mods, allowed),
+                FileStep::MoveWith { at, mods, allowed, operation } => {
+                    rt.drag_files_to_with_selected(Some(view_at(at)), mods, allowed, operation)
+                }
                 FileStep::Drop(paths, Some(p)) => { rt.drop_files(paths, Some(view_at(p))); true }
                 FileStep::Drop(paths, None) => {
                     let at = drop_at(self).or_else(|| rt.pointer());
@@ -111,7 +115,7 @@ impl FileDrop {
 }
 
 /// How often a file drag's position is sampled while it's over the window.
-pub(super) const DROP_SAMPLE: Duration = Duration::from_millis(16);
+pub(crate) const DROP_SAMPLE: Duration = Duration::from_millis(16);
 
 #[cfg(test)]
 mod tests {

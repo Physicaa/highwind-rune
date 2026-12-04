@@ -55,8 +55,8 @@ pub(crate) struct TxCold {
     pub(crate) keep_on_screen: Vec<String>,
     /// `Tx::fly_text`: (source, destination).
     pub(crate) text_flights: Vec<(String, String)>,
-    /// `Tx::launch`: (source, destination).
-    pub(crate) launches: Vec<(String, String)>,
+    /// `Tx::launch` / `Tx::launch_gated`: (source, destination, optional landing gate).
+    pub(crate) launches: Vec<(String, String, Option<crate::Live<f32>>)>,
     /// `Tx::unclipped_flights`.
     pub(crate) unclipped_flights: bool,
     /// Virtual growth stacks whose visible tail may grow for this commit alone: (selector,
@@ -72,10 +72,20 @@ pub(crate) struct TxCold {
     pub(crate) wheel_glide: Option<bool>,
     /// `Tx::set_wheel_curve`.
     pub(crate) wheel_curve: Option<crate::WheelCurve>,
+    /// `Tx::set_trackpad_momentum`.
+    pub(crate) trackpad_momentum: Option<bool>,
     /// `Tx::set_drop_operation`: `Some(op)` overrides the hovered target's drop operation.
     pub(crate) drop_op_set: Option<Option<crate::DragOperation>>,
     /// `Tx::set_drop_description`: `Some(desc)` overrides the hovered target's drop description.
     pub(crate) drop_desc_set: Option<Option<crate::el::DropDescription>>,
+    /// `Tx::finish_drop`: pending `(FileDragId, Option<DragOperation>)` resolutions for `Ask` drops.
+    pub(crate) drop_finishes: Vec<(crate::FileDragId, Option<crate::DragOperation>)>,
+    /// `Tx::drag_repeat_after`.
+    pub(crate) drag_repeat_after: Option<std::time::Duration>,
+    /// `Tx::link_rect`.
+    pub(crate) link_rect: Option<[f32; 4]>,
+    /// Window-local pointer coordinates during an active in-app payload drag, for [`Tx::active_app_drag`](super::Tx::active_app_drag).
+    pub(crate) app_drag_pointer: Option<[f32; 2]>,
     pub(crate) shortcut_activation_token: Option<String>,
     pub(crate) copy: Option<crate::ClipboardWrite>,
     pub(crate) copy_image_callback: Option<CopyImageCallback>,
@@ -89,6 +99,7 @@ pub(crate) struct TxCold {
     pub(crate) clipboard_format_reads: Vec<(String, ClipboardFormatRead)>,
     pub(crate) primary_format_reads: Vec<(String, ClipboardFormatRead)>,
     pub(crate) frame_captures: Vec<crate::frame::capture::CaptureRequest>,
+    pub(crate) after_presented: Vec<crate::frame::after_presented::AfterPresentedRequest>,
     pub(crate) pick_reads: Vec<PickRead>,
     /// `Tx::capture_subtree`: isolated subtree pixel captures to run after the next painted frame.
     pub(crate) subtree_captures: Vec<SubtreeCaptureRequest>,
@@ -224,6 +235,7 @@ impl TxCold {
         self.font_smoothing = one.font_smoothing.or(self.font_smoothing);
         self.wheel_glide = one.wheel_glide.or(self.wheel_glide);
         self.wheel_curve = one.wheel_curve.or(self.wheel_curve);
+        self.trackpad_momentum = one.trackpad_momentum.or(self.trackpad_momentum);
         for (stack, ink) in one.live_growth { self.grow_live(stack, ink); }
         self.tail_rooms.extend(one.tail_rooms);
         self.pick_reads.extend(one.pick_reads);
@@ -236,6 +248,7 @@ impl TxCold {
         self.clipboard_format_reads.extend(one.clipboard_format_reads);
         self.primary_format_reads.extend(one.primary_format_reads);
         self.frame_captures.extend(one.frame_captures);
+        self.after_presented.extend(one.after_presented);
         if let Some(one) = one.trace {
             let trace = self.trace.get_or_insert_with(Default::default);
             trace.events.extend(one.events);
@@ -308,6 +321,7 @@ impl TxCold {
             self.select = one.select;
             self.select_from_change = one.select_from_change;
         }
+        self.drop_finishes.extend(one.drop_finishes);
         self.shared_windows.extend(one.shared_windows);
     }
 }

@@ -7,11 +7,29 @@ use std::sync::Arc;
 
 use crate::app::{App, RuntimeConfig, Shared};
 use crate::compose::Compositor;
+use crate::el::Tx;
+use crate::file_dialog::DialogOutcome;
+use crate::open_url::incoming::Listeners;
 use crate::platform::embed::{EmbedFrame, LayerHost};
-use crate::runtime::Waker;
+#[cfg(feature = "accessibility")]
+use crate::runtime::RuntimeCore;
+use crate::popup_menu::Show as PopupShow;
+use crate::runtime::selection::touch_ui::{Handle, TouchSelectionSnapshot};
+use crate::runtime::{KeyboardEdit, KeyboardTarget, Waker};
+use crate::time::Instant;
 use crate::tooling::AppSpec;
 use crate::window::WindowHandle;
-use crate::{ColorScheme, Haptic, TouchPhase};
+#[cfg(feature = "accessibility")]
+use crate::{Key, KeyEvent};
+use crate::{ColorScheme, Haptic, KeyModifierState, Mods, PhysicalInput, SystemAccent, TouchPhase};
+
+use super::edit_actions::EditAction;
+use super::keys::MappedKey;
+use super::lifecycle;
+
+
+use super::picker::{self, IosPickRequest};
+use super::text::session::{self as text_session, SessionSnapshot};
 
 #[inline]
 fn effective_dark(scheme: ColorScheme, system_dark: bool) -> bool {
@@ -40,11 +58,44 @@ pub(super) trait IosApp {
     fn detach_layer(&mut self);
     fn resize(&mut self, viewport: (f32, f32), scale: f32);
     fn set_dark(&mut self, dark: bool);
+    fn set_accent(&mut self, accent: SystemAccent);
+    fn set_reduced_motion(&mut self, reduced: bool);
+    fn set_text_scale(&mut self, scale: f32);
     fn set_safe_area(&mut self, insets: [f32; 4]);
     fn set_keyboard_inset(&mut self, points: f32);
+    fn set_visible(&mut self, visible: bool);
+    fn set_active(&mut self, active: bool);
+    /// Releases caches and invokes `on_rest` (and `on_memory_warning` when `memory_warning` is
+    /// true). Returns `true` when the runtime is stale and should redraw once visible.
+    fn trim_memory(&mut self, all: bool, memory_warning: bool) -> bool;
+    /// Scrolls the focused or primary vertical scrollable container to the top.
+    fn scroll_to_top(&mut self) -> bool;
+    fn will_terminate(&mut self);
     fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64);
-    fn frame(&mut self) -> Option<EmbedFrame>;
+    fn key(&mut self, key: MappedKey, pressed: bool, repeat: bool);
+    fn modifiers_changed(&mut self, mods: Mods, modifier_state: KeyModifierState);
+    fn keys_lost(&mut self);
+    fn can_perform_edit_action(&mut self, action: EditAction) -> bool;
+    fn perform_edit_action(&mut self, action: EditAction) -> bool;
+    fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot>;
+    fn touch_handle_grab(&mut self, handle: Handle, x: f32, y: f32) -> bool;
+    fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool;
+    fn touch_handle_release(&mut self);
+    fn take_text_menu(&mut self) -> Option<PopupShow>;
+    fn open_selection_text_menu(&mut self) -> bool;
+    fn resolve_text_menu(&mut self, picked: Option<&str>);
+    fn sample_text_session(&mut self) -> Option<SessionSnapshot>;
+    fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit);
+    fn queue_keyboard_closed(&mut self, target: KeyboardTarget);
+    fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame>;
     fn take_haptics(&mut self) -> Vec<Haptic>;
+    #[cfg(feature = "accessibility")]
+    fn runtime_core_mut(&mut self) -> Option<(&mut RuntimeCore, &str)>;
+    #[cfg(feature = "accessibility")]
+    fn send_escape(&mut self) -> bool;
+    fn take_file_dialog(&mut self) -> Option<IosPickRequest>;
+    fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome);
+    fn cancel_file_dialogs(&mut self);
     fn shutdown(&mut self);
 }
 
@@ -63,26 +114,44 @@ pub(super) struct BoxedApp<S: 'static> {
     on_window: Option<crate::app::OnWindow>,
     on_window_released: Option<crate::app::OnWindow>,
     on_ready: Option<crate::app::OnWindow>,
+    on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
+    on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
+    on_close: Option<fn(&mut S, &mut Tx)>,
+    on_quit: Option<fn(&mut S, &mut Tx)>,
     handle: WindowHandle,
+    #[cfg(feature = "accessibility")]
+    root_name: String,
     announced: bool,
     ready_notified: bool,
+    terminated: bool,
     system_dark: bool,
+    accent: SystemAccent,
+    reduced_motion: bool,
+    text_scale: f32,
     safe_area: [f32; 4],
     keyboard_inset: f32,
+    incoming: Listeners,
 }
 
 impl<S: 'static> BoxedApp<S> {
     pub(super) fn new(mut app: App<S>) -> Box<dyn IosApp> {
+        let incoming = crate::open_url::incoming::listen(&app);
         let color_scheme = app.color_scheme;
         let compositor = app.compositor.take();
         let on_window = app.on_window.take();
         let on_window_released = app.on_window_released.take();
         let on_ready = app.on_ready.take();
+        let on_rest = app.on_rest;
+        let on_memory_warning = app.on_memory_warning;
+        let on_close = app.on_close;
+        let on_quit = app.on_quit;
         let (spec, state, shared, runtime_config) = app.into_parts(None);
+        #[cfg(feature = "accessibility")]
+        let root_name = spec.title.to_owned();
         Box::new(Self {
             pending: Some(PendingApp {
                 spec,
-                state,
+                state: *state,
                 runtime_config,
             }),
             host: None,
@@ -92,21 +161,37 @@ impl<S: 'static> BoxedApp<S> {
             on_window,
             on_window_released,
             on_ready,
+            on_rest,
+            on_memory_warning,
+            on_close,
+            on_quit,
             handle: WindowHandle::new("main"),
+            #[cfg(feature = "accessibility")]
+            root_name,
             announced: false,
             ready_notified: false,
+            terminated: false,
             system_dark: true,
+            accent: SystemAccent::DEFAULT,
+            reduced_motion: false,
+            text_scale: lifecycle::DEFAULT_TEXT_SCALE,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
+            incoming,
         })
     }
 
     fn apply_env(&mut self, scale: f32) {
         let dark = effective_dark(self.color_scheme, self.system_dark);
         self.handle.set_non_winit_scale(Some(f64::from(scale)));
+        crate::platform::accent::set_ios_accent(self.accent);
         if let Some(host) = &mut self.host {
             let rt = host.runtime_mut();
+            rt.core_mut().host.set_color_scheme(self.color_scheme);
             rt.set_system_dark(dark);
+            rt.set_system_accent(self.accent);
+            rt.set_system_reduced_motion(self.reduced_motion);
+            rt.set_system_text_scale(self.text_scale);
             rt.set_safe_area(self.safe_area);
             rt.set_keyboard_inset(self.keyboard_inset);
         }
@@ -181,12 +266,15 @@ impl<S: 'static> IosApp for BoxedApp<S> {
                 wake,
                 Some(pending.runtime_config),
             )
-        }?;
+        }?
+        .with_system_clipboard();
         if let Some(compositor) = self.compositor.take() {
             host = host.with_boxed_compositor(compositor);
         }
         {
             let rt = host.runtime_mut();
+            rt.set_window_key(Some(self.handle.key()));
+            picker::enable_host_file_dialogs(rt.core_mut());
             rt.set_live_visible(true);
             rt.window_focus(true);
         }
@@ -201,6 +289,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.shared.set_visible(false);
         self.handle.set_non_winit_scale(None);
         if let Some(host) = &mut self.host {
+            let _ = host.take_haptics();
             host.runtime_mut().window_focus(false);
             host.runtime_mut().set_live_visible(false);
             host.detach_surface();
@@ -222,6 +311,29 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         }
     }
 
+    fn set_accent(&mut self, accent: SystemAccent) {
+        self.accent = accent;
+        crate::platform::accent::set_ios_accent(accent);
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_system_accent(accent);
+        }
+    }
+
+    fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_system_reduced_motion(reduced);
+        }
+    }
+
+    fn set_text_scale(&mut self, scale: f32) {
+        let clean = lifecycle::sanitize_text_scale(scale);
+        self.text_scale = clean;
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_system_text_scale(clean);
+        }
+    }
+
     fn set_safe_area(&mut self, insets: [f32; 4]) {
         self.safe_area = insets;
         if let Some(host) = &mut self.host {
@@ -236,16 +348,204 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         }
     }
 
+    fn set_visible(&mut self, visible: bool) {
+        self.shared.set_visible(visible);
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_live_visible(visible);
+        }
+    }
+
+    fn set_active(&mut self, active: bool) {
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().window_focus(active);
+        }
+    }
+
+    fn trim_memory(&mut self, all: bool, memory_warning: bool) -> bool {
+        let Some(host) = &mut self.host else {
+            return false;
+        };
+        host.trim_memory(all);
+        if let Some(on_rest) = self.on_rest {
+            let _ = host.runtime_mut().update_if(|s, tx| on_rest(s, tx));
+        }
+        if memory_warning
+            && let Some(on_memory_warning) = self.on_memory_warning
+        {
+            let _ = host.runtime_mut().update_if(|s, tx| on_memory_warning(s, tx));
+        }
+        host.runtime().stale()
+    }
+
+    fn scroll_to_top(&mut self) -> bool {
+        self.host
+            .as_mut()
+            .is_some_and(|host| host.runtime_mut().scroll_to_top())
+    }
+
+    fn will_terminate(&mut self) {
+        if self.terminated {
+            return;
+        }
+        self.terminated = true;
+        if let Some(host) = &mut self.host {
+            if let Some(on_close) = self.on_close {
+                host.runtime_mut().update(|s, tx| on_close(s, tx));
+            }
+            if let Some(on_quit) = self.on_quit {
+                host.runtime_mut().update(|s, tx| on_quit(s, tx));
+            }
+        }
+    }
+
     fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64) {
         if let Some(host) = &mut self.host {
             host.runtime_mut().touch(id, phase, x, y, time_secs);
         }
     }
 
-    fn frame(&mut self) -> Option<EmbedFrame> {
+    fn key(&mut self, key: MappedKey, pressed: bool, repeat: bool) {
+        let Some(host) = &mut self.host else {
+            return;
+        };
+        let rt = host.runtime_mut();
+        rt.set_key_modifier_state(key.modifier_state);
+        let logical = (pressed || rt.wants_key_up())
+            .then_some(key.logical)
+            .flatten()
+            .filter(|ev| rt.media_keys() || !matches!(ev.key, crate::Key::Media(_)));
+        if let Some(physical) = key.physical {
+            let _ = rt.physical_then(
+                PhysicalInput::Key {
+                    key: physical,
+                    mods: key.mods,
+                    pressed,
+                    repeat,
+                    text: pressed.then_some(key.text).flatten(),
+                    consumed_mods: key.consumed_mods,
+                },
+                logical,
+                key.base,
+                None,
+            );
+        } else if let Some(ev) = logical {
+            if !pressed {
+                let _ = rt.key_up(ev);
+            } else if repeat {
+                rt.repeat_key(ev);
+            } else {
+                rt.key(ev);
+            }
+        }
+    }
+
+    fn modifiers_changed(&mut self, mods: Mods, modifier_state: KeyModifierState) {
+        let Some(host) = &mut self.host else {
+            return;
+        };
+        let rt = host.runtime_mut();
+        rt.set_key_modifier_state(modifier_state);
+        let _ = rt.physical_observation(PhysicalInput::Modifiers(mods));
+    }
+
+    fn keys_lost(&mut self) {
+        let Some(host) = &mut self.host else {
+            return;
+        };
+        let rt = host.runtime_mut();
+        rt.set_key_modifier_state(KeyModifierState::default());
+        rt.physical_input(PhysicalInput::FocusLost);
+    }
+
+    fn can_perform_edit_action(&mut self, action: EditAction) -> bool {
+        self.host
+            .as_mut()
+            .is_some_and(|h| h.runtime_mut().can_perform_edit_action(action))
+    }
+
+    fn perform_edit_action(&mut self, action: EditAction) -> bool {
+        let Some(host) = self.host.as_mut() else {
+            return false;
+        };
+        let handled = host.runtime_mut().perform_edit_action(action);
+        if handled {
+            host.flush_clipboard();
+        }
+        handled
+    }
+
+    fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> {
+        self.host
+            .as_ref()?
+            .runtime()
+            .core()
+            .touch_selection_snapshot()
+    }
+
+    fn touch_handle_grab(&mut self, handle: Handle, x: f32, y: f32) -> bool {
+        self.host
+            .as_mut()
+            .is_some_and(|h| h.runtime_mut().core_mut().touch_handle_grab(handle, x, y))
+    }
+
+    fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool {
+        let Some(host) = self.host.as_mut() else {
+            return false;
+        };
+        let (core, mut app) = host.runtime_mut().split_mut();
+        core.touch_handle_drag(&mut app, x, y)
+    }
+
+    fn touch_handle_release(&mut self) {
+        if let Some(host) = self.host.as_mut() {
+            host.runtime_mut().core_mut().touch_handle_release();
+        }
+    }
+
+    fn take_text_menu(&mut self) -> Option<PopupShow> {
+        self.host.as_mut()?.runtime_mut().core_mut().take_text_menu()
+    }
+
+    fn open_selection_text_menu(&mut self) -> bool {
+        let Some(host) = self.host.as_mut() else {
+            return false;
+        };
+        let (core, mut app) = host.runtime_mut().split_mut();
+        core.open_selection_text_menu(&mut app)
+    }
+
+    fn resolve_text_menu(&mut self, picked: Option<&str>) {
+        let Some(host) = self.host.as_mut() else {
+            return;
+        };
+        let _ = host.runtime_mut().resolve_popup(picked).ok();
+        host.flush_clipboard();
+    }
+
+    fn sample_text_session(&mut self) -> Option<SessionSnapshot> {
         let host = self.host.as_mut()?;
+        Some(text_session::sample_runtime(host.runtime_mut().core_mut()))
+    }
+
+    fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit) {
+        if let Some(host) = self.host.as_mut() {
+            host.runtime_mut()
+                .core_mut()
+                .queue_keyboard_edit(target, edit);
+        }
+    }
+
+    fn queue_keyboard_closed(&mut self, target: KeyboardTarget) {
+        if let Some(host) = self.host.as_mut() {
+            host.runtime_mut().core_mut().queue_keyboard_closed(target);
+        }
+    }
+
+    fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame> {
+        let host = self.host.as_mut()?;
+        let _ = host.receive_clipboard();
         let _ = self.shared.drain_window(host.runtime_mut(), |_| {});
-        let out = host.frame();
+        let out = host.frame_at(at);
         if out.drew && !self.ready_notified {
             self.ready_notified = true;
             self.handle.set_ready(true);
@@ -260,7 +560,46 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.host.as_mut().map_or_else(Vec::new, LayerHost::take_haptics)
     }
 
+    #[cfg(feature = "accessibility")]
+    fn runtime_core_mut(&mut self) -> Option<(&mut RuntimeCore, &str)> {
+        let host = self.host.as_mut()?;
+        Some((host.runtime_mut().core_mut(), self.root_name.as_str()))
+    }
+
+    #[cfg(feature = "accessibility")]
+    fn send_escape(&mut self) -> bool {
+        let Some(host) = &mut self.host else {
+            return false;
+        };
+        host.runtime_mut().key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        true
+    }
+
+    fn take_file_dialog(&mut self) -> Option<IosPickRequest> {
+        let host = self.host.as_mut()?;
+        picker::take_pick(host.runtime_mut().core_mut())
+    }
+
+    fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome) {
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().core_mut().answer_file_dialog(id, outcome);
+        }
+    }
+
+    fn cancel_file_dialogs(&mut self) {
+        if let Some(host) = &mut self.host {
+            let (rt, mut app) = host.runtime_mut().split_mut();
+            rt.cancel_file_dialogs(&mut app);
+        }
+    }
+
     fn shutdown(&mut self) {
+        self.incoming = Listeners::default();
+        self.cancel_file_dialogs();
+        self.will_terminate();
         self.detach_layer();
         self.ready_notified = false;
         self.handle.set_ready(false);

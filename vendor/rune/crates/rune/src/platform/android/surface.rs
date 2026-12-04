@@ -385,7 +385,7 @@ impl AndroidSurface {
         rt: &mut Runtime<S>,
     ) -> EmbedFrame {
         let mut draw = PageDraw { surface: self, renderer, clock, compositor, rt };
-        embed_frame::run_embed_frame(&mut draw).into()
+        embed_frame::run_embed_frame_at(&mut draw, None).into()
     }
 
     fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> {
@@ -419,7 +419,7 @@ impl AndroidSurface {
         let Some(attached) = &mut self.surface else {
             return false;
         };
-        let ok = crate::window::reblend_core(&attached.surface, &self.gpu, &mut attached.config, renderer, &mut self.alpha, rt);
+        let ok = crate::window::reblend_core(&attached.surface, &self.gpu, &mut attached.config, renderer, &mut self.alpha, rt, None);
         if ok {
             self.surface_srgb_blend = rt.srgb_blend();
         }

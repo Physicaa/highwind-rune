@@ -46,7 +46,7 @@ impl RuntimeCore {
     /// keyed alike elsewhere (two panes, or every wide markdown table, can key their viewport
     /// `scroll`). The first scope that holds one decides: a match on its way out or inert hands
     /// the wheel nowhere rather than to another pane's. Named as `Tx::scroll_into_view` names one.
-    fn wheel_scroll_viewport(&self, from: usize, key: &str) -> Option<usize> {
+    pub(in crate::runtime) fn wheel_scroll_viewport(&self, from: usize, key: &str) -> Option<usize> {
         let mut at = Some(from);
         while let Some(a) = at {
             let scope = &self.tree.nodes[a].path;
@@ -164,8 +164,9 @@ impl RuntimeCore {
 
     #[inline]
     pub(crate) fn set_trackpad_momentum(&mut self, on: bool) {
+        let was = self.scroll.trackpad_momentum();
         self.scroll.set_trackpad_momentum(on);
-        if !on { self.cancel_trackpad_pan_clamped(); }
+        if !on && was { self.cancel_trackpad_pan_clamped(); }
     }
 
     #[inline]

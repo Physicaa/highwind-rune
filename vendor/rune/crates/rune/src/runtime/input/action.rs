@@ -1,7 +1,15 @@
 //! The actions input and layout queue for the next frame's handlers, and how a frame runs them.
 
 use super::*;
-use crate::time::Instant;
+
+mod queue;
+
+#[cfg(debug_assertions)]
+pub(in crate::runtime) use queue::action_path;
+pub(crate) use queue::merge;
+pub(in crate::runtime) use queue::{ActionQueue, ActionResult, Queued, live_only_handler, nodes_local_only, order_drag_ends};
+#[cfg(debug_assertions)]
+use queue::{handler_name, stall_path};
 
 pub(in crate::runtime) enum Action {
     WindowFocus(bool),
@@ -73,6 +81,10 @@ pub(in crate::runtime) enum Action {
     /// An open composition becomes text. `reset_ime` tells the platform IME to drop its copy
     /// (true when the host ended composition; false when the IME itself called `finishComposingText`).
     FinishIme { reset_ime: bool },
+    /// One edit from an active platform soft-keyboard session, dropped unless `target` is current.
+    KeyboardEdit { target: app_ime::KeyboardTarget, edit: app_ime::KeyboardEdit },
+    /// A platform soft-keyboard session closed; ends only `target`'s open composition.
+    KeyboardClosed(app_ime::KeyboardTarget),
     Paste(crate::ClipboardContent, Option<Option<String>>),
     /// A `Tx::read_clipboard` callback's id and what the clipboard held.
     ClipboardRead(u64, crate::ClipboardContent),
@@ -91,6 +103,8 @@ pub(in crate::runtime) enum Action {
     UrlOpened(crate::open_url::OpenedFn, Result<(), crate::open_url::OpenUrlError>),
     /// A `Tx::capture_frame` or `Tx::capture_frame_rect` callback's id and captured pixels.
     FrameCaptured(u64, Result<crate::FramePixels, crate::CaptureError>),
+    /// A `Tx::after_presented` or `OverlayHandle::after_presented` callback's id and outcome.
+    AfterPresented(u64, crate::PresentedOutcome),
     /// A `Tx::capture_subtree` callback's id and the captured pixels or error.
     SubtreeCapture(u64, Result<crate::Pixels, String>),
     Focus(String, f32, f32),
@@ -118,224 +132,17 @@ pub(in crate::runtime) struct WheelRepost {
     pub(in crate::runtime) phased: bool,
 }
 
-/// A queued action and when the input that queued it arrived (`Tx::input_time`): the arrival
-/// time its host dispatched the input under (`input_time::scope`), none for what layout,
-/// timers, updates and polls queue.
-pub(in crate::runtime) struct Queued {
-    pub(in crate::runtime) action: Action,
-    pub(in crate::runtime) at: Option<Instant>,
-    pub(in crate::runtime) input: bool,
-}
-
-/// The actions waiting for the next frame, in order, each with its input's arrival time.
-#[derive(Default)]
-pub(in crate::runtime) struct ActionQueue(Vec<Queued>);
-
-impl ActionQueue {
-    /// Queues `action` stamped with the input being dispatched now, if any.
-    pub(in crate::runtime) fn push(&mut self, action: Action) {
-        // A host can dispatch input without a timestamp. Layout and state observers, on the
-        // other hand, don't become input just because they have a queued callback.
-        let at = crate::input::time::current();
-        let input = !matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
-            | Action::Visible(..) | Action::VisibleRows(..) | Action::AtBottom(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..)
-            | Action::WindowFocus(_) | Action::Physical(crate::PhysicalInput::FocusLost, _, _) | Action::FinishIme { reset_ime: true }
-            | Action::ClipboardRead(..) | Action::PrimarySelectionRead(..) | Action::CopyImageDone(..) | Action::UrlOpened(..) | Action::FrameCaptured(..) | Action::SelectionChange(..)) || at.is_some();
-        self.0.push(Queued { action, at, input });
-    }
-    /// A stationary pointer was re-hit after layout; no pointer event asked for that hover.
-    pub(in crate::runtime) fn observe_since(&mut self, start: usize) {
-        for q in &mut self.0[start..] { q.input = false; }
-    }
-    /// Queues an action again with its own stamp.
-    pub(in crate::runtime) fn push_queued(&mut self, queued: Queued) { self.0.push(queued); }
-    /// Puts `queued` ahead of everything queued.
-    pub(in crate::runtime) fn prepend(&mut self, queued: Vec<Queued>) { self.0.splice(0..0, queued); }
-    pub(in crate::runtime) fn iter(&self) -> impl Iterator<Item = &Action> { self.0.iter().map(|q| &q.action) }
-    pub(in crate::runtime) fn last_mut(&mut self) -> Option<&mut Action> { self.0.last_mut().map(|q| &mut q.action) }
-    /// Whether any of them is the user's input, as the commit's `INPUT` cause counts it: a host
-    /// (or headless `Runtime`) may dispatch input without an arrival timestamp.
-    pub(in crate::runtime) fn has_input(&self) -> bool { self.0.iter().any(|q| q.input) }
-    pub(in crate::runtime) fn len(&self) -> usize { self.0.len() }
-    pub(in crate::runtime) fn is_empty(&self) -> bool { self.0.is_empty() }
-    pub(in crate::runtime) fn retain(&mut self, mut keep: impl FnMut(&Action) -> bool) { self.0.retain(|q| keep(&q.action)); }
-    pub(in crate::runtime) fn remove(&mut self, index: usize) -> Action { self.0.remove(index).action }
-    pub(in crate::runtime) fn split_off(&mut self, at: usize) -> Vec<Queued> { self.0.split_off(at) }
-
-    /// Records a same-frame middle-button release on the latest pending `Gesture::Button` so
-    /// deferred autoscroll fallback sees the release point if every `on_button` handler declines.
-    pub(in crate::runtime) fn note_middle_button_up(&mut self, x: f32, y: f32) {
-        for q in self.0.iter_mut().rev() {
-            if let Action::Gesture(_, gesture_dispatch::Gesture::Button { button: crate::PointerButton::Middle, released, .. }) = &mut q.action
-                && released.is_none()
-            {
-                *released = Some((x, y));
-                return;
-            }
-        }
-    }
-}
-
-impl Extend<Action> for ActionQueue {
-    fn extend<I: IntoIterator<Item = Action>>(&mut self, actions: I) {
-        for action in actions { self.push(action); }
-    }
-}
-
-impl Extend<Queued> for ActionQueue {
-    fn extend<I: IntoIterator<Item = Queued>>(&mut self, queued: I) { self.0.extend(queued); }
-}
-
-impl FromIterator<Queued> for ActionQueue {
-    fn from_iter<I: IntoIterator<Item = Queued>>(queued: I) -> Self { Self(queued.into_iter().collect()) }
-}
-
-impl IntoIterator for ActionQueue {
-    type Item = Queued;
-    type IntoIter = std::vec::IntoIter<Queued>;
-    fn into_iter(self) -> Self::IntoIter { self.0.into_iter() }
-}
-
-/// The handler an event goes to, when its `Tx::live_only` can keep the event from committing.
-/// Events Rune does its own work for (focus, editing, pastes, file drops) always commit.
-pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static str> {
-    Some(match action {
-        Action::WindowFocus(_) => "on_window_focus",
-        Action::DrawnLayout(..) => "on_drawn_layout_tx",
-        Action::Visible(..) => "on_visible",
-        Action::Layout(..) => "on_layout_tx",
-        Action::PointerMove(..) => "on_pointer_move_local",
-        Action::PointerLockMotion(..) => "pointer_lock",
-        Action::Hover(_) => "on_hover",
-        Action::HoverChange(..) => "on_hover_change",
-        Action::SelectionChange(..) => "on_selection_change",
-        Action::Press(..) => "on_press",
-        Action::DoublePress(..) => "on_double_press",
-        Action::MiddlePress(..) => "on_middle_press",
-        Action::AnyPress(..) => "on_any_press",
-        Action::Link(..) => "on_link",
-        Action::LinkSecondary(..) => "on_link_secondary",
-        Action::LinkHover(..) => "on_link_hover",
-        Action::SecondaryPress(..) => "on_secondary_press",
-        Action::Drag(..) | Action::DragRepeat(..) => "on_drag",
-        Action::DragStart(_) => "on_drag_start",
-        Action::DragEnd(..) => "on_drag_end",
-        Action::EdgeDrag(..) => "on_edge_drag",
-        Action::Key { .. } => "on_key",
-        Action::KeyUp(_) => "on_key_up",
-        Action::Wheel { .. } | Action::WheelRepost(_)
-        | Action::Gesture(_, gesture_dispatch::Gesture::TouchWheel(_)) => "on_wheel",
-        Action::Gesture(_, gesture_dispatch::Gesture::Magnify(_)) => "on_magnify",
-        Action::Gesture(_, gesture_dispatch::Gesture::Rotate(_)) => "on_rotate",
-        Action::Gesture(_, gesture_dispatch::Gesture::SmartMagnify(..)) => "on_smart_magnify",
-        Action::Gesture(_, gesture_dispatch::Gesture::Button { .. }) => "on_button",
-        Action::A11y(_, crate::a11y::actions::A11yAct::Delegate { .. }) => "on_a11y_action",
-        Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)) => "a11y_action",
-        Action::AppDrag(app_drag::AppDragAction::HoverMove { .. } | app_drag::AppDragAction::HoverLeave) => "on_payload_hover",
-        _ => return None,
-    })
-}
-
-#[cfg(debug_assertions)]
-pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
-    match action {
-        Action::PointerMove(path, _) | Action::PointerLockMotion(path, _) | Action::DrawnLayout(path, ..) | Action::Layout(path, _) | Action::Hover(path) | Action::HoverChange(path, _) | Action::SelectionChange(path, _) | Action::Press(path, ..) | Action::DoublePress(path, ..) | Action::MiddlePress(path, ..) | Action::AnyPress(path, ..)
-        | Action::Link(path, ..) | Action::LinkSecondary(path, ..) | Action::LinkHover(path, ..) | Action::SecondaryPress(path, _) | Action::Drag(path, ..) | Action::DragRepeat(path, ..) | Action::DragStart(path)
-        | Action::DragEnd(path, _) | Action::EdgeDrag(path, _) | Action::Visible(path, _) => Some(path),
-        Action::Wheel { chain, .. } => chain.as_deref().and_then(|c| c.first()).map(String::as_str),
-        Action::Gesture(chain, _) => chain.first().map(String::as_str),
-        _ => None,
-    }
-}
-
-/// The handler an action runs, for the stall warning.
-#[cfg(debug_assertions)]
-fn handler_name(action: &Action) -> &'static str {
-    live_only_handler(action).unwrap_or(match action {
-        Action::Physical(..) => "on_key",
-        Action::FocusControl(_) | Action::HoverFocus(_) | Action::Focus(..) | Action::Blur => "a focus change",
-        Action::Dismiss(_) | Action::ScrimWheelDismiss(_) => "a modal's dismiss",
-        Action::SecondaryRepost { .. } => "a modal's secondary repost",
-        Action::AtBottom(..) => "on_at_bottom",
-        Action::GrowthSettled(..) => "on_growth_settled",
-        Action::FarFromBottom(..) => "on_far_from_bottom",
-        Action::VisibleRows(..) => "on_visible_rows",
-        Action::ScreenLayout(..) => "on_screen_layout",
-        Action::Files(_) => "on_drop_files",
-        Action::AppDrag(_) => "on_payload_drop",
-        Action::Ime(_) | Action::FinishIme { .. } => "a text input's edit",
-        Action::Paste(..) => "on_paste",
-        Action::ClipboardRead(..) => "a `read_clipboard` callback",
-        Action::PrimarySelectionRead(..) => "a `read_primary_selection` callback",
-        Action::CopyImageDone(..) => "a `copy_image_then` callback",
-        Action::FileDialog(..) => "a file dialog callback",
-        Action::UrlOpened(..) => "an `open_url_then` callback",
-        Action::FrameCaptured(..) => "a `capture_frame` callback",
-        Action::SubtreeCapture(..) => "a `capture_subtree` callback",
-        _ => "a handler",
-    })
-}
-
-#[cfg(debug_assertions)]
-fn stall_path(action: &Action) -> Option<&str> {
-    match action {
-        Action::Dismiss(path) | Action::ScrimWheelDismiss(path) | Action::AtBottom(path, _) | Action::GrowthSettled(path) | Action::FarFromBottom(path, _) | Action::VisibleRows(path, _)
-        | Action::Layout(path, _) | Action::ScreenLayout(path, _) | Action::Focus(path, ..) | Action::FocusControl(path) => Some(path),
-        _ => action_path(action),
-    }
-}
-
-pub(crate) fn merge(tx: &mut Tx, one: Tx) {
-    if let Some(one) = one.cold { tx.cold_mut().merge(*one); }
-    tx.wakes.extend(one.wakes);
-    tx.request_poll |= one.request_poll;
-    tx.blur |= one.blur;
-    tx.commit = tx.commit.merge(one.commit);
-    tx.follow_edge |= one.follow_edge;
-    tx.asked_motion |= one.asked_motion;
-    tx.motion = one.motion.or(tx.motion);
-    tx.color_motion = one.color_motion.or(tx.color_motion);
-    if one.pointer_mode_set.is_some() { tx.pointer_mode_set = one.pointer_mode_set; }
-}
-
-/// Slots the ends hosts reported since the last frame into this frame's actions. One OS drag
-/// runs at a time and hosts report ends in order, so each belongs to the oldest open drag: it
-/// runs before any later drag's start, and after its own start when both are queued.
-pub(in crate::runtime) fn order_drag_ends(queue: ActionQueue, ended: Vec<(String, crate::DragOutcome)>, open: &mut usize) -> ActionQueue {
-    let mut ended = ended.into_iter().map(|(path, outcome)| Queued { action: Action::DragEnd(path, outcome), at: None, input: true });
-    let mut out = Vec::with_capacity(queue.len() + ended.len());
-    for queued in queue {
-        match &queued.action {
-            Action::DragStart(_) => {
-                while *open > 0 && let Some(end) = ended.next() {
-                    out.push(end);
-                    *open -= 1;
-                }
-                *open += 1;
-            }
-            Action::DragEnd(..) => *open = open.saturating_sub(1),
-            _ => {}
-        }
-        out.push(queued);
-    }
-    for end in ended {
-        *open = open.saturating_sub(1);
-        out.push(end);
-    }
-    ActionQueue(out)
-}
-
 impl RuntimeCore {
     /// Runs `action`'s handlers; debug builds warn when they block the main thread.
-    pub(in crate::runtime) fn run_action(&mut self, app: &mut dyn AppDriver, action: Action, tx: &mut Tx) -> bool {
+    pub(in crate::runtime) fn run_action(&mut self, app: &mut dyn AppDriver, action: Action, tx: &mut Tx) -> ActionResult {
         #[cfg(debug_assertions)]
         let (name, path, at) = (handler_name(&action), stall_path(&action).map(str::to_owned), self.handler_location(&action));
         let stall = crate::tooling::perf_warn::Stall::start();
         let timed = self.interaction_note(&action).map(|note| (note, crate::time::now()));
-        let ran = self.dispatch_action(app, action, tx);
-        if ran && let Some((note, started)) = timed { self.interaction_ran(note, started); }
+        let res = self.dispatch_action(app, action, tx);
+        if res.ran && let Some((note, started)) = timed { self.interaction_ran(note, started); }
         #[cfg(debug_assertions)]
-        if ran && name.starts_with("on_") { self.commit.watch.meter.handler(name, path.as_deref(), at); }
+        if res.ran && name.starts_with("on_") { self.commit.watch.meter.handler(name, path.as_deref(), at); }
         #[cfg(debug_assertions)]
         stall.end(|| match path {
             Some(path) => (crate::tooling::perf_warn::handler_site(name, &path), format!("`{name}` on {path:?}")),
@@ -343,7 +150,7 @@ impl RuntimeCore {
         });
         #[cfg(not(debug_assertions))]
         stall.end(|| unreachable!());
-        ran
+        res
     }
 
     /// Where the app set the handler `action` runs, for the commit warnings.
@@ -362,7 +169,7 @@ impl RuntimeCore {
         }
     }
 
-    fn dispatch_action(&mut self, app: &mut dyn AppDriver, action: Action, tx: &mut Tx) -> bool {
+    fn dispatch_action(&mut self, app: &mut dyn AppDriver, action: Action, tx: &mut Tx) -> ActionResult {
         // A caret key or a press reads the field's layout where it lands: a long paste's
         // paragraphs still waiting there are shaped first. Typing at the caret needs none.
         if !self.paint.text_rows.is_empty() && reads_text_layout(&action) { self.fill_text_near(); }
@@ -375,6 +182,7 @@ impl RuntimeCore {
         });
         #[cfg(not(debug_assertions))]
         let live_label = live_only_handler(&action);
+        let element_local = self.action_local_only(&action);
         let is_physical = matches!(action, Action::Physical(..));
         let ran = if self.panic_recovery_enabled() {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -384,16 +192,20 @@ impl RuntimeCore {
                 Err(payload) => {
                     drop(one);
                     self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
-                    return true;
+                    return ActionResult { ran: true, shared: true };
                 }
             }
         } else {
             self.dispatch_action_inner(app, action, &mut one)
         };
         let live_only = std::mem::take(&mut one.live_only);
+        let local_only = std::mem::take(&mut one.local_only) || element_local;
         if is_physical {
             merge(tx, one);
-            return if ran && live_only { self.skip_view("a key handler") } else { ran };
+            if ran && live_only {
+                return ActionResult { ran: self.skip_view("a key handler"), shared: false };
+            }
+            return ActionResult { ran, shared: ran && !local_only };
         }
         if live_only && live_label.is_some() {
             // A handler that asks for no commit cannot change another handler's animation.
@@ -404,9 +216,9 @@ impl RuntimeCore {
         }
         merge(tx, one);
         if ran && live_only && let Some(label) = live_label {
-            return self.skip_view(label);
+            return ActionResult { ran: self.skip_view(label), shared: false };
         }
-        ran
+        ActionResult { ran, shared: ran && !local_only }
     }
 
     fn dispatch_action_inner(&mut self, app: &mut dyn AppDriver, action: Action, one: &mut Tx) -> bool {
@@ -425,6 +237,7 @@ impl RuntimeCore {
             }
             Action::FocusControl(path) => {
                 self.set_focus(app, Some(path), false);
+                one.local_only = true;
                 true
             }
             Action::HoverFocus(path) => match path {
@@ -432,11 +245,13 @@ impl RuntimeCore {
                     self.set_focus(app, Some(path), false);
                     self.kbd.focus.step(focus_machine::FocusEvent::Hover(true));
                     one.commit = one.commit.instant();
+                    one.local_only = true;
                     true
                 }
                 None => {
                     let lit = self.kbd.focus.hovered();
                     self.kbd.focus.step(focus_machine::FocusEvent::Hover(false));
+                    one.local_only = true;
                     lit
                 }
             },
@@ -583,7 +398,7 @@ impl RuntimeCore {
                 d.data = if d.phase == Phase::Down { 0.0 } else { self.pointer.drag_data() };
                 f(app.states(), &mut d, one);
                 self.pointer.set_drag_data(d.data);
-                if let Some(after) = one.drag_repeat_after.take() {
+                if let Some(after) = one.take_cold(|cold| &mut cold.drag_repeat_after) {
                     self.arm_press_repeat(&path, after);
                 }
                 if d.phase != Phase::Move {
@@ -643,6 +458,8 @@ impl RuntimeCore {
             Action::Gesture(chain, gesture) => self.run_gesture(app, chain, gesture, one),
             Action::Ime(ev) => self.run_ime(app, ev, one),
             Action::FinishIme { reset_ime } => self.finish_ime(app, one, reset_ime),
+            Action::KeyboardEdit { target, edit } => self.run_keyboard_edit(app, target, edit, one),
+            Action::KeyboardClosed(target) => self.run_keyboard_closed(app, target, one),
             Action::Paste(mut content, target) => {
                 if target.is_some_and(|target| target != self.paste_target()) { return false; }
                 let hook = self.focused_input().and_then(|i| i.paste.clone());
@@ -713,12 +530,14 @@ impl RuntimeCore {
                 true
             }
             Action::FrameCaptured(id, result) => self.run_frame_capture(app, id, result, one),
+            Action::AfterPresented(id, outcome) => self.run_after_presented(app, id, outcome, one),
             Action::Focus(path, x, y) => self.focus_input(app, path, x, y, one),
             Action::FieldMenu(path, at, local) => self.field_menu(app, path, at, local, one),
             Action::HandleDrag(x, y) => self.drag_field_handle_view(app, x, y),
             Action::Blur => {
                 if self.kbd.focus.path().is_none() { return false; }
                 self.set_focus(app, None, self.kbd.focus.keyboard());
+                one.local_only = true;
                 true
             }
             Action::A11y(path, act) => self.run_a11y(app, path, act, one),
@@ -784,6 +603,98 @@ impl RuntimeCore {
         self.frame.queue.retain(|a| !matches!(a, Action::FrameCaptured(..)));
     }
 
+    /// Whether any `Tx::after_presented` or `OverlayHandle::after_presented` callback waits for
+    /// the next drawn frame.
+    #[inline]
+    pub(crate) fn has_pending_after_presented(&self) -> bool {
+        self.host.after_presented.has_pending()
+    }
+
+    /// Takes the `after_presented` callback IDs waiting for the frame about to present.
+    pub(crate) fn take_after_presented(&mut self) -> Vec<u64> {
+        self.host.after_presented.take_pending()
+    }
+
+    /// Enqueues a pre-boxed callback (used by `OverlayHandle::after_presented`) for the next
+    /// visible frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn enqueue_after_presented_fn(&mut self, f: crate::frame::after_presented::AfterPresentedFn) {
+        self.host.after_presented.enqueue_fn(f);
+    }
+
+    /// Queues an `after_presented` outcome for the next frame's action drain (used by headless,
+    /// offscreen, and web hosts).
+    pub(crate) fn answer_after_presented(&mut self, id: u64, outcome: crate::PresentedOutcome) {
+        self.frame.queue.push(Action::AfterPresented(id, outcome));
+    }
+
+    pub(in crate::runtime) fn run_after_presented(
+        &mut self,
+        app: &mut dyn AppDriver,
+        id: u64,
+        outcome: crate::PresentedOutcome,
+        one: &mut Tx,
+    ) -> bool {
+        let Some(f) = self.host.after_presented.take_callback(id) else { return false };
+        f(app.states(), outcome, one);
+        true
+    }
+
+    /// Runs one `after_presented` callback immediately on the UI thread inside an update
+    /// transaction, latching all `Tx` requests it makes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn deliver_after_presented(
+        &mut self,
+        app: &mut dyn AppDriver,
+        id: u64,
+        outcome: crate::PresentedOutcome,
+    ) -> bool {
+        let Some(f) = self.host.after_presented.take_callback(id) else { return false };
+        let (mut one, stall) = self.begin_update(app);
+        if self.panic_recovery_enabled() {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                f(app.states(), outcome, &mut one);
+            })) {
+                Ok(()) => {
+                    self.finish_update(app, stall, one, true, false);
+                }
+                Err(payload) => {
+                    drop(one);
+                    stall.end_named("an `after_presented` callback");
+                    self.handle_caught_panic(app, crate::PanicPhase::Update, payload);
+                }
+            }
+        } else {
+            f(app.states(), outcome, &mut one);
+            self.finish_update(app, stall, one, true, false);
+        }
+        true
+    }
+
+    /// Answers every pending or in-flight `after_presented` callback with
+    /// [`PresentedOutcome::Discarded`] while app state is still alive. Bounded against callbacks
+    /// that keep registering new callbacks during teardown.
+    pub(crate) fn cancel_after_presented(&mut self, app: &mut dyn AppDriver) {
+        for _ in 0..64 {
+            for id in self.host.after_presented.take_all_unanswered_ids() {
+                self.frame.queue.push(Action::AfterPresented(id, crate::PresentedOutcome::Discarded));
+            }
+            let Some(pos) = self.frame.queue.iter().position(|a| matches!(a, Action::AfterPresented(..))) else { return };
+            let Action::AfterPresented(id, outcome) = self.frame.queue.remove(pos) else { unreachable!() };
+            let mut one = self.transaction(app);
+            self.run_after_presented(app, id, outcome, &mut one);
+            self.latch_requests(app, &mut one);
+            merge(&mut self.frame.pending, one);
+            self.commit.dirty = true;
+        }
+        eprintln!(
+            "rune: after_presented callbacks kept re-registering during teardown; dropping {}",
+            self.host.after_presented.len_callbacks()
+        );
+        self.host.after_presented.clear();
+        self.frame.queue.retain(|a| !matches!(a, Action::AfterPresented(..)));
+    }
+
     pub(crate) fn queue_a11y_press(&mut self, path: String) {
         self.frame.queue.push(Action::Press(path, crate::PointerButton::Primary, false, None));
     }
@@ -803,7 +714,7 @@ impl RuntimeCore {
 fn reads_text_layout(action: &Action) -> bool {
     use crate::Key;
     match action {
-        Action::Key { ev, .. } => match &ev.key {
+        Action::Key { ev, .. } | Action::KeyboardEdit { edit: app_ime::KeyboardEdit::Key(ev), .. } => match &ev.key {
             Key::Text(_) | Key::Backspace | Key::Delete => ev.mods.cmd || ev.mods.ctrl || ev.mods.alt,
             Key::Modifier { .. } => false,
             _ => true,

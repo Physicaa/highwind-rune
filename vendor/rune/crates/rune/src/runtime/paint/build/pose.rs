@@ -40,6 +40,107 @@ pub(super) fn update_sticky_frame(sticky_frame: &mut [[f32; 8]], i: usize, n: &N
     sticky_frame[i] = [v[0], v[1], v[2], v[3], x[0], x[1], x[2], x[3]];
 }
 
+/// Presented `[w_frac, h_frac]` from `El::live_w_frac` / `El::live_h_frac`, clamped `>= 0.0`.
+/// Returns `[None, None]` in O(1) without touching the animation store when `n` has no live
+/// bindings.
+#[inline(always)]
+pub(in crate::runtime) fn size_frac(scene: &Scene, n: &Node) -> [Option<f32>; 2] {
+    let Some(cold) = n.cold.get() else { return [None, None] };
+    if cold.live.is_empty() {
+        return [None, None];
+    }
+    let mut out = [None, None];
+    for b in &cold.live {
+        match b.property {
+            crate::live::Property::WidthFrac => {
+                out[0] = Some(scene.get(n.id, P_W_FRAC).unwrap_or(1.0).max(0.0));
+            }
+            crate::live::Property::HeightFrac => {
+                out[1] = Some(scene.get(n.id, P_H_FRAC).unwrap_or(1.0).max(0.0));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Target `[w_frac, h_frac]` at rest for `pixel_snap` gliding while a smoothed `live_w_frac` /
+/// `live_h_frac` spring is in flight.
+#[inline(always)]
+pub(super) fn rest_size_frac(scene: &Scene, n: &Node, cur: [Option<f32>; 2]) -> [Option<f32>; 2] {
+    let store = scene.store();
+    [
+        cur[0].map(|v| store.target(n.id, P_W_FRAC).unwrap_or(v).max(0.0)),
+        cur[1].map(|v| store.target(n.id, P_H_FRAC).unwrap_or(v).max(0.0)),
+    ]
+}
+
+/// Scales `[x0, y0, x1, y1]` along X and/or Y by `frac` (`>= 0.0`) anchored at `origin`
+/// (default `[0.5, 0.5]`), leaving unbound axes bit-identical.
+#[inline(always)]
+pub(in crate::runtime) fn apply_size_frac(mut edges: [f32; 4], origin: Option<[f32; 2]>, frac: [Option<f32>; 2]) -> [f32; 4] {
+    if frac[0].is_none() && frac[1].is_none() {
+        return edges;
+    }
+    let [ox, oy] = origin.unwrap_or([0.5, 0.5]);
+    if let Some(wf) = frac[0] {
+        let wf = if wf.is_finite() { wf.max(0.0) } else { 0.0 };
+        if wf != 1.0 {
+            let w = (edges[2] - edges[0]).max(0.0);
+            let nw = (w * wf).min(1e15);
+            if ox == 0.0 {
+                edges[2] = edges[0] + nw;
+            } else if ox == 1.0 {
+                edges[0] = edges[2] - nw;
+            } else {
+                let x0 = edges[0] + ox * (w - nw);
+                edges[0] = x0;
+                edges[2] = x0 + nw;
+            }
+        }
+    }
+    if let Some(hf) = frac[1] {
+        let hf = if hf.is_finite() { hf.max(0.0) } else { 0.0 };
+        if hf != 1.0 {
+            let h = (edges[3] - edges[1]).max(0.0);
+            let nh = (h * hf).min(1e15);
+            if oy == 0.0 {
+                edges[3] = edges[1] + nh;
+            } else if oy == 1.0 {
+                edges[1] = edges[3] - nh;
+            } else {
+                let y0 = edges[1] + oy * (h - nh);
+                edges[1] = y0;
+                edges[3] = y0 + nh;
+            }
+        }
+    }
+    edges
+}
+
+/// Resting edges for an actively animating `live_w_frac` / `live_h_frac` spring, or `None` when
+/// neither fraction is springing or the resting edges already match `cur_edges`.
+#[inline(always)]
+pub(super) fn frac_rest_edges(
+    scene: &Scene,
+    n: &Node,
+    base_edges: [f32; 4],
+    cur_edges: [f32; 4],
+    cur: [Option<f32>; 2],
+) -> Option<[f32; 4]> {
+    if cur[0].is_none() && cur[1].is_none() {
+        return None;
+    }
+    let store = scene.store();
+    if !(cur[0].is_some() && store.is_animating(n.id, P_W_FRAC))
+        && !(cur[1].is_some() && store.is_animating(n.id, P_H_FRAC))
+    {
+        return None;
+    }
+    let rest_edges = apply_size_frac(base_edges, n.vis.origin, rest_size_frac(scene, n, cur));
+    (rest_edges != cur_edges).then_some(rest_edges)
+}
+
 /// Destination transform a lifted matched flight blends into as `prop::TRAVEL` runs from 0 to 1.
 #[derive(Clone, Copy)]
 pub(super) struct FlightDest {
@@ -81,11 +182,13 @@ pub(in crate::runtime) fn flight_rest_delta(
     root_dy: f32,
 ) -> [f32; 4] {
     let (k_d, a_d, a_to) = held;
+    let frac = size_frac(scene, n);
     if (k_d - 1.0).abs() <= 1e-5
         && a_d == a_to
         && dxy == [0.0, root_dy]
         && anc_off == [0.0; 2]
         && (own_sc - 1.0).abs() <= 1e-5
+        && frac == [None, None]
     {
         return [0.0; 4];
     }
@@ -99,12 +202,12 @@ pub(in crate::runtime) fn flight_rest_delta(
     if row_h >= 0.0 {
         end[3] = end[1] + row_h;
     }
-    let rest_raw = [
+    let rest_raw = apply_size_frac([
         end[0] + anc_off[0] + dxy[0],
         end[1] + anc_off[1] + dxy[1],
         end[2] + anc_off[0] + dxy[0],
         end[3] + anc_off[1] + dxy[1],
-    ];
+    ], n.vis.origin, frac);
     let rest = if (own_sc - 1.0).abs() > 1e-5 {
         let pivot = match n.vis.origin {
             Some([ox, oy]) => [end_rect.x + anc_off[0] + ox * end_rect.w, end_rect.y + anc_off[1] + oy * end_rect.h],
@@ -294,6 +397,7 @@ impl crate::runtime::tracks::MotionState {
         pcold.cover = [0.0; 2];
         pcold.outer = None;
         pcold.scale_target = scale;
+        pcold.scale_lands_at_one = (scale - 1.0).abs() <= 1e-5;
         pcold.press_off_by = [0.0; 2];
         pcold.snap_layer = 0;
         pcold.snap_parent = None;
@@ -310,16 +414,101 @@ impl crate::runtime::tracks::MotionState {
         node_id: NodeId,
         node_parent: Option<usize>,
         lifted: bool,
+        presented_y: f32,
+        target_y: f32,
         root_dy: f32,
+        env_scale: f32,
+        live: bool,
         pinh: &mut Inh,
         pcold: &mut InhCold,
     ) -> Option<FlightDest> {
         let dxy = [pinh.dx - pcold.cover[0], pinh.dy - pcold.cover[1]];
         if lifted && self.launches().launched(node_id) {
+            let orig_clip_top = if pinh.turn != 0 {
+                screen_clip_of(node_parent, &paint.inh_scratch, &paint.turn_scratch)[1]
+            } else {
+                pinh.clip[1]
+            };
+            // An ancestor paint layer folds `paint_clip` / `paint_fade` into `clip` / `fade` and
+            // resets them, so keep hit-test and paint top fades distinct while falling back cleanly.
+            let dest_paint_top = pinh.paint_clip[1].max(orig_clip_top);
+            let orig_hit_top_fade = (pcold.fade[1], pcold.fade_origin[1]);
+            let orig_paint_top_fade = if pcold.paint_fade[1] != 0.0
+                && (pinh.paint_clip[1] >= orig_clip_top
+                    || pcold.paint_fade_origin[1] + super::super::soft_edges::fade_extent(pcold.paint_fade[1]) > dest_paint_top)
+            {
+                (pcold.paint_fade[1], pcold.paint_fade_origin[1])
+            } else {
+                orig_hit_top_fade
+            };
             let (scale, anchor, anchor_to) = pcold.still;
             self.settle_lifted(node_id, node_parent, paint, pinh, pcold, scale, dxy, anchor, anchor_to);
-            let fix = self.launches_mut().offset_fix(scene, node_id, [pinh.dx, pinh.dy], commit_gen);
+            let raw_dy = pinh.dy;
+            let fix = self.launches_mut().offset_fix(scene, node_id, [pinh.dx, pinh.dy], commit_gen, live);
             (pinh.dx, pinh.dy) = (pinh.dx + fix[0], pinh.dy + fix[1]);
+            let cur_top_pt = anchor_to[1] + (presented_y + pinh.dy - anchor[1]) * scale;
+            let dest_top_pt = anchor_to[1] + (target_y + raw_dy - anchor[1]) * scale;
+            let mut clip = self.launches().slot_clip(scene, node_id, cur_top_pt, dest_top_pt, env_scale)
+                .unwrap_or(crate::render::NO_CLIP);
+            let mut paint_clip = clip;
+            let slot_top = clip[1];
+            let upward = self.launches().source_top(node_id).is_some_and(|st| st * env_scale >= dest_paint_top - 1.0);
+            // When launching upward from below the destination's top clip (e.g. a prompt rising
+            // from the composer into a timeline under a sticky session header), preserve the
+            // destination's top clip and sticky-header paint clip so tall bubbles never paint
+            // over header chrome while airborne.
+            if upward {
+                clip[1] = clip[1].max(orig_clip_top);
+                paint_clip[1] = paint_clip[1].max(dest_paint_top);
+            }
+            // Soften the active top clip edge without popping on handoff or landing: keep the
+            // destination's sticky-header fade whenever it reaches at least as deep as the unroll
+            // feather, and otherwise slide the 16 pt linear unroll feather from `slot_top` so
+            // `pack_fade` glides smoothly under even a hard top clip.
+            let feather_max = (16.0 * scale * env_scale).clamp(0.0, 65504.0);
+            let hidden_px = self.launches().slot_hidden_top_px(scene, node_id, env_scale);
+            let unroll_active = hidden_px > 0.5 && slot_top > crate::render::NO_CLIP[1] + 1.0;
+            let unroll_feather = feather_max.min(hidden_px);
+            if upward {
+                if orig_hit_top_fade.0 != 0.0 {
+                    pcold.fade[1] = orig_hit_top_fade.0;
+                    pcold.fade_origin[1] = orig_hit_top_fade.1;
+                }
+                let orig_end = if orig_paint_top_fade.0 != 0.0 {
+                    orig_paint_top_fade.1 + super::super::soft_edges::fade_extent(orig_paint_top_fade.0)
+                } else {
+                    f32::NEG_INFINITY
+                };
+                if unroll_active && slot_top + unroll_feather > paint_clip[1] && slot_top + unroll_feather > orig_end {
+                    pcold.paint_fade[1] = -unroll_feather;
+                    pcold.paint_fade_origin[1] = slot_top;
+                } else if orig_paint_top_fade.0 != 0.0 {
+                    pcold.paint_fade[1] = orig_paint_top_fade.0;
+                    pcold.paint_fade_origin[1] = orig_paint_top_fade.1;
+                }
+            } else if unroll_active {
+                pcold.paint_fade[1] = -unroll_feather;
+                pcold.paint_fade_origin[1] = slot_top;
+                pcold.fade[1] = -unroll_feather;
+                pcold.fade_origin[1] = slot_top;
+            }
+            // Soften the launching slot's bottom clip while the rising element still extends past
+            // it, tapering to 0 as its bottom clears the slot.
+            if clip[3] < crate::render::NO_CLIP[3] - 1.0
+                && let Some(p) = scene.presented(node_id)
+            {
+                let cur_bot_px = (cur_top_pt + p.rect.h * scale) * env_scale;
+                let below_px = (cur_bot_px - clip[3]).max(0.0);
+                if below_px > 0.5 {
+                    let feather = feather_max.min(below_px);
+                    pcold.paint_fade[3] = -feather;
+                    pcold.paint_fade_origin[3] = clip[3];
+                    pcold.fade[3] = -feather;
+                    pcold.fade_origin[3] = clip[3];
+                }
+            }
+            pinh.clip = clip;
+            pinh.paint_clip = paint_clip;
             return None;
         }
         let held = pcold.held;
@@ -380,4 +569,37 @@ impl crate::runtime::tracks::MotionState {
             }
         }
     }
+}
+
+/// Whether this node's composed resting scale lands at `1.0` (excluding looping/settling scales
+/// and exiting presence scales), so transient `ScaleMotion::Moving` animations settling to `1.0`
+/// can hold resting grid alignment without jumping on `|sc - 1| <= 1e-5` or `Moving -> Still`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn own_scale_lands_at_one(
+    store: &rune_motion::AnimationStore,
+    id: NodeId,
+    phase: rune_motion::Phase,
+    own_loop_scaling: bool,
+    scale_settling: bool,
+    press_scale_anim: bool,
+    press_k: f32,
+    static_target: f32,
+    loop_scale: Option<f32>,
+    presence_scales: bool,
+    prop_scale_anim: bool,
+    presented_scale: f32,
+) -> bool {
+    if own_loop_scaling || scale_settling || (presence_scales && matches!(phase, rune_motion::Phase::Exiting { .. })) {
+        return false;
+    }
+    let press_end = if press_scale_anim { store.target(id, P_PRESS_SCALE).unwrap_or(press_k) } else { press_k };
+    let prop_end = if prop_scale_anim {
+        store.target(id, prop::SCALE).unwrap_or(presented_scale)
+    } else if presence_scales {
+        store.target(id, prop::SCALE).unwrap_or(1.0)
+    } else {
+        presented_scale
+    };
+    let rest_k = static_target * press_end * prop_end * loop_scale.unwrap_or(1.0);
+    (rest_k - 1.0).abs() <= 1e-5
 }

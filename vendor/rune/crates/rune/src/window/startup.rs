@@ -27,6 +27,47 @@ pub(super) fn collect_startup_errors(
     keeps_running
 }
 
+/// Drops parked `(Arc<Gpu>, Renderer)` holds across `hosts` whenever a parked device is lost or
+/// terminal-latched, `gpu_pool` is empty or rotated to another `Gpu`, or no non-parked live owner
+/// remains (`strong_count <= parked_count_for(gpu_id)`).
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+pub(in crate::window) fn reconcile_parked_hosts<H: ?Sized>(
+    hosts: &mut [Option<Box<H>>],
+    pool_gpu_id: Option<usize>,
+    info: impl Fn(&H) -> Option<ParkedGpuInfo>,
+    mut drop_parked: impl FnMut(&mut H),
+) -> usize {
+    let mut parked_counts: Vec<(usize, usize)> = Vec::new();
+    for host in hosts.iter().flatten() {
+        if let Some(p) = info(host) {
+            if let Some((_, count)) = parked_counts.iter_mut().find(|(id, _)| *id == p.gpu_id) {
+                *count += 1;
+            } else {
+                parked_counts.push((p.gpu_id, 1));
+            }
+        }
+    }
+    if parked_counts.is_empty() {
+        return 0;
+    }
+    let mut dropped = 0;
+    for host in hosts.iter_mut().flatten() {
+        if let Some(p) = info(host) {
+            let Some((_, count)) = parked_counts.iter_mut().find(|(id, _)| *id == p.gpu_id) else {
+                continue;
+            };
+            let pool_rotated = pool_gpu_id != Some(p.gpu_id);
+            let no_live_owners = p.strong_count <= *count;
+            if p.invalid || pool_rotated || no_live_owners {
+                drop_parked(host);
+                *count -= 1;
+                dropped += 1;
+            }
+        }
+    }
+    dropped
+}
+
 /// Builds every host, attaching its shortcut and menu guards, before any resumes: a window's
 /// first updates drain on resume and may register on a later window.
 #[cfg(not(target_arch = "wasm32"))]
@@ -34,6 +75,27 @@ pub(super) fn start_all<T, H>(items: Vec<T>, mut build: impl FnMut(usize, T) -> 
     let mut hosts: Vec<_> = items.into_iter().enumerate().map(|(slot, item)| build(slot, item)).collect();
     hosts.iter_mut().flatten().for_each(resume);
     hosts
+}
+
+/// Drains pending overlays in batches, polling the session lock after each non-empty batch is
+/// taken and before it connects. A `lock_session` pushed before its lock overlays were queued
+/// (including while an earlier overlay batch was connecting) is then requested before any lock
+/// surface in the batch tries to attach.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn drain_overlay_batches<W, O>(
+    state: &mut W,
+    mut take: impl FnMut(&mut W) -> Vec<O>,
+    mut poll_lock: impl FnMut(&mut W),
+    mut connect: impl FnMut(&mut W, Vec<O>),
+) {
+    loop {
+        let batch = take(state);
+        if batch.is_empty() {
+            return;
+        }
+        poll_lock(state);
+        connect(state, batch);
+    }
 }
 
 pub(super) type Factory = Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>;
@@ -67,6 +129,8 @@ pub(super) struct Windows {
     pub(super) power_watch: crate::power::PowerWatch,
     /// Wayland `ext_session_lock_v1` lifecycle controller (reports `Unsupported` off Wayland).
     pub(super) session_lock: session_lock::SessionLockController,
+    /// Front-to-back host focus/open order for cross-window in-app drag z-order fallback.
+    pub(super) focus_order: app_drag::FocusOrder,
     /// Closed overlay host slots available for reuse by subsequent overlays.
     pub(super) free_overlay_slots: Vec<usize>,
     /// Desktop dev-restart state handoff (`App::dev_state` + `RUNE_DEV_STATE_FILE`).
@@ -131,7 +195,10 @@ impl Windows {
                 let slot = self.hosts.len();
                 let host = spec.start(args, Start { proxy: self.proxy.clone(), slot, gpu: self.gpu.clone(), wayland, traced: false, overlays: &mut overlays, on_display_close: &mut self.on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut empty_dev_states });
                 self.hosts.push(host);
-                if let Some(Some(host)) = self.hosts.get_mut(slot) { host.resumed(event_loop); }
+                if let Some(Some(host)) = self.hosts.get_mut(slot) {
+                    host.resumed(event_loop);
+                    self.focus_order.promote(slot);
+                }
                 self.display_watch.add_hooks(on_displays, event_loop, None, &self.proxy);
                 self.connect_overlays(overlays, event_loop);
             }
@@ -140,22 +207,34 @@ impl Windows {
         }
     }
 
+    fn take_requested_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> {
+        let mut overlays = Vec::new();
+        for host in self.hosts.iter_mut().flatten() {
+            if !host.finished() && host.has_pending_overlays() {
+                overlays.extend(host.take_pending_overlays());
+            }
+        }
+        overlays
+    }
+
     /// Builds and connects any overlays queued through `AppHandle::overlay`.
     fn connect_requested_overlays(&mut self, event_loop: &ActiveEventLoop) {
         if self.factory.is_some() { return; }
-        loop {
-            let mut overlays = Vec::new();
-            for host in self.hosts.iter_mut().flatten() {
-                if !host.finished() && host.has_pending_overlays() {
-                    overlays.extend(host.take_pending_overlays());
-                }
-            }
-            if overlays.is_empty() { return; }
-            self.connect_overlays(overlays, event_loop);
-        }
+        drain_overlay_batches(
+            self,
+            Self::take_requested_overlays,
+            |this| this.session_lock.poll(event_loop),
+            |this, overlays| this.connect_overlay_batch(overlays, event_loop),
+        );
     }
 
     pub(super) fn connect_overlays(&mut self, overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>, event_loop: &ActiveEventLoop) {
+        if overlays.is_empty() { return; }
+        self.session_lock.poll(event_loop);
+        self.connect_overlay_batch(overlays, event_loop);
+    }
+
+    fn connect_overlay_batch(&mut self, overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>, event_loop: &ActiveEventLoop) {
         for mut overlay in overlays {
             let reused = self.free_overlay_slots.pop();
             let slot = reused.unwrap_or(self.hosts.len());
@@ -168,6 +247,9 @@ impl Windows {
             overlay.connect(wake,
                 Arc::new(move || { frame_proxy.send_event(WakeEvent::DisplayTick(slot)).ok(); }),
                 Arc::new(move || { slot_proxy.send_event(WakeEvent::FrameSlot(slot)).ok(); }), self.gpu.clone());
+            if overlay.prepare_session_lock_app_wake() {
+                self.session_lock.poll(event_loop);
+            }
             overlay.resumed(event_loop);
             if let Some(slot) = reused {
                 self.hosts[slot] = Some(overlay);
@@ -220,7 +302,17 @@ impl Windows {
             Vec::new()
         };
         let should_exit = app_events::cleanup_hosts(&mut self.hosts, &mut self.on_display_close, !exiting && ok, exiting, fast_exit, crate::quit::send);
+        self.focus_order.retain(|slot| {
+            self.hosts
+                .get(slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|h| !h.finished())
+        });
         self.free_overlay_slots.extend(closed_overlays);
+        #[cfg(not(target_os = "macos"))]
+        if !should_exit {
+            self.reconcile_parked_gpus();
+        }
         // Another window's quit: a menu still tracking would hold the loop open.
         if exiting || should_exit {
             for host in self.hosts.iter_mut().flatten() { host.cancel_menus(); }
@@ -244,6 +336,24 @@ impl Windows {
             }
         }
         out
+    }
+
+    /// Drops any parked `(Arc<Gpu>, Renderer)` across hosts when the device is lost, `gpu_pool`
+    /// rotated or cleared, or no live non-parked owner still holds that `Gpu`.
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn reconcile_parked_gpus(&mut self) {
+        let pool_gpu_id = self
+            .gpu
+            .borrow()
+            .upgrade()
+            .filter(|gpu| !gpu.is_lost())
+            .map(|gpu| Arc::as_ptr(&gpu) as usize);
+        reconcile_parked_hosts(
+            &mut self.hosts,
+            pool_gpu_id,
+            |h| h.parked_gpu_info(),
+            |h| h.drop_parked_gpu(),
+        );
     }
 
     pub(super) fn apply_wayland_wake(
