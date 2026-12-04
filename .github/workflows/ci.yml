@@ -39,6 +39,35 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      # ghostty-vt-sys's build script downloads the Ghostty source and Zig packages once,
+      # without retries, minutes into the build. scripts/prefetch-ghostty.py fetches them
+      # first with retries and points the build at them (GHOSTTY_SOURCE_DIR,
+      # ZIG_GLOBAL_CACHE_DIR). The source tarball is checked against the crate's own
+      # GHOSTTY.lock and every Zig package against build.zig.zon, from the network or this cache,
+      # so an older cache (restore-keys) is safe to start from. Only master saves it.
+      - name: Prefetch script tests
+        run: python3 scripts/test-prefetch-ghostty.py
+      - name: Restore Zig packages
+        id: zig-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/zig-global-cache/p
+            ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
+          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
+          restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-
+      - name: Ghostty source and Zig packages
+        env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+        run: python3 scripts/prefetch-ghostty.py
+      - name: Save Zig packages
+        if: github.ref == 'refs/heads/master' && steps.zig-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/zig-global-cache/p
+            ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
+          key: ${{ steps.zig-cache.outputs.cache-primary-key }}
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Library and probes, without the UI
@@ -69,6 +98,20 @@ jobs:
         with:
           persist-credentials: false
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      # ghostty-vt builds even without default features. The Linux job's Zig packages,
+      # restored only (Linux saves them on master under the same key), then the prefetch.
+      - name: Restore Zig packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/zig-global-cache/p
+            ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
+          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
+          restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-
+      - name: Ghostty source and Zig packages
+        env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+        run: python3 scripts/prefetch-ghostty.py
       - name: Provision sshd binary without installing or starting a service
         run: |
           if ! command -v sshd >/dev/null; then
@@ -207,6 +250,30 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      # The Ghostty source and Zig packages, fetched with retries: see the Linux job.
+      - name: Prefetch script tests
+        run: python3 scripts/test-prefetch-ghostty.py
+      - name: Restore Zig packages
+        id: zig-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/zig-global-cache/p
+            ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
+          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
+          restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-
+      - name: Ghostty source and Zig packages
+        env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+        run: python3 scripts/prefetch-ghostty.py
+      - name: Save Zig packages
+        if: github.ref == 'refs/heads/master' && steps.zig-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/zig-global-cache/p
+            ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
+          key: ${{ steps.zig-cache.outputs.cache-primary-key }}
       - name: Library and probes, without the UI
         run: cargo check --locked --no-default-features
       - name: Lint every target and feature
@@ -232,23 +299,34 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      # ghostty-vt-sys downloads the Ghostty source itself, but through the system TLS stack,
-      # which rejects the host's certificate chain on this runner. Fetch the archive the
-      # crate pins with curl, check it against the hash beside it, and hand the build script
-      # the extracted tree. Both are read from the crate's own GHOSTTY.lock, so a bump of
-      # ghostty-vt cannot leave this job building the old source.
-      - name: Ghostty source
+      # The Ghostty source and Zig packages, fetched with retries: see the Linux job. The
+      # system TLS stack rejects the source host's certificate chain on this runner, so the
+      # script downloads with the curl on PATH, which in Git Bash is Git's own.
+      - name: Prefetch script tests
         shell: bash
-        run: |
-          lock="$(cargo metadata --locked --format-version 1 | python -c 'import json, pathlib, sys; packages = json.load(sys.stdin)["packages"]; crate = next(p for p in packages if p["name"] == "ghostty-vt-sys"); print(pathlib.Path(crate["manifest_path"]).with_name("GHOSTTY.lock").as_posix())')"
-          url="$(sed -n 's/^url = //p' "$lock" | tr -d '\r')"
-          sha256="$(sed -n 's/^sha256 = //p' "$lock" | tr -d '\r')"
-          test -n "$url" && test -n "$sha256"
-          curl --proto '=https' --tlsv1.2 -fsSLo "$RUNNER_TEMP/ghostty.tar.gz" "$url"
-          echo "$sha256  $RUNNER_TEMP/ghostty.tar.gz" | sha256sum -c -
-          mkdir "$RUNNER_TEMP/ghostty"
-          "$SYSTEMROOT/System32/tar.exe" -xzf "$(cygpath -w "$RUNNER_TEMP/ghostty.tar.gz")" -C "$(cygpath -w "$RUNNER_TEMP/ghostty")" --strip-components=1
-          echo "GHOSTTY_SOURCE_DIR=$(cygpath -w "$RUNNER_TEMP/ghostty")" >> "$GITHUB_ENV"
+        run: python scripts/test-prefetch-ghostty.py
+      - name: Restore Zig packages
+        id: zig-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/zig-global-cache/p
+            ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
+          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
+          restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-
+      - name: Ghostty source and Zig packages
+        shell: bash
+        env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+        run: python scripts/prefetch-ghostty.py
+      - name: Save Zig packages
+        if: github.ref == 'refs/heads/master' && steps.zig-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/zig-global-cache/p
+            ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
+          key: ${{ steps.zig-cache.outputs.cache-primary-key }}
       - name: Library and probes, without the UI
         run: cargo build --locked --no-default-features --bins
       - name: Link and run libghostty-vt

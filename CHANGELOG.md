@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Updater tests pass, and never hang, when `TMPDIR` runs through a symlink (#257):** The `update::installer` fixtures named their folders by the path `TMPDIR` gave, while the updater compares canonical paths (the running executable, the binary an install receipt names), so with `TMPDIR` behind a symlink half of them failed and one waited forever on a loopback server whose requests never came. Fixtures now use canonical paths, a regression test builds one under a symlinked folder (and checks the updater still refuses a binary named through the link), and the loopback server stops at once when a test finishes, failing with how many of its responses went unrequested instead of blocking. The updater itself is unchanged.
+- **CI and release builds retry Ghostty and Zig downloads (#257):** `ghostty-vt-sys` downloads the Ghostty source and its Zig packages once, without retries, minutes into the build, so one dropped connection to an upstream host failed the job. The new `scripts/prefetch-ghostty.py` does those downloads first with bounded retries and backoff, checks the source against the crate's `GHOSTTY.lock`, and hands the build the extracted tree and a filled Zig cache. CI on Linux, macOS and Windows runs it (replacing the Windows job's inline download) and caches the Zig packages, saved only from `master`; release builds run it into an empty Zig cache and restore none. `scripts/test-prefetch-ghostty.py` checks it without the network.
+
 ## 0.16.3 - 2026-12-03
 
 Fuzzy search with lit matches in Commands and named pickers (#254), fixes for XKB Alt/Super on libxkbcommon < 1.8 (#252), selection flicker (#247), Linux fontconfig prepend_first discovery (#249), and multi-window workspace.json merge-on-save (#246), plus dual-arch Nix CI and Cachix binary cache (#245).

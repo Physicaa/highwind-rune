@@ -183,8 +183,8 @@ shown below.
 
 If the `ghostty-vt-sys` build script cannot download its source because TLS
 verification fails, fetch and verify the archive yourself. These are the exact URL
-and SHA-256 from the crate's `GHOSTTY.lock` and [CI workflow](../.github/workflows/ci.yml).
-Stop if the hash does not match. Use a new, empty extraction folder:
+and SHA-256 from the crate's `GHOSTTY.lock`. Stop if the hash does not match. Use a
+new, empty extraction folder:
 
 ```powershell
 $archive = Join-Path $env:TEMP "rex-ghostty.tar.gz"
@@ -199,6 +199,13 @@ if ($LASTEXITCODE -ne 0) { throw "Ghostty extraction failed" }
 $env:GHOSTTY_SOURCE_DIR = $source
 cargo build --locked --bin rex-rune
 ```
+
+[`scripts/prefetch-ghostty.py`](../scripts/prefetch-ghostty.py), which CI runs on
+all three platforms, does the same with retries and also fetches Ghostty's Zig
+packages; it reads the URL and hash from `GHOSTTY.lock` itself. Run it with
+`python scripts/prefetch-ghostty.py --work-dir <folder> --zig-cache <folder>`
+and set the `GHOSTTY_SOURCE_DIR` and `ZIG_GLOBAL_CACHE_DIR` it prints before
+building.
 
 For contributors, the probe and test commands are separate from app setup:
 

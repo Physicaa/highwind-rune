@@ -1,24 +1,236 @@
 use super::*;
 use std::net::TcpListener;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
-fn serve(bodies: Vec<Vec<u8>>) -> (String, std::thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let thread = std::thread::spawn(move || {
-        for body in bodies {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0; 4096];
-            assert!(stream.read(&mut request).unwrap() > 0);
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .unwrap();
-            stream.write_all(&body).unwrap();
+/// How long the loopback server waits for each request before it gives up on its own.
+const SERVE_DEADLINE: Duration = Duration::from_secs(30);
+/// How often the loopback server looks for a stop while it waits.
+const SERVE_POLL: Duration = Duration::from_millis(10);
+
+/// A loopback HTTP server that answers one request with each body, in order.
+///
+/// It never blocks forever: [`Server::finish`] stops it at once and says how many bodies
+/// went unrequested, and a server that is dropped instead (a test that panicked) stops too.
+struct Server {
+    base: String,
+    expected: usize,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<Result<usize, String>>>,
+}
+
+impl Server {
+    /// Stop the server, then fail unless every body was requested.
+    fn finish(mut self) -> Result<(), String> {
+        self.stop.store(true, Ordering::SeqCst);
+        let served = self
+            .thread
+            .take()
+            .expect("the server is finished once")
+            .join()
+            .map_err(|_| "the loopback server panicked".to_owned())??;
+        if served == self.expected {
+            Ok(())
+        } else {
+            Err(format!(
+                "the loopback server answered {served} of {} requests: the client stopped early",
+                self.expected
+            ))
         }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn serve(bodies: Vec<Vec<u8>>) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let expected = bodies.len();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let thread = std::thread::spawn(move || -> Result<usize, String> {
+        for (served, body) in bodies.into_iter().enumerate() {
+            let deadline = Instant::now() + SERVE_DEADLINE;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if stopped.load(Ordering::SeqCst) {
+                            return Ok(served);
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(format!(
+                                "the loopback server waited {SERVE_DEADLINE:?} for request {} of {expected}",
+                                served + 1
+                            ));
+                        }
+                        std::thread::sleep(SERVE_POLL);
+                    }
+                    Err(error) => return Err(format!("accept failed: {error}")),
+                }
+            };
+            // Short reads, so a client that connected and then went quiet cannot hold
+            // `finish` or a drop for the whole deadline.
+            let answer = (|| -> io::Result<bool> {
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(SERVE_POLL))?;
+                stream.set_write_timeout(Some(SERVE_DEADLINE))?;
+                let deadline = Instant::now() + SERVE_DEADLINE;
+                let mut request = [0; 4096];
+                loop {
+                    match stream.read(&mut request) {
+                        Ok(0) => return Err(io::Error::other("empty request")),
+                        Ok(_) => break,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            if stopped.load(Ordering::SeqCst) {
+                                return Ok(false);
+                            }
+                            if Instant::now() >= deadline {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    format!("no request within {SERVE_DEADLINE:?}"),
+                                ));
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )?;
+                stream.write_all(&body)?;
+                Ok(true)
+            })();
+            match answer {
+                Ok(true) => {}
+                Ok(false) => return Ok(served),
+                Err(error) => return Err(format!("request {} of {expected}: {error}", served + 1)),
+            }
+        }
+        Ok(expected)
     });
-    (base, thread)
+    Server {
+        base,
+        expected,
+        stop,
+        thread: Some(thread),
+    }
+}
+
+/// A fresh fixture folder by its canonical path.
+///
+/// The updater compares canonical paths (the running executable, the receipt's binary), so
+/// a fixture under a `TMPDIR` that runs through a symlink has to be named canonically too.
+fn temp_dir() -> (tempfile::TempDir, PathBuf) {
+    temp_dir_in(&std::env::temp_dir())
+}
+
+fn temp_dir_in(parent: &Path) -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir_in(parent).unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    (temp, root)
+}
+
+#[test]
+fn the_loopback_server_stops_promptly_when_requests_never_arrive() {
+    let start = Instant::now();
+    let error = serve(vec![b"a".to_vec(), b"b".to_vec()])
+        .finish()
+        .unwrap_err();
+    assert!(error.contains("answered 0 of 2"), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(5));
+
+    let server = serve(vec![b"a".to_vec(), b"b".to_vec()]);
+    let mut response = ureq::get(format!("{}/a", server.base)).call().unwrap();
+    assert_eq!(response.body_mut().read_to_vec().unwrap(), b"a");
+    let error = server.finish().unwrap_err();
+    assert!(error.contains("answered 1 of 2"), "{error}");
+
+    let server = serve(vec![b"a".to_vec()]);
+    let mut response = ureq::get(format!("{}/a", server.base)).call().unwrap();
+    assert_eq!(response.body_mut().read_to_vec().unwrap(), b"a");
+    server.finish().unwrap();
+
+    // A test that panics before finishing drops its server, which must not hang either.
+    let start = Instant::now();
+    drop(serve(vec![b"a".to_vec()]));
+    assert!(start.elapsed() < Duration::from_secs(5));
+
+    // Nor does a client that connected and then sent nothing hold it for the deadline.
+    for finish in [true, false] {
+        let server = serve(vec![b"a".to_vec()]);
+        let idle = std::net::TcpStream::connect(server.base.trim_start_matches("http://")).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let start = Instant::now();
+        if finish {
+            let error = server.finish().unwrap_err();
+            assert!(error.contains("answered 0 of 1"), "{error}");
+        } else {
+            drop(server);
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        drop(idle);
+    }
+}
+
+/// When `TMPDIR` runs through a symlink (`~/.cache/agent-ws` to another disk, say), the
+/// fixtures still name the canonical folders, and the updater checks pass.
+#[test]
+fn installer_fixtures_work_under_a_symlinked_temporary_folder() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (_outer, outer) = temp_dir();
+    let real = outer.join("real");
+    fs::create_dir(&real).unwrap();
+    let link = outer.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let (_temp, root) = temp_dir_in(&link);
+    assert!(root.starts_with(&real), "{}", root.display());
+    let layout = layout(&root);
+    layout.validate_paths().unwrap();
+    layout.validate_receipt("0.7.3").unwrap();
+    let before = contents(&layout);
+    interrupt(&layout, 5, false);
+    assert_eq!(
+        recover_install_at(&layout, RECOVERY_WAIT, false).unwrap(),
+        Recovery::Restored(layout.binary.clone())
+    );
+    assert_eq!(contents(&layout), before);
+
+    // The updater itself stays strict: a binary named through the symlink is not the
+    // canonical binary its receipt names, and recovery does not treat it as under ~/.local.
+    let linked = link.join(root.file_name().unwrap());
+    let through_link = InstallLayout {
+        local: linked.join(".local"),
+        binary: linked.join(".local/bin/rex-rune"),
+        data: linked.join(".local/share"),
+    };
+    assert!(through_link.validate_receipt("0.7.3").is_err());
+    fs::create_dir(through_link.transaction()).unwrap();
+    assert!(recover_install_at(&through_link, RECOVERY_WAIT, false).is_err());
 }
 
 #[test]
@@ -35,8 +247,8 @@ fn untrusted_equal_older_and_unsupported_releases_never_download_or_modify_insta
         ("0.8.0", "0.7.0", "0.8.0", true, false, None),
         ("0.8.0", "0.7.0", "0.8.0", false, true, None),
     ] {
-        let temp = tempfile::tempdir().unwrap();
-        let layout = layout(temp.path());
+        let (_temp, temp) = temp_dir();
+        let layout = layout(&temp);
         let old = contents(&layout);
         let mut bytes = super::super::tests::sample_manifest_json(version, floor);
         let (id, pair, key) = super::super::tests::test_keypair();
@@ -50,13 +262,14 @@ fn untrusted_equal_older_and_unsupported_releases_never_download_or_modify_insta
         if tamper {
             bytes.push(b' ');
         }
-        let (base, server) = serve(vec![bytes, sig.into_bytes()]);
+        let server = serve(vec![bytes, sig.into_bytes()]);
+        let base = server.base.clone();
         let config = CheckConfig {
             current_version: "0.7.3".into(),
             manifest_url: format!("{base}/latest.json"),
             signature_url: format!("{base}/latest.json.minisig"),
             public_keys: vec![if unknown { CI_PUBLIC_KEY.into() } else { key }],
-            state_path: temp.path().join("state.json"),
+            state_path: temp.join("state.json"),
             allow_loopback_http: true,
         };
         UpdateState {
@@ -71,7 +284,10 @@ fn untrusted_equal_older_and_unsupported_releases_never_download_or_modify_insta
             ))
             .is_err()
         );
-        server.join().unwrap();
+        // Each refusal comes after the manifest and its signature were fetched and checked.
+        server
+            .finish()
+            .unwrap_or_else(|error| panic!("{version} (floor {floor}): {error}"));
         assert_eq!(contents(&layout), old);
         assert!(!layout.transaction().exists());
     }
@@ -130,7 +346,7 @@ fn archive(files: &[(&str, &[u8], tar::EntryType)]) -> Vec<u8> {
 
 #[test]
 fn hostile_tar_paths_links_duplicates_and_sizes_are_rejected() {
-    let temp = tempfile::tempdir().unwrap();
+    let (_temp, temp) = temp_dir();
     for name in [
         "/pkg/file",
         "pkg/../escape",
@@ -139,10 +355,10 @@ fn hostile_tar_paths_links_duplicates_and_sizes_are_rejected() {
         "pkg//file",
     ] {
         assert!(safe_path(name.as_bytes(), "pkg").is_err(), "{name}");
-        let file = temp.path().join("bad.tar.gz");
+        let file = temp.join("bad.tar.gz");
         fs::write(&file, archive(&[(name, b"bad", tar::EntryType::Regular)])).unwrap();
-        let out = tempfile::tempdir().unwrap();
-        assert!(extract(&file, out.path(), "pkg").is_err(), "{name}");
+        let (_out, out) = temp_dir();
+        assert!(extract(&file, &out, "pkg").is_err(), "{name}");
     }
     for kind in [
         tar::EntryType::Symlink,
@@ -150,12 +366,12 @@ fn hostile_tar_paths_links_duplicates_and_sizes_are_rejected() {
         tar::EntryType::Fifo,
         tar::EntryType::Char,
     ] {
-        let file = temp.path().join("bad.tar.gz");
+        let file = temp.join("bad.tar.gz");
         fs::write(&file, archive(&[("pkg/link", b"", kind)])).unwrap();
-        let out = tempfile::tempdir().unwrap();
-        assert!(extract(&file, out.path(), "pkg").is_err());
+        let (_out, out) = temp_dir();
+        assert!(extract(&file, &out, "pkg").is_err());
     }
-    let file = temp.path().join("duplicate.tar.gz");
+    let file = temp.join("duplicate.tar.gz");
     fs::write(
         &file,
         archive(&[
@@ -164,8 +380,8 @@ fn hostile_tar_paths_links_duplicates_and_sizes_are_rejected() {
         ]),
     )
     .unwrap();
-    let out = tempfile::tempdir().unwrap();
-    assert!(extract(&file, out.path(), "pkg").is_err());
+    let (_out, out) = temp_dir();
+    assert!(extract(&file, &out, "pkg").is_err());
 
     // A huge declared size must fail before allocating/writing its payload.
     let mut header = tar::Header::new_gnu();
@@ -176,9 +392,9 @@ fn hostile_tar_paths_links_duplicates_and_sizes_are_rejected() {
     let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gzip.write_all(header.as_bytes()).unwrap();
     fs::write(&file, gzip.finish().unwrap()).unwrap();
-    let error = extract(&file, out.path(), "pkg").unwrap_err();
+    let error = extract(&file, &out, "pkg").unwrap_err();
     assert!(error.to_string().contains("exceeds 1 GiB"), "{error:#}");
-    assert!(!out.path().join("pkg/bomb").exists());
+    assert!(!out.join("pkg/bomb").exists());
 
     let names: Vec<_> = (0..20_001).map(|i| format!("pkg/{i}")).collect();
     let files: Vec<_> = names
@@ -186,13 +402,13 @@ fn hostile_tar_paths_links_duplicates_and_sizes_are_rejected() {
         .map(|n| (n.as_str(), &b""[..], tar::EntryType::Regular))
         .collect();
     fs::write(&file, archive(&files)).unwrap();
-    let out = tempfile::tempdir().unwrap();
-    let error = extract(&file, out.path(), "pkg").unwrap_err();
+    let (_out, out) = temp_dir();
+    let error = extract(&file, &out, "pkg").unwrap_err();
     assert!(
         error.to_string().contains("too many tar entries"),
         "{error:#}"
     );
-    assert!(!out.path().join("pkg/20000").exists());
+    assert!(!out.join("pkg/20000").exists());
 }
 
 #[test]
@@ -206,8 +422,8 @@ fn download_is_exactly_bounded_and_hash_verified() {
     ] {
         assert!(download_error(error).to_string().contains("timed out"));
     }
-    let temp = tempfile::tempdir().unwrap();
-    let file = temp.path().join("tarball");
+    let (_temp, temp) = temp_dir();
+    let file = temp.join("tarball");
     for (bytes, limit) in [
         (&b"abc"[..], 2),
         (&b"a"[..], 2),
@@ -283,10 +499,10 @@ fn interrupt(layout: &InstallLayout, replaced: usize, running_test_binary: bool)
 
 #[test]
 fn manual_install_repair_supersedes_interrupted_update() {
-    let temp = tempfile::tempdir().unwrap();
-    let layout = layout(temp.path());
+    let (_temp, temp) = temp_dir();
+    let layout = layout(&temp);
     interrupt(&layout, 5, false);
-    let repair = temp.path().join("repair-binary");
+    let repair = temp.join("repair-binary");
     fs::write(&repair, b"#!/bin/sh\necho 'rex-rune 99.0.0'\n").unwrap();
     fs::set_permissions(&repair, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
@@ -297,7 +513,7 @@ fn manual_install_repair_supersedes_interrupted_update() {
             ))
             .args(["--copy", "--receipt-version", "99.0.0"])
             .arg(&repair)
-            .env("HOME", temp.path())
+            .env("HOME", &temp)
             .env("XDG_BIN_HOME", layout.binary.parent().unwrap())
             .env("XDG_DATA_HOME", &layout.data)
             .env("REX_INSTALL_QUIET_SUMMARY", "1")
@@ -314,12 +530,12 @@ fn manual_install_repair_supersedes_interrupted_update() {
 
 #[test]
 fn later_file_at_previously_absent_destination_supersedes_whole_transaction() {
-    let temp = tempfile::tempdir().unwrap();
-    let layout = layout(temp.path());
+    let (_temp, temp) = temp_dir();
+    let layout = layout(&temp);
     let dest = &layout.destinations()[0];
     fs::remove_file(dest).unwrap();
     interrupt(&layout, 5, false);
-    let later = temp.path().join("later");
+    let later = temp.join("later");
     fs::write(&later, b"belongs to later installer").unwrap();
     fs::rename(later, dest).unwrap();
     let before = contents(&layout);
@@ -333,8 +549,8 @@ fn partial_rollback_failure_retains_journal_and_retries_remaining_files() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
-    let layout = layout(temp.path());
+    let (_temp, temp) = temp_dir();
+    let layout = layout(&temp);
     let before = contents(&layout);
     let error = commit(&layout, stage(&layout), |i| {
         if i == 5 {
@@ -359,8 +575,8 @@ fn partial_rollback_failure_retains_journal_and_retries_remaining_files() {
 
 #[test]
 fn ordinary_launch_skips_busy_lock_and_root_housekeeping_without_notice() {
-    let temp = tempfile::tempdir().unwrap();
-    let layout = layout(temp.path());
+    let (_temp, temp) = temp_dir();
+    let layout = layout(&temp);
     let stage = layout.binary.parent().unwrap().join(".rex-update-stale");
     fs::create_dir(&stage).unwrap();
     let lock = layout.lock().unwrap();
@@ -387,8 +603,8 @@ fn rollback_cleanup_failure_preserves_restored_binary_result() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
-    let layout = layout(temp.path());
+    let (_temp, temp) = temp_dir();
+    let layout = layout(&temp);
     let before = contents(&layout);
     interrupt(&layout, 5, false);
     let result = recover_with_cleanup(&layout, |_| bail!("injected cleanup failure"));
@@ -404,8 +620,8 @@ fn sweep_failure_does_not_prevent_rollback_or_reexec() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
-    let layout = layout(temp.path());
+    let (_temp, temp) = temp_dir();
+    let layout = layout(&temp);
     let before = contents(&layout);
     interrupt(&layout, 5, false);
     let stage = layout
@@ -426,8 +642,8 @@ fn sweep_failure_does_not_prevent_rollback_or_reexec() {
 #[test]
 fn reused_inode_with_different_size_or_nanosecond_mtime_supersedes_transaction() {
     for size_changed in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
-        let layout = layout(temp.path());
+        let (_temp, temp) = temp_dir();
+        let layout = layout(&temp);
         interrupt(&layout, 5, false);
         let recorded = identity(&layout.binary).unwrap();
         // Deterministically simulate reuse: retain dev/ino while changing either
@@ -465,8 +681,8 @@ fn recovery_waits_for_lock_times_out_and_sweeps_only_retired_stages() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
-    let layout = layout(temp.path());
+    let (_temp, temp) = temp_dir();
+    let layout = layout(&temp);
     let before = contents(&layout);
     interrupt(&layout, 5, false);
     let parent = layout.binary.parent().unwrap();
@@ -505,8 +721,8 @@ fn recover_current_install_uses_actual_executable_and_journal_paths() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
-    let layout = layout(temp.path());
+    let (_temp, temp) = temp_dir();
+    let layout = layout(&temp);
     let before = contents(&layout);
     interrupt(&layout, 5, true);
     let output = Command::new(&layout.binary)
@@ -516,8 +732,8 @@ fn recover_current_install_uses_actual_executable_and_journal_paths() {
             "update::installer::tests::recovery_subprocess",
             "--nocapture",
         ])
-        .env("HOME", temp.path())
-        .env("XDG_DATA_HOME", temp.path().join("changed-data"))
+        .env("HOME", &temp)
+        .env("XDG_DATA_HOME", temp.join("changed-data"))
         .env("REX_RECOVERY_TEST", "1")
         .output()
         .unwrap();
@@ -547,8 +763,8 @@ fn recovery_subprocess() {
 
 #[test]
 fn binary_version_has_deadline_and_glibc_is_checked_before_install() {
-    let temp = tempfile::tempdir().unwrap();
-    let binary = temp.path().join("hang");
+    let (_temp, temp) = temp_dir();
+    let binary = temp.join("hang");
     fs::write(&binary, b"#!/bin/sh\nwhile :; do :; done\n").unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
     let start = Instant::now();
@@ -578,8 +794,8 @@ fn every_replacement_failure_rolls_back_all_files_including_receipt() {
         return;
     }
     for fail_at in 0..6 {
-        let temp = tempfile::tempdir().unwrap();
-        let layout = layout(temp.path());
+        let (_temp, temp) = temp_dir();
+        let layout = layout(&temp);
         // A missing icon must remain missing after rollback, not become an orphan.
         fs::remove_file(&layout.destinations()[1]).unwrap();
         let old = contents(&layout);
@@ -598,8 +814,8 @@ fn interrupted_transaction_is_recoverable_and_completed_one_is_kept() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
-    let layout = layout(temp.path());
+    let (_temp, temp) = temp_dir();
+    let layout = layout(&temp);
     let old = contents(&layout);
     let stage = stage(&layout);
     let destinations = layout.destinations();
@@ -626,7 +842,7 @@ fn interrupted_transaction_is_recoverable_and_completed_one_is_kept() {
     // Next launch may have a different XDG_DATA_HOME. Restore the recorded
     // destinations, not whatever the new launch's environment happens to name.
     let changed_environment = InstallLayout {
-        data: temp.path().join("other-data"),
+        data: temp.join("other-data"),
         ..layout.clone()
     };
     recover(&changed_environment).unwrap();
@@ -652,8 +868,8 @@ fn interrupted_transaction_is_recoverable_and_completed_one_is_kept() {
 
 #[test]
 fn receipt_version_hash_and_permissions_guard_installation() {
-    let temp = tempfile::tempdir().unwrap();
-    let layout = layout(temp.path());
+    let (_temp, temp) = temp_dir();
+    let layout = layout(&temp);
     layout.validate_receipt("0.7.3").unwrap();
     assert!(layout.validate_receipt("0.7.2").is_err());
     fs::write(&layout.binary, b"tampered").unwrap();
@@ -669,8 +885,8 @@ fn signed_fixture_end_to_end() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
-    let layout = layout(temp.path());
+    let (_temp, temp) = temp_dir();
+    let layout = layout(&temp);
     let target = format!("{}-linux-gnu", std::env::consts::ARCH);
     let root = format!("rex-rune-99.0.0-{target}");
     let binary = b"#!/bin/sh\necho 'rex-rune 99.0.0'\n";
@@ -729,13 +945,14 @@ fn signed_fixture_end_to_end() {
         "rex-linux v99.0.0 latest.json",
         true,
     );
-    let (base, server) = serve(vec![bytes, sig.into_bytes(), tarball]);
+    let server = serve(vec![bytes, sig.into_bytes(), tarball]);
+    let base = server.base.clone();
     let config = CheckConfig {
         current_version: "0.7.3".into(),
         manifest_url: format!("{base}/latest.json"),
         signature_url: format!("{base}/latest.json.minisig"),
         public_keys: vec![key],
-        state_path: temp.path().join("state.json"),
+        state_path: temp.join("state.json"),
         allow_loopback_http: true,
     };
     let mut phases = Vec::new();
@@ -757,7 +974,7 @@ fn signed_fixture_end_to_end() {
         },
     )
     .unwrap();
-    server.join().unwrap();
+    server.finish().unwrap();
     assert_eq!(fs::read(&layout.binary).unwrap(), binary);
     for (path, icon) in layout.destinations()[..3].iter().zip(icons) {
         assert_eq!(fs::read(path).unwrap(), icon);
@@ -865,20 +1082,20 @@ fn assert_migrated(temp: &Path, data: &Path) {
 
 #[test]
 fn an_installation_made_by_the_old_updater_takes_the_new_names() {
-    let temp = tempfile::tempdir().unwrap();
-    let (binary, data) = legacy_install(temp.path());
+    let (_temp, temp) = temp_dir();
+    let (binary, data) = legacy_install(&temp);
     let new = binary.with_file_name("rex-rune");
     assert_eq!(
         migrate_legacy_install_at(&binary, &data).unwrap(),
         Some(new)
     );
-    assert_migrated(temp.path(), &data);
+    assert_migrated(&temp, &data);
 }
 
 #[test]
 fn a_move_cut_short_after_the_rename_finishes_at_the_next_start() {
-    let temp = tempfile::tempdir().unwrap();
-    let (binary, data) = legacy_install(temp.path());
+    let (_temp, temp) = temp_dir();
+    let (binary, data) = legacy_install(&temp);
     // The earlier start got as far as renaming the binary, then stopped.
     let new = binary.with_file_name("rex-rune");
     fs::rename(&binary, &new).unwrap();
@@ -886,14 +1103,14 @@ fn a_move_cut_short_after_the_rename_finishes_at_the_next_start() {
         migrate_legacy_install_at(&new, &data).unwrap(),
         Some(new.clone())
     );
-    assert_migrated(temp.path(), &data);
+    assert_migrated(&temp, &data);
 }
 
 #[test]
 fn only_a_verified_old_installation_is_moved() {
     // No receipt: a source build or a package, whatever it is called.
-    let temp = tempfile::tempdir().unwrap();
-    let (binary, data) = legacy_install(temp.path());
+    let (_temp, temp) = temp_dir();
+    let (binary, data) = legacy_install(&temp);
     let receipt = data.join("rex-linux/install.json");
     let saved = fs::read(&receipt).unwrap();
     fs::remove_file(&receipt).unwrap();
@@ -905,14 +1122,14 @@ fn only_a_verified_old_installation_is_moved() {
     assert_eq!(migrate_legacy_install_at(&binary, &data).unwrap(), None);
 
     // A `rex-rune` already beside it: left for the user to sort out.
-    let temp = tempfile::tempdir().unwrap();
-    let (binary, data) = legacy_install(temp.path());
+    let (_temp, temp) = temp_dir();
+    let (binary, data) = legacy_install(&temp);
     fs::write(binary.with_file_name("rex-rune"), b"other").unwrap();
     assert_eq!(migrate_legacy_install_at(&binary, &data).unwrap(), None);
 
     // An update in progress keeps the installation to itself.
-    let temp = tempfile::tempdir().unwrap();
-    let (binary, data) = legacy_install(temp.path());
+    let (_temp, temp) = temp_dir();
+    let (binary, data) = legacy_install(&temp);
     let lock = FileLock::try_acquire(&binary.with_file_name(".rex-update.lock")).unwrap();
     assert_eq!(migrate_legacy_install_at(&binary, &data).unwrap(), None);
     drop(lock);
@@ -931,11 +1148,11 @@ fn an_update_from_the_old_client_cut_off_midway_is_rolled_back_by_its_old_names(
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
+    let (_temp, temp) = temp_dir();
     let layout = InstallLayout {
-        local: temp.path().join(".local"),
-        binary: temp.path().join(".local/bin/rex-linux"),
-        data: temp.path().join(".local/share"),
+        local: temp.join(".local"),
+        binary: temp.join(".local/bin/rex-linux"),
+        data: temp.join(".local/share"),
     };
     let destinations = layout.destinations();
     assert_eq!(destinations.len(), 6);
@@ -985,11 +1202,11 @@ fn an_old_clients_journal_left_behind_a_reinstall_is_cleared_as_superseded() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
+    let (_temp, temp) = temp_dir();
     let old_layout = InstallLayout {
-        local: temp.path().join(".local"),
-        binary: temp.path().join(".local/bin/rex-linux"),
-        data: temp.path().join(".local/share"),
+        local: temp.join(".local"),
+        binary: temp.join(".local/bin/rex-linux"),
+        data: temp.join(".local/share"),
     };
     for path in old_layout.destinations() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -997,7 +1214,7 @@ fn an_old_clients_journal_left_behind_a_reinstall_is_cleared_as_superseded() {
     }
     interrupt(&old_layout, 5, false);
     // install.sh: the new names, the old ones removed, the old command a link.
-    let layout = layout(temp.path());
+    let layout = layout(&temp);
     for path in old_layout.destinations() {
         fs::remove_file(path).unwrap();
     }

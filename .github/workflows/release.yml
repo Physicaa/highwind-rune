@@ -64,12 +64,25 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config dpkg-dev desktop-file-utils libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev mesa-vulkan-drivers
+      # No Actions cache in a release build, the toolchains included.
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          cache: false
       - name: Check release version
         if: startsWith(github.ref, 'refs/tags/')
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           test "$GITHUB_REF_NAME" = "v$version"
+      # The Ghostty source and Zig packages, fetched with retries before Cargo runs, as in
+      # ci.yml. A release restores no Actions cache: --fresh-cache insists on an empty Zig
+      # cache, so every package is downloaded here and checked against GHOSTTY.lock and
+      # build.zig.zon, and a dropped connection costs a retry, not the release.
+      - name: Ghostty source and Zig packages
+        env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+        run: |
+          python3 scripts/test-prefetch-ghostty.py
+          python3 scripts/prefetch-ghostty.py --fresh-cache
       - name: Formatting, lint, and tests
         run: |
           cargo fmt --all -- --check
