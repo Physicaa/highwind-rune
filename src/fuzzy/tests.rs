@@ -103,10 +103,14 @@ fn the_placement_shown_is_the_one_that_reads_as_words() {
 fn of_equal_places_the_earlier_is_shown() {
     let found = match_str("b", "a b b").unwrap();
     assert_eq!(found.positions, [2]);
-    // o at 1 then a gap, or a gap then o at 2 in a run with k: both score the same.
+    // o at 1 then a gap, or a gap then o at 2 in a run with k: both score
+    // 950 + 1000 - 10, and the placement shown is the leftmost.
     let found = match_str("bok", "book").unwrap();
-    assert_eq!(found.positions, [0, 1, 3]);
-    assert_eq!(found.score, score("bok", "book"));
+    assert_eq!((found.positions, found.score), (vec![0, 1, 3], 1940));
+    // [0, 1, 4, 5, 7] scores 950 + 1000 - 20 + 1000 - 10 as well; [0, 1, 3, 6, 7] is
+    // leftmost at the first place they differ.
+    let found = match_str("aaaba", "aabaabba").unwrap();
+    assert_eq!((found.positions, found.score), (vec![0, 1, 3, 6, 7], 2920));
     let found = match_str("ab", "ab ab").unwrap();
     assert_eq!(found.positions, [0, 1]);
 }
@@ -320,4 +324,55 @@ fn any_query_matches_exactly_when_its_letters_are_in_order_and_ranges_are_valid(
         }
     }
     assert!(matched > 1000, "the inputs exercise matches: {matched}");
+}
+
+/// Every placement of `query` in `hay`, as indices into the folded name.
+fn placements(query: &[char], hay: &[HayChar]) -> Vec<Vec<usize>> {
+    fn from(
+        q: &[char],
+        hay: &[HayChar],
+        start: usize,
+        out: &mut Vec<Vec<usize>>,
+        at: &mut Vec<usize>,
+    ) {
+        let Some((first, rest)) = q.split_first() else {
+            out.push(at.clone());
+            return;
+        };
+        for j in start..hay.len() {
+            if hay[j].folded == *first {
+                at.push(j);
+                from(rest, hay, j + 1, out, at);
+                at.pop();
+            }
+        }
+    }
+    let mut out = Vec::new();
+    from(query, hay, 0, &mut out, &mut Vec::new());
+    out
+}
+
+#[test]
+fn the_tables_find_the_best_score_and_the_leftmost_placement_with_it() {
+    let alphabet = ['a', 'b', 'B', ' ', '-'];
+    let mut rng = Rng(0x0dd_ba11_5eed);
+    for _ in 0..3000 {
+        let hay = rng.word(&alphabet, 10);
+        let query = rng.word(&alphabet[..3], 4);
+        let (q, h) = (fold_query(&query), fold_hay(&hay));
+        let all = placements(&q, &h);
+        if q.is_empty() || all.is_empty() {
+            continue;
+        }
+        let bonus = bonuses(&h);
+        // By enumeration: the best score, and the smallest placement that has it.
+        let best = all.iter().map(|at| score_of(at, h.len(), &bonus)).max();
+        let leftmost = all
+            .iter()
+            .filter(|at| Some(score_of(at, h.len(), &bonus)) == best)
+            .min();
+        let (score, placed) = align(&q, &h, &bonus);
+        assert_eq!(Some(score), best, "{query:?} in {hay:?}");
+        assert_eq!(Some(&placed), leftmost, "{query:?} in {hay:?}");
+    }
 }

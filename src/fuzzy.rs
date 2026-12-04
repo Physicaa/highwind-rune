@@ -216,76 +216,62 @@ fn substring(query: &[char], hay: &[HayChar], bonus: &[i32]) -> Option<Match> {
     Some(build(&at, hay, bonus, score_of(&at, hay.len(), bonus)))
 }
 
-/// fzy's two tables: `d` is the best score with query character `i` on name character `j`,
-/// `m` the best with it anywhere up to `j`. Returns the best score and its placement, the
-/// leftmost of equal ones.
+/// The score of query character `i + 1` at `k` after character `i` at `j`: a run, or a gap
+/// and what starting there earns.
+fn step(j: usize, k: usize, bonus: &[i32]) -> i32 {
+    if k == j + 1 {
+        SCORE_MATCH_CONSECUTIVE
+    } else {
+        (k - j - 1) as i32 * SCORE_GAP_INNER + bonus[k]
+    }
+}
+
+/// fzy's scoring, solved from the end: `rest[i][j]` is the best the query's characters after
+/// `i` can add with character `i` on name character `j`, and `ahead[i][j]` the best of
+/// those from `j` on, ready to add an inner gap to. Placing the query from its first
+/// character, each at the earliest place that keeps the best score, gives the leftmost of
+/// equal placements. Returns that score and placement.
 fn align(query: &[char], hay: &[HayChar], bonus: &[i32]) -> (i32, Vec<usize>) {
     let (n, len) = (query.len(), hay.len());
-    let mut d = vec![NEG_INF; n * len];
-    let mut m = vec![NEG_INF; n * len];
-    let gap = |i: usize| {
-        if i + 1 == n {
-            SCORE_GAP_TRAILING
-        } else {
-            SCORE_GAP_INNER
-        }
-    };
-    for (i, q) in query.iter().enumerate() {
-        let mut carried = NEG_INF;
-        for j in 0..len {
+    let mut rest = vec![NEG_INF; n * len];
+    let mut ahead = vec![NEG_INF; n * len];
+    for i in (0..n).rev() {
+        let mut best = NEG_INF;
+        for j in (0..len).rev() {
             let at = i * len + j;
-            let mut here = NEG_INF;
-            if j >= i && hay[j].folded == *q {
-                if i == 0 {
-                    here = j as i32 * SCORE_GAP_LEADING + bonus[j];
+            if hay[j].folded == query[i] {
+                rest[at] = if i + 1 == n {
+                    (len - 1 - j) as i32 * SCORE_GAP_TRAILING
                 } else {
-                    let diagonal = at - len - 1;
-                    if reachable(m[diagonal]) {
-                        here = m[diagonal] + bonus[j];
+                    let next = (i + 1) * len;
+                    let mut here = NEG_INF;
+                    if j + 1 < len && reachable(rest[next + j + 1]) {
+                        here = SCORE_MATCH_CONSECUTIVE + rest[next + j + 1];
                     }
-                    if reachable(d[diagonal]) {
-                        here = here.max(d[diagonal] + SCORE_MATCH_CONSECUTIVE);
+                    if j + 2 < len && reachable(ahead[next + j + 2]) {
+                        here = here.max(ahead[next + j + 2] - SCORE_GAP_INNER * (j as i32 + 1));
                     }
+                    here
+                };
+                if reachable(rest[at]) {
+                    best = best.max(SCORE_GAP_INNER * j as i32 + bonus[j] + rest[at]);
                 }
             }
-            d[at] = here;
-            carried = if reachable(carried) {
-                here.max(carried + gap(i))
-            } else {
-                here
-            };
-            m[at] = carried;
+            ahead[at] = best;
         }
     }
-    let score = m[n * len - 1];
-    let mut placed = vec![0; n];
-    let mut required = false;
-    let mut j = len;
-    for i in (0..n).rev() {
-        while j > 0 {
-            j -= 1;
-            let at = i * len + j;
-            let here = d[at];
-            if !reachable(here) {
-                continue;
-            }
-            // Equal to the best so far, and no better than carrying an earlier one along:
-            // the earlier placement is kept.
-            let take = required
-                || (here == m[at]
-                    && (j == 0 || !reachable(m[at - 1]) || here > m[at - 1] + gap(i)));
-            if take {
-                // The run is required only where nothing else scores as well: where a gap
-                // before this character ties it, the earlier placement may be kept.
-                required = i > 0
-                    && j > 0
-                    && reachable(d[at - len - 1])
-                    && here == d[at - len - 1] + SCORE_MATCH_CONSECUTIVE
-                    && !(reachable(m[at - len - 1]) && here == m[at - len - 1] + bonus[j]);
-                placed[i] = j;
-                break;
-            }
-        }
+    let first = |j: usize| j as i32 * SCORE_GAP_LEADING + bonus[j] + rest[j];
+    let starts = || (0..len).filter(|&j| reachable(rest[j]));
+    let score = starts().map(first).max().unwrap_or(NEG_INF);
+    let mut placed = Vec::with_capacity(n);
+    placed.extend(starts().find(|&j| first(j) == score));
+    for i in 1..n {
+        let Some(&j) = placed.last() else { break };
+        let wanted = rest[(i - 1) * len + j];
+        let next = (j + 1..len).find(|&k| {
+            reachable(rest[i * len + k]) && step(j, k, bonus) + rest[i * len + k] == wanted
+        });
+        placed.extend(next);
     }
     (score, placed)
 }

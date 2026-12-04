@@ -340,8 +340,12 @@ impl Command {
             let tier = if plain(&label) == query { 0 } else { 1 };
             return Some((in_order(tier), whole()));
         }
-        let starts: Option<Vec<Range<usize>>> =
-            words.iter().map(|word| word_start(shown, word)).collect();
+        // A query of more words than a query has characters to match is not matched word by
+        // word, so no query rescans a label without bound.
+        let per_word = words.len() <= fuzzy::MAX_QUERY_CHARS;
+        let starts: Option<Vec<Range<usize>>> = per_word
+            .then(|| words.iter().map(|word| word_start(shown, word)).collect())
+            .flatten();
         if let Some(starts) = starts {
             return Some((in_order(2), fuzzy::merge_ranges(starts)));
         }
@@ -350,9 +354,7 @@ impl Command {
             let (score, span, _) = fuzzy::rank_key(&found, chars);
             return Some(((3, score, span, chars), found.ranges(shown)));
         }
-        // A query of more words than a query has characters to match is not matched word by
-        // word, so no query rescans a label without bound.
-        let found: Vec<Option<fuzzy::Match>> = if words.len() <= fuzzy::MAX_QUERY_CHARS {
+        let found: Vec<Option<fuzzy::Match>> = if per_word {
             words
                 .iter()
                 .map(|word| fuzzy::match_crisp(word, shown))
@@ -1347,7 +1349,7 @@ impl Workspace {
                     ]
                     .into_iter()
                     .flatten()
-                    .map(|words| words.to_lowercase())
+                    .map(|words| fuzzy::fold(words))
                     .collect::<Vec<_>>()
                     .join(" "),
                 );

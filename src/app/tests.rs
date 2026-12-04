@@ -5050,6 +5050,60 @@ fn discovered_listeners_are_reviewed_before_connecting() {
 }
 
 #[test]
+fn add_host_keeps_the_keyboard_on_its_machine_through_checks_and_rescans() {
+    let mut ws = workspace();
+    ws.sidebar.toggle();
+    let mut rt = runtime_at(ws, (1024., 900.));
+    click(&mut rt, "add-host");
+    let generation = rt.state.discovery.generation;
+    let ws = &mut rt.state;
+    ws.apply_scan(generation, Ok(tailnet()));
+    let at = |ws: &Workspace, name: &str| ws.entries().iter().position(|e| e.label == name);
+    let selected = |ws: &Workspace| {
+        let panel = ws.panel.as_ref().unwrap();
+        (
+            ws.entries()[panel.selected].label.clone(),
+            panel.row.clone(),
+        )
+    };
+    let box_row = at(ws, "box").expect("box");
+    ws.select_row(box_row);
+    // A check finds Rex on pixel: it moves up into Rex servers, ahead of box.
+    ws.apply_probe(
+        generation,
+        "pixel.tail1234.ts.net",
+        rex_at("pixel.tail1234.ts.net"),
+    );
+    assert_eq!(ws.entries()[0].label, "pixel");
+    let (label, row) = selected(ws);
+    assert_eq!(label, "box", "the highlight moved with its row");
+    assert_eq!(
+        row,
+        Some((
+            at(ws, "box").unwrap(),
+            "machine:box.tail1234.ts.net".to_owned()
+        ))
+    );
+    // A rescan keeps it too.
+    ws.apply_scan(generation, Ok(tailnet()));
+    assert_eq!(selected(ws).0, "box");
+    // One without box leaves the highlight where it was, and Enter runs nothing.
+    let without: Vec<_> = tailnet().into_iter().filter(|m| m.name != "box").collect();
+    ws.apply_scan(generation, Ok(without));
+    assert!(at(ws, "box").is_none());
+    ws.submit(&mut rune::Tx::default());
+    assert!(matches!(
+        ws.panel.as_ref().unwrap().kind,
+        PanelKind::Discover
+    ));
+    assert!(
+        ws.notices
+            .iter()
+            .any(|n| n.text == "That row is no longer in the list. Nothing was changed.")
+    );
+}
+
+#[test]
 fn add_host_lists_the_tailnet_by_kind_and_hides_iphones_and_this_machine() {
     let mut ws = workspace();
     ws.sidebar.toggle();

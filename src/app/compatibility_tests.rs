@@ -730,3 +730,36 @@ fn move_pane_to_tab_enter_moves_into_the_tab_the_keyboard_picked_across_a_wake()
     assert!(requests(&rx).is_empty(), "nothing was moved");
     assert!(ws.panel.is_some(), "the list stays open");
 }
+
+#[test]
+fn move_pane_to_tab_opens_on_a_row_that_a_wake_before_any_key_keeps() {
+    let (mut ws, rx) = tabbed_workspace("split");
+    let logs = json!({"window_id": "logs", "label": "logs", "focused_block_id": "block:d",
+        "layers": [{"kind": "tiled", "layout": {"block_id": "block:d"},
+            "blocks": [{"block_id": "block:d"}]}]});
+    let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+    view.windows
+        .push(serde_json::from_value(logs).expect("a window"));
+    run(&mut ws, "pane.move_to_tab", Value::Null);
+    assert_eq!(
+        ws.entries()[ws.panel.as_ref().unwrap().selected].label,
+        "server"
+    );
+    // No key yet: another client moves logs first, and Enter still means server.
+    let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+    let moved = view.windows.remove(2);
+    view.windows.insert(0, moved);
+    ws.restore_row_selection();
+    let selected = ws.panel.as_ref().unwrap().selected;
+    assert_eq!(
+        (selected, ws.entries()[selected].label.as_str()),
+        (1, "server")
+    );
+    ws.submit(&mut rune::Tx::default());
+    let calls = requests(&rx);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(
+        calls[0].2["anchor_block_id"], "block:a",
+        "into server, not logs"
+    );
+}

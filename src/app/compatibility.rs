@@ -240,6 +240,10 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) {
                     &[("", "Filter tabs…", "")],
                 );
                 s.panel.as_mut().unwrap().target = Some(target);
+                // Its tabs are known only now: the one it opens on is the keyboard's row.
+                if let Some(first) = s.entries().iter().position(|e| e.enabled) {
+                    s.select_row(first);
+                }
             }
         }
         "client.host.switch" => s.open_panel(

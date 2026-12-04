@@ -202,7 +202,12 @@ impl Workspace {
             }
         }
         self.discovery.started = None;
-        self.query_changed();
+        // A rescan keeps the machine the keyboard is on; a first list selects its top row.
+        if self.panel.as_ref().is_some_and(|p| p.row.is_some()) {
+            self.restore_row_selection();
+        } else {
+            self.query_changed();
+        }
     }
 
     pub fn apply_probe(&mut self, generation: u64, address: &str, probe: Probe) {
@@ -217,6 +222,8 @@ impl Workspace {
         {
             c.probe = Some(probe);
         }
+        // A check that moves a machine into Rex servers moves the highlight with its row.
+        self.restore_row_selection();
     }
 
     /// The saved hosts that reach `machine`, by their endpoints' host names.

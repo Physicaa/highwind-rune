@@ -1240,6 +1240,8 @@ impl Workspace {
                     e.group_name = Some(label.clone());
                     e.group_icon = Some(self.host_icon(index));
                     e.group_create = create;
+                    let kind = if host.model.connected { "new" } else { "retry" };
+                    e.id = Some(format!("{kind}:{}", host.id.0).into());
                     found.push((e, matching::UNLIT));
                 }
             }

@@ -664,6 +664,35 @@ fn a_name_in_any_script_finds_itself_in_the_switcher_and_commands() {
 }
 
 #[test]
+fn a_query_of_more_words_than_the_cap_is_not_matched_word_by_word() {
+    let (mut ws, ..) = fixture();
+    let words = |n: usize| vec!["split"; n].join(" ");
+    search(&mut ws, &words(rex_rune::fuzzy::MAX_QUERY_CHARS));
+    assert!(labels(&ws).contains(&"Split right".to_owned()));
+    search(&mut ws, &words(rex_rune::fuzzy::MAX_QUERY_CHARS + 1));
+    assert!(labels(&ws).is_empty(), "{:?}", labels(&ws));
+    std::fs::remove_file(&ws.settings_path).ok();
+}
+
+#[test]
+fn a_server_actions_keywords_fold_as_the_query_does() {
+    let (mut ws, ..) = fixture();
+    server_map(
+        &mut ws,
+        Vec::new(),
+        vec![
+            InspectResponseAction::new("greek")
+                .kind("lua")
+                .title("Open notes")
+                .keywords("ΟΣ"),
+        ],
+    );
+    search(&mut ws, "ΟΣ");
+    assert_eq!(labels(&ws), ["Open notes"]);
+    std::fs::remove_file(&ws.settings_path).ok();
+}
+
+#[test]
 fn a_wake_that_reranks_a_search_keeps_the_keyboard_on_its_row() {
     let (mut ws, first, _) = fixture();
     search(&mut ws, "splr");
