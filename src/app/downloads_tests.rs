@@ -991,6 +991,7 @@ fn commands_downloads_opens_the_popover_with_nothing_running() {
     let (mut ws, _rx, _dir) = workspace_13();
     ws.picker(false);
     ws.panel.as_mut().unwrap().inputs[0] = rune::TextEdit::new("downloads");
+    ws.query_changed();
     let index = ws
         .entries()
         .iter()

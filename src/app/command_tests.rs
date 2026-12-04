@@ -459,6 +459,303 @@ fn a_search_still_finds_sessions_and_tabs_after_the_commands() {
     std::fs::remove_file(&ws.settings_path).ok();
 }
 
+/// What the first row a search found lights in its label.
+fn lit(ws: &Workspace) -> (String, Vec<String>) {
+    let entry = ws.entries().into_iter().next().expect("a row");
+    let lit = entry
+        .highlights
+        .iter()
+        .map(|r| entry.label[r.clone()].to_owned())
+        .collect();
+    (entry.label, lit)
+}
+
+#[test]
+fn an_abbreviation_finds_its_command_first_and_lights_its_letters() {
+    let (mut ws, ..) = fixture();
+    for (query, label, letters) in [
+        ("splr", "Split right", &["Spl", "r"][..]),
+        ("zmp", "Zoom pane", &["Z", "m", "p"]),
+        ("clpt", "Close pane or tab…", &["Cl", "p", "t"]),
+        ("cpid", "Copy pane ID", &["C", "p", "ID"]),
+        ("rconf", "Reload config", &["R", "conf"]),
+        ("sbar", "Show sidebar", &["S", "bar"]),
+        ("fscr", "Enter full screen", &["f", "scr"]),
+    ] {
+        search(&mut ws, query);
+        let (first, lit) = lit(&ws);
+        assert_eq!(first, label, "{query}: {:?}", labels(&ws));
+        assert_eq!(lit, letters, "{query}");
+    }
+    // The prefix tiers light what was typed; words found in any order light each word.
+    search(&mut ws, "close");
+    assert_eq!(
+        lit(&ws),
+        ("Close session…".to_owned(), vec!["Close".to_owned()])
+    );
+    search(&mut ws, "size font");
+    assert_eq!(
+        lit(&ws).1,
+        ["font", "size"],
+        "Increase terminal font size lights both words"
+    );
+    std::fs::remove_file(&ws.settings_path).ok();
+}
+
+#[test]
+fn a_row_found_by_a_hidden_word_lights_only_what_its_label_holds() {
+    let (mut ws, ..) = fixture();
+    // A keyword, or the shortcut as typed: nothing of the label is lit, even where a key's
+    // letter is in it (T in New tab, F in Find, tab in Next tab).
+    for (query, row) in [
+        ("quit", "Close app"),
+        ("ctrl shift d", "Split right"),
+        ("ctrl shift t", "New tab"),
+        ("ctrl shift f", "Search terminal…"),
+        ("ctrl pagedown", "Next tab"),
+    ] {
+        search(&mut ws, query);
+        let entries = ws.entries();
+        assert!(
+            entries.iter().any(|e| e.label == row),
+            "{query}: {:?}",
+            labels(&ws)
+        );
+        assert!(
+            entries.iter().all(|e| e.highlights.is_empty()),
+            "{query}: {:?}",
+            entries
+                .iter()
+                .map(|e| (&e.label, &e.highlights))
+                .collect::<Vec<_>>()
+        );
+    }
+    // "pane" is only Close floating layer's group: Close alone is lit.
+    search(&mut ws, "close pane");
+    let row = ws
+        .entries()
+        .into_iter()
+        .find(|e| e.label == "Close floating layer…")
+        .expect("the row");
+    let lit: Vec<&str> = row
+        .highlights
+        .iter()
+        .map(|r| &row.label[r.clone()])
+        .collect();
+    assert_eq!(lit, ["Close"]);
+    std::fs::remove_file(&ws.settings_path).ok();
+}
+
+#[test]
+fn sessions_and_tabs_are_found_by_abbreviation_too() {
+    let (mut ws, ..) = fixture();
+    search(&mut ws, "tlb");
+    let entries = ws.entries();
+    let found: Vec<(&str, &str)> = entries
+        .iter()
+        .filter(|e| e.group != "Commands")
+        .map(|e| (e.label.as_str(), e.group.as_str()))
+        .collect();
+    assert_eq!(found, [("t-label", "Sessions · all hosts")]);
+    let session = entries.iter().find(|e| e.label == "t-label").unwrap();
+    assert_eq!(session.highlights, [0..1, 2..3, 4..5]);
+    // A host's name still finds all of its sessions, with nothing lit.
+    search(&mut ws, "test-1");
+    let entries = ws.entries();
+    let session = entries.iter().find(|e| e.label == "u-label").expect("u");
+    assert!(session.highlights.is_empty());
+    // Words across a row's name and what it carries, as before: nothing lit.
+    for (query, row) in [("s-label test-0", "s-label"), ("dev tab", "dev")] {
+        search(&mut ws, query);
+        let entries = ws.entries();
+        let found = entries
+            .iter()
+            .find(|e| e.label == row && e.group != "Commands")
+            .unwrap_or_else(|| panic!("{query}: {:?}", labels(&ws)));
+        assert!(found.highlights.is_empty(), "{query}");
+    }
+    std::fs::remove_file(&ws.settings_path).ok();
+}
+
+/// Commands with the letters of an abbreviation lit, at 1024x700 or (REX_FUZZY_MINIMUM)
+/// 640x480, with real fonts; a long label is cut with its lit letters. Captured with
+/// REX_TEST_SNAP_DIR.
+#[test]
+fn fuzzy_highlights_draw() {
+    let mut camera = super::pane_verb_tests::Camera::new();
+    let fonts = crate::app::fonts::load("IBM Plex Mono", &[]);
+    let _families = rune::text::with_families("Inter", "IBM Plex Mono");
+    let (mut ws, ..) = fixture();
+    let long = "Open the project dashboard with every pane, every tab and every session laid out";
+    server_map(
+        &mut ws,
+        Vec::new(),
+        vec![
+            InspectResponseAction::new("dashboard")
+                .kind("lua")
+                .title(long),
+        ],
+    );
+    let size = if std::env::var_os("REX_FUZZY_MINIMUM").is_some() {
+        (640., 480.)
+    } else {
+        (1024., 700.)
+    };
+    ws.viewport = [size.0, size.1];
+    let mut rt = Runtime::with_text(
+        ws,
+        view,
+        size,
+        Env::new(true, 1.),
+        rune::text::TextSystem::new(fonts.files, fonts.families),
+    );
+    for (query, first) in [("clpt", "Close pane or tab…"), ("optd", long)] {
+        rt.update(|s, _| search(s, query));
+        for _ in 0..60 {
+            rt.frame(1. / 60.);
+        }
+        assert_eq!(rt.state.entries()[0].label, first, "{query}");
+        assert!(!rt.state.entries()[0].highlights.is_empty(), "{query}");
+        // Lit letters leave the label one text and one name for assistive technology.
+        let elements = rt.elements();
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.text.as_deref() == Some(first) && e.path.contains("entry:0")),
+            "{query}: the label is one text"
+        );
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.role == "menuitem" && e.label.as_deref() == Some(first)),
+            "{query}: the row is named whole"
+        );
+        if let Some(camera) = &mut camera {
+            camera.snap(&mut rt, &format!("fuzzy-{query}"));
+        }
+    }
+}
+
+#[test]
+fn a_name_in_any_script_finds_itself_in_the_switcher_and_commands() {
+    let (mut ws, ..) = fixture();
+    ws.hosts[1].model.sessions = vec![rexrs::api::session::Session {
+        session_id: "greek".into(),
+        label: "ΟΣ".into(),
+    }];
+    // str::to_lowercase spells the last Σ as ς; the matcher's own fold does not.
+    for sessions_only in [true, false] {
+        ws.picker(sessions_only);
+        ws.panel.as_mut().unwrap().inputs[0] = rune::TextEdit::new("ΟΣ");
+        ws.query_changed();
+        let entries = ws.entries();
+        let row = entries
+            .iter()
+            .find(|e| e.label == "ΟΣ")
+            .unwrap_or_else(|| panic!("{sessions_only}: {:?}", labels(&ws)));
+        let lit: Vec<&str> = row
+            .highlights
+            .iter()
+            .map(|r| &row.label[r.clone()])
+            .collect();
+        assert_eq!(lit, ["ΟΣ"], "{sessions_only}");
+    }
+    std::fs::remove_file(&ws.settings_path).ok();
+}
+
+#[test]
+fn a_query_of_more_words_than_the_cap_is_not_matched_word_by_word() {
+    let (mut ws, ..) = fixture();
+    let words = |n: usize| vec!["split"; n].join(" ");
+    search(&mut ws, &words(rex_rune::fuzzy::MAX_QUERY_CHARS));
+    assert!(labels(&ws).contains(&"Split right".to_owned()));
+    search(&mut ws, &words(rex_rune::fuzzy::MAX_QUERY_CHARS + 1));
+    assert!(labels(&ws).is_empty(), "{:?}", labels(&ws));
+    std::fs::remove_file(&ws.settings_path).ok();
+}
+
+#[test]
+fn a_server_actions_keywords_fold_as_the_query_does() {
+    let (mut ws, ..) = fixture();
+    server_map(
+        &mut ws,
+        Vec::new(),
+        vec![
+            InspectResponseAction::new("greek")
+                .kind("lua")
+                .title("Open notes")
+                .keywords("ΟΣ"),
+        ],
+    );
+    search(&mut ws, "ΟΣ");
+    assert_eq!(labels(&ws), ["Open notes"]);
+    std::fs::remove_file(&ws.settings_path).ok();
+}
+
+#[test]
+fn a_wake_that_reranks_a_search_keeps_the_keyboard_on_its_row() {
+    let (mut ws, first, _) = fixture();
+    search(&mut ws, "splr");
+    assert_eq!(labels(&ws)[0], "Split right");
+    // The host now offers an action named exactly what was typed: it ranks first.
+    server_map(
+        &mut ws,
+        Vec::new(),
+        vec![InspectResponseAction::new("splr").kind("lua").title("Splr")],
+    );
+    assert_eq!(
+        labels(&ws)[..2],
+        ["Splr".to_owned(), "Split right".to_owned()]
+    );
+    ws.restore_row_selection();
+    let selected = ws.panel.as_ref().unwrap().selected;
+    assert_eq!(ws.entries()[selected].label, "Split right");
+    ws.submit(&mut rune::Tx::default());
+    let sent = requests(&first);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "session.new_split", "Enter ran Split right");
+    assert_eq!(sent[0].2["direction"], "horizontal");
+    std::fs::remove_file(&ws.settings_path).ok();
+}
+
+#[test]
+fn a_wake_that_removes_the_searched_row_leaves_enter_running_nothing() {
+    let (mut ws, first, second) = fixture();
+    server_map(&mut ws, Vec::new(), offered());
+    search(&mut ws, "pin");
+    assert_eq!(labels(&ws)[0], "Pin note");
+    // The host stops offering it: another row now sits where it was.
+    server_map(&mut ws, Vec::new(), Vec::new());
+    ws.restore_row_selection();
+    assert_ne!(labels(&ws).first().map(String::as_str), Some("Pin note"));
+    ws.submit(&mut rune::Tx::default());
+    assert_eq!(first.try_iter().count(), 0, "nothing was sent");
+    assert_eq!(second.try_iter().count(), 0, "nothing was sent");
+    assert!(
+        notices(&ws).contains(&"That row is no longer in the list. Nothing was changed."),
+        "{:?}",
+        notices(&ws)
+    );
+
+    // A tab found by its name is followed by its identity too.
+    search(&mut ws, "dev");
+    let at = labels(&ws)
+        .iter()
+        .position(|l| l == "dev")
+        .expect("tab dev");
+    ws.select_row(at);
+    let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+    view.windows
+        .retain(|w| w.window_id.as_deref() != Some("split"));
+    ws.restore_row_selection();
+    ws.submit(&mut rune::Tx::default());
+    assert!(
+        navigations(&first).is_empty(),
+        "no other tab was shown in its place"
+    );
+    std::fs::remove_file(&ws.settings_path).ok();
+}
+
 #[test]
 fn hints_are_the_effective_bindings() {
     let (mut ws, ..) = fixture();

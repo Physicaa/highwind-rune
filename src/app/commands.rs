@@ -24,12 +24,12 @@ use rex_rune::{
     connection::{
         HostCommand, UNDO_CLOSE_DISCONNECTED, UNDO_CLOSE_MIN_API_REVISION, UNDO_CLOSE_REQUIRES_API,
     },
-    layers,
+    fuzzy, layers,
     settings::PaneDensity,
 };
 use rune::Tx;
 use serde_json::{Value, json};
-use std::borrow::Cow;
+use std::{borrow::Cow, cmp::Reverse, ops::Range};
 
 pub const CLOSE_SESSION: &str = "session.close";
 pub const NEXT_SESSION: &str = "session.next";
@@ -245,7 +245,7 @@ fn needs_arguments(schema: Option<&Value>) -> bool {
 
 /// A label without its case or the ellipsis of a command that asks first.
 fn plain(label: &str) -> String {
-    label.trim_end_matches('…').trim().to_lowercase()
+    fuzzy::fold(label.trim_end_matches('…').trim())
 }
 
 impl Command {
@@ -318,36 +318,104 @@ impl Command {
         self
     }
 
-    /// How well the row answers a search, lower first; none when it does not match. Every
-    /// word of the query must be in the label, group or keywords, or the query as typed must
-    /// be in the hint ("ctrl shift d").
-    fn rank(&self, query: &str) -> Option<u8> {
-        let label = self.entry.label.to_lowercase();
-        let named = format!(
-            "{label} {} {}",
-            self.group.title().to_lowercase(),
-            self.keywords
-        );
+    /// How well the row answers a search (`query`, folded by `fuzzy::fold`), lower first, and the
+    /// bytes of its label to highlight; none when it does not match. In order: the label
+    /// itself, a label that starts with the query, one where every word starts a word, the
+    /// label's letters in order as an abbreviation ("splr" for Split right), and last a row
+    /// whose words are found in its label, group or keywords, or whose hint holds the query
+    /// as typed ("ctrl shift d"). Only the label is matched fuzzily: the group and keywords
+    /// are not on screen, so they must hold a word as typed, and a row they or the hint find
+    /// lights only the label's own words.
+    fn rank(&self, query: &str) -> Option<(Rank, Vec<Range<usize>>)> {
+        let shown = &self.entry.label;
+        let label = fuzzy::fold(shown);
         let words: Vec<&str> = query.split_whitespace().collect();
-        if !words.iter().all(|word| named.contains(word))
-            && (self.blocked_reason.is_some() || !self.entry.detail.to_lowercase().contains(query))
-        {
-            return None;
+        let whole = || {
+            fuzzy::match_str(query, shown)
+                .map(|found| found.ranges(shown))
+                .unwrap_or_default()
+        };
+        let in_order = |tier| (tier, Reverse(0), 0, 0);
+        if plain(&label) == query || label.starts_with(query) {
+            let tier = if plain(&label) == query { 0 } else { 1 };
+            return Some((in_order(tier), whole()));
         }
-        let starts_a_word = |word: &&str| label.split(' ').any(|l| l.starts_with(*word));
-        // "close pane" is Close pane… before Close pane or tab….
-        Some(if plain(&label) == query {
-            0
-        } else if label.starts_with(query) {
-            1
-        } else if words.iter().all(starts_a_word) {
-            2
-        } else if words.iter().all(|word| label.contains(word)) {
-            3
+        // A query of more words than a query has characters to match is not matched word by
+        // word, so no query rescans a label without bound.
+        let per_word = words.len() <= fuzzy::MAX_QUERY_CHARS;
+        let starts: Option<Vec<Range<usize>>> = per_word
+            .then(|| words.iter().map(|word| word_start(shown, word)).collect())
+            .flatten();
+        if let Some(starts) = starts {
+            return Some((in_order(2), fuzzy::merge_ranges(starts)));
+        }
+        let chars = shown.chars().count();
+        if let Some(found) = fuzzy::match_crisp(query, shown) {
+            let (score, span, _) = fuzzy::rank_key(&found, chars);
+            return Some(((3, score, span, chars), found.ranges(shown)));
+        }
+        let found: Vec<Option<fuzzy::Match>> = if per_word {
+            words
+                .iter()
+                .map(|word| fuzzy::match_crisp(word, shown))
+                .collect()
         } else {
-            4
-        })
+            vec![None; words.len()]
+        };
+        if found.iter().all(Option::is_some) {
+            let found: Vec<fuzzy::Match> = found.into_iter().flatten().collect();
+            let score = found
+                .iter()
+                .fold(0i32, |sum, f| sum.saturating_add(f.score));
+            let span = found
+                .iter()
+                .fold(0usize, |sum, f| sum.saturating_add(f.span));
+            let lit = found.iter().flat_map(|f| f.ranges(shown)).collect();
+            return Some(((3, Reverse(score), span, chars), fuzzy::merge_ranges(lit)));
+        }
+        let group = fuzzy::fold(self.group.title());
+        let keywords = fuzzy::fold(&self.keywords);
+        let named = words.iter().zip(&found).all(|(word, found)| {
+            found.is_some() || group.contains(word) || keywords.contains(word)
+        });
+        if !named {
+            // Found by its shortcut alone: a key's letter in the label is not what was typed.
+            let hinted =
+                self.blocked_reason.is_none() && fuzzy::fold(&self.entry.detail).contains(query);
+            return hinted.then(|| ((4, Reverse(0), 0, 0), Vec::new()));
+        }
+        // Rows whose label holds more of the words first; only those words are lit.
+        let found: Vec<&fuzzy::Match> = found.iter().flatten().collect();
+        let lit = found.iter().flat_map(|f| f.ranges(shown)).collect();
+        Some((
+            (
+                4,
+                Reverse(i32::try_from(found.len()).unwrap_or(i32::MAX)),
+                0,
+                0,
+            ),
+            fuzzy::merge_ranges(lit),
+        ))
     }
+}
+
+/// Where a command's rows sort in a search: the tier, then a better match, a tighter one and
+/// a shorter label. Ties keep the order of the groups.
+type Rank = (u8, Reverse<i32>, usize, usize);
+
+/// The bytes of the first word of `label` (split at spaces) that starts with `word`.
+fn word_start(label: &str, word: &str) -> Option<Range<usize>> {
+    let mut at = 0;
+    for part in label.split(' ') {
+        if fuzzy::fold(part).starts_with(word) {
+            let found = fuzzy::match_str(word, part)?;
+            let ranges = found.ranges(part);
+            let (first, last) = (ranges.first()?, ranges.last()?);
+            return Some(at + first.start..at + last.end);
+        }
+        at += part.len() + 1;
+    }
+    None
 }
 
 fn split_id(way: SplitWay) -> &'static str {
@@ -1281,7 +1349,7 @@ impl Workspace {
                     ]
                     .into_iter()
                     .flatten()
-                    .map(|words| words.to_lowercase())
+                    .map(|words| fuzzy::fold(words))
                     .collect::<Vec<_>>()
                     .join(" "),
                 );
@@ -1339,7 +1407,7 @@ impl Workspace {
     /// as one list with the best first.
     pub(super) fn command_entries(&self, query: &str) -> Vec<Entry> {
         let commands = self.commands();
-        let query = query.to_lowercase();
+        let query = fuzzy::fold(query);
         if query.is_empty() {
             return commands
                 .into_iter()
@@ -1351,12 +1419,13 @@ impl Workspace {
                 })
                 .collect();
         }
-        let mut matches: Vec<(u8, Entry)> = commands
+        let mut matches: Vec<(Rank, Entry)> = commands
             .into_iter()
             .filter_map(|mut command| {
-                let rank = command.rank(&query)?;
+                let (rank, highlights) = command.rank(&query)?;
                 command.entry.group = "Commands".into();
                 command.entry.id = Some(command.id);
+                command.entry.highlights = highlights;
                 Some((rank, command.entry))
             })
             .collect();

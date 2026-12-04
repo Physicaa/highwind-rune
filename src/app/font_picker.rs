@@ -9,6 +9,7 @@ use super::{
     fonts::{self, Family},
     input::list_key,
     keycaps::keycap,
+    matching,
     panel::{Entry, Intent, PanelKind},
     popups, settings_kit, settings_view,
     theme::*,
@@ -184,14 +185,18 @@ impl Workspace {
     /// on the first one it can choose.
     fn list_fonts(&mut self) {
         let Some(pick) = self.font_pick() else { return };
-        let query = self.query().to_lowercase();
+        let query = self.query();
         let catalog = self.fonts.catalog.as_deref().unwrap_or_default();
-        self.fonts.shown = catalog
+        // Alphabetical; while something is typed, the names that start with it, still
+        // alphabetical, then the best of the rest first.
+        let mut shown: Vec<(usize, matching::Key)> = catalog
             .iter()
             .enumerate()
-            .filter(|(_, f)| (!pick.mono || f.mono) && f.lower.contains(&query))
-            .map(|(index, _)| index)
+            .filter(|(_, f)| !pick.mono || f.mono)
+            .filter_map(|(index, f)| Some((index, matching::find(&query, &f.name)?.0)))
             .collect();
+        shown.sort_by_key(|(_, key)| *key);
+        self.fonts.shown = shown.into_iter().map(|(index, _)| index).collect();
         let entries = self.font_entries(pick);
         let selected = entries
             .iter()
@@ -395,6 +400,10 @@ fn font_row(s: &Workspace, index: usize) -> El {
         FontPurpose::Fallback => ("", true),
     };
     let name = family.name.clone();
+    // Worked out for the rows on screen only, as the list is drawn.
+    let highlights = matching::find(&s.query(), &family.name)
+        .map(|(_, lit)| lit)
+        .unwrap_or_default();
     // The gap between rows is the row's own, so every row is the height the list counts on.
     el().w_full().h(ROW).child(list_row(
         Row {
@@ -406,6 +415,7 @@ fn font_row(s: &Workspace, index: usize) -> El {
             icon: None,
             subtitle: None,
             label: &family.name,
+            highlights: &highlights,
             detail,
             detail_max_w: None,
             tone: None,

@@ -70,7 +70,7 @@ fn add_name(names: &mut Vec<String>, name: &str) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Family {
     pub name: String,
-    /// The name in lower case, which a search is matched against.
+    /// The name in lower case, which identifies the family.
     pub lower: String,
     /// Every character is one width, or one of two (as CJK terminal fonts are): what a
     /// terminal's grid needs.

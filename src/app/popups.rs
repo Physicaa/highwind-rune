@@ -542,6 +542,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                     },
                     subtitle,
                     label: &entry.label,
+                    highlights: &entry.highlights,
                     detail: &entry.detail,
                     detail_max_w: match &entry.action {
                         Intent::Pane(_, PaneAction::ProgramResume) => Some(100.),

@@ -1,10 +1,11 @@
 //! Popup and dialog state, and the action lists the switcher, Commands and menus show.
+use super::matching;
 use super::splits::SplitWay;
 use super::tabs::{TabAction, TabTarget};
 use super::theme::{MONITOR, SERVER};
 use super::workspace::{HostId, Workspace};
 use rex_rune::{
-    layers,
+    fuzzy, layers,
     settings::{ChromeTheme, TerminalThemeChoice},
     terminal_theme::{BUILTIN_PREFIX, BUILTINS},
 };
@@ -597,6 +598,8 @@ pub struct Entry {
     /// host wake that reorders the list finds the same row by this, not by its position.
     pub id: Option<std::borrow::Cow<'static, str>>,
     pub label: String,
+    /// The bytes of `label` a search matched, sorted and apart; empty without a search.
+    pub highlights: Vec<std::ops::Range<usize>>,
     pub detail: String,
     pub action: Intent,
     pub group: String,
@@ -638,6 +641,7 @@ impl Entry {
             program_resume: None,
             id: None,
             label: label.into(),
+            highlights: Vec::new(),
             detail: detail.into(),
             group: group.into(),
             group_key: None,
@@ -826,15 +830,15 @@ impl Workspace {
     }
 
     /// The server's own colours, the built-in themes, then the dark and the light Ghostty
-    /// themes, each kept when its name contains `lower`.
-    fn theme_entries(&self, lower: &str) -> Vec<Entry> {
+    /// themes, each kept when its name matches `query`, best match first in its group.
+    fn theme_entries(&self, query: &str) -> Vec<Entry> {
         let current = &self.settings.terminal_theme;
         let mut entries = Vec::new();
         let mut add = |label: &str, detail: &str, group: &str, choice: TerminalThemeChoice| {
-            if label.to_lowercase().contains(lower) {
-                let mut e = Entry::new(label, detail, group, Intent::Theme(choice.clone()));
+            let mut e = Entry::new(label, detail, group, Intent::Theme(choice.clone()));
+            if let Some(key) = matching::label(query, &mut e) {
                 e.current = *current == choice;
-                entries.push(e);
+                entries.push((e, key));
             }
         };
         add(
@@ -873,7 +877,7 @@ impl Workspace {
                 );
             }
         }
-        entries
+        matching::rank_in_groups(entries)
     }
 
     pub fn entries(&self) -> Vec<Entry> {
@@ -895,33 +899,28 @@ impl Workspace {
             return self.font_entries(pick);
         }
         if matches!(panel.kind, PanelKind::Themes) {
-            return self.theme_entries(&lower);
+            return self.theme_entries(&query);
         }
         if matches!(panel.kind, PanelKind::Discover) {
-            return self.discovery_entries(&lower);
+            return self.discovery_entries(&query);
         }
         if let PanelKind::Chromes(slot) = panel.kind {
             let (current, _) = self.chrome_choice(slot);
-            return self
+            // By name, or with every word in its ID, name, group or scheme ("rose_pine",
+            // "light").
+            let rows = self
                 .chrome
                 .library
                 .entries()
-                .filter(|(group, id, theme)| {
-                    let search = format!(
-                        "{} {} {group} {}",
-                        id.id(),
-                        theme.name,
-                        theme.palette.scheme()
-                    )
-                    .to_lowercase();
-                    lower.split_whitespace().all(|word| search.contains(word))
-                })
-                .map(|(group, id, theme)| {
+                .filter_map(|(group, id, theme)| {
                     let mut entry = Entry::new(&theme.name, "", group, Intent::Chrome(id.clone()));
                     entry.current = id == current;
-                    entry
+                    let fields = format!("{} {group} {}", id.id(), theme.palette.scheme());
+                    let key = matching::label_or_fields(&query, &mut entry, &fields)?;
+                    Some((entry, key))
                 })
                 .collect();
+            return matching::rank_in_groups(rows);
         }
         if matches!(panel.kind, PanelKind::SshAgents) {
             return self.ssh_agent_entries();
@@ -942,17 +941,8 @@ impl Workspace {
             return self.activity_entries(&lower);
         }
         if matches!(panel.kind, PanelKind::SwitchHost) {
-            return self
-                .hosts
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| {
-                    self.settings.hosts[*i]
-                        .label
-                        .to_lowercase()
-                        .contains(&lower)
-                })
-                .map(|(i, _)| {
+            let rows = (0..self.hosts.len())
+                .filter_map(|i| {
                     let mut entry = Entry::new(
                         self.settings.hosts[i].label.clone(),
                         "",
@@ -960,15 +950,20 @@ impl Workspace {
                         Intent::SwitchHost(i),
                     );
                     entry.current = i == self.active;
-                    entry
+                    // The host's identity: a wake that renames or removes hosts never hands
+                    // Enter another one.
+                    entry.id = Some(format!("host:{}", self.hosts[i].id.0).into());
+                    let key = matching::label(&query, &mut entry)?;
+                    Some((entry, key))
                 })
                 .collect();
+            return matching::rank_in_groups(rows);
         }
         if matches!(panel.kind, PanelKind::MovePane) {
             let Some(target) = &panel.target else {
                 return Vec::new();
             };
-            return self.hosts[target.host]
+            let rows = self.hosts[target.host]
                 .model
                 .views
                 .get(&target.session)
@@ -987,12 +982,16 @@ impl Workspace {
                         w,
                         self.generated_titles(),
                     );
-                    title
-                        .to_lowercase()
-                        .contains(&lower)
-                        .then(|| Entry::new(title, "", "", Intent::MovePaneTo(id)))
+                    // The tab's identity: a wake that renames, reorders or closes tabs never
+                    // moves the pane into a tab the keyboard did not pick.
+                    let row = format!("move-to:{id}");
+                    let mut entry = Entry::new(title, "", "", Intent::MovePaneTo(id));
+                    entry.id = Some(row.into());
+                    let key = matching::label(&query, &mut entry)?;
+                    Some((entry, key))
                 })
                 .collect();
+            return matching::rank_in_groups(rows);
         }
         if matches!(panel.kind, PanelKind::ShortcutMenu) {
             return self.shortcut_menu_entries();
@@ -1166,6 +1165,8 @@ impl Workspace {
         }
         // A typed switcher query names a new session wherever it is created.
         let named = (!query.is_empty()).then(|| query.clone());
+        // The sessions and tabs a search found, best first within each group.
+        let mut found = Vec::new();
         if !pane_only && (sessions_only || !query.is_empty()) {
             for (index, host) in self.hosts.iter().enumerate() {
                 let label = &self.settings.hosts[index].label;
@@ -1214,15 +1215,13 @@ impl Workspace {
                         e.detail = word.into_owned();
                         e.tone = Some(tone);
                     }
-                    if format!("{} {label}", e.label)
-                        .to_lowercase()
-                        .contains(&lower)
-                    {
-                        entries.push(e);
+                    // By its name, or every session of a host by the host's.
+                    if let Some(key) = matching::label_or_fields(&query, &mut e, label) {
+                        found.push((e, key));
                     }
                 }
                 if sessions_only
-                    && (query.is_empty() || label.to_lowercase().contains(&lower))
+                    && (query.is_empty() || fuzzy::fold(label).contains(&fuzzy::fold(&query)))
                     && (!host.model.connected || host.model.sessions.is_empty())
                 {
                     let mut e = if host.model.connected {
@@ -1241,7 +1240,9 @@ impl Workspace {
                     e.group_name = Some(label.clone());
                     e.group_icon = Some(self.host_icon(index));
                     e.group_create = create;
-                    entries.push(e);
+                    let kind = if host.model.connected { "new" } else { "retry" };
+                    e.id = Some(format!("{kind}:{}", host.id.0).into());
+                    found.push((e, matching::UNLIT));
                 }
             }
         }
@@ -1264,18 +1265,17 @@ impl Workspace {
                     )
                     .group_named(place);
                     e.current = view.active_window_id.as_ref() == Some(id);
-                    entries.push(e);
+                    e.id = Some(format!("tab:{}:{id}", self.hosts[self.active].id.0).into());
+                    // By its name, or every tab by "tab" or the place they are in.
+                    let place = format!("{} {}", e.detail, e.group);
+                    if let Some(key) = matching::label_or_fields(&query, &mut e, &place) {
+                        found.push((e, key));
+                    }
                 }
             }
         }
+        entries.extend(matching::rank_in_groups(found));
         self.shortcut_details(&mut entries);
-        if !sessions_only {
-            entries.retain(|e| {
-                format!("{} {} {}", e.label, e.detail, e.group)
-                    .to_lowercase()
-                    .contains(&lower)
-            });
-        }
         // Commands: its rows first, then the sessions and tabs a search found.
         if !sessions_only && !pane_only {
             let mut commands = self.command_entries(&query);

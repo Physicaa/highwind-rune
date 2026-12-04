@@ -158,6 +158,37 @@ fn choose(rt: &mut Runtime<Workspace>, control: &str, label: &str) {
 }
 
 #[test]
+fn the_font_picker_finds_families_by_abbreviation_best_first() {
+    let mut rt = settings_on(TERMINAL, |_| {});
+    tap(&mut rt, "font-choose");
+    press(&mut rt, Key::Tab);
+    settle(&mut rt);
+    assert_eq!(listed(&rt), ALL);
+    type_text(&mut rt, "jbm");
+    assert_eq!(listed(&rt), ["JetBrainsMono Nerd Font"]);
+    // The row is still one label for assistive technology, and one text element.
+    let label = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.text.as_deref() == Some("JetBrainsMono Nerd Font"));
+    assert!(label.is_some(), "the label is drawn whole");
+    for _ in 0..3 {
+        press(&mut rt, Key::Backspace);
+    }
+    // A word inside each name: best placed first, not alphabetical. JetBrainsMono's is
+    // furthest in, so it is last.
+    type_text(&mut rt, "nerd");
+    assert_eq!(
+        listed(&rt),
+        [
+            "Symbols Nerd Font",
+            "Hack Nerd Font Mono",
+            "JetBrainsMono Nerd Font"
+        ]
+    );
+}
+
+#[test]
 fn the_font_picker_opens_under_its_button_on_monospaced_with_the_font_in_use_selected() {
     let mut rt = settings_on(TERMINAL, |_| {});
     let before = rt.state.settings.font_fallbacks.clone();

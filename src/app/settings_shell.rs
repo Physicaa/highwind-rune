@@ -7,7 +7,7 @@ use super::{
     settings_kit::{INSET, on_return, search_box},
     settings_nav::{HEADER, PAGE_INSET},
     theme::*,
-    widgets::{glyph, highlight},
+    widgets::{glyph, highlight, match_spans},
     workspace::Workspace,
 };
 use rune::{Cursor, El, Icon, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text};
@@ -252,6 +252,13 @@ fn results(s: &Workspace) -> El {
             text(hit.label.clone())
                 .font(if selected { medium(13.) } else { ui(13.) })
                 .color(rgb(ink()))
+                .spans(match_spans(
+                    &hit.label,
+                    &hit.highlights,
+                    true,
+                    false,
+                    selected,
+                ))
                 .max_lines(2),
         );
         if !hit.place.is_empty() {

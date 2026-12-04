@@ -2612,11 +2612,20 @@ impl Workspace {
             None
         };
         self.panel = Some(panel);
-        if let Some(first) = self.entries().iter().position(|e| e.enabled) {
+        let entries = self.entries();
+        if let Some(first) = entries.iter().position(|e| e.enabled) {
             if self.session_inspector_open() {
                 self.select_row(first);
             } else {
-                self.panel.as_mut().unwrap().selected = first;
+                // The row it opens on is the keyboard's: a wake before the first key keeps
+                // Enter on it (`restore_row_selection`).
+                let row = entries[first]
+                    .id
+                    .as_deref()
+                    .map(|id| (first, id.to_owned()));
+                let panel = self.panel.as_mut().unwrap();
+                panel.selected = first;
+                panel.row = row;
             }
         }
         self.refresh_session_inspector_watches();

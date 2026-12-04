@@ -2,6 +2,7 @@
 //! Rex server answers over the tailnet (built-in Tailscale, `tailscale serve`, or a listener on
 //! its tailnet address) is attached to directly; any other is reached by forwarding its Rex
 //! socket over SSH as a user you name (Tailscale SSH needs no keys).
+use super::matching;
 use super::panel::{Entry, Form, Intent, PanelKind};
 use super::theme::*;
 use super::workspace::Workspace;
@@ -201,7 +202,12 @@ impl Workspace {
             }
         }
         self.discovery.started = None;
-        self.query_changed();
+        // A rescan keeps the machine the keyboard is on; a first list selects its top row.
+        if self.panel.as_ref().is_some_and(|p| p.row.is_some()) {
+            self.restore_row_selection();
+        } else {
+            self.query_changed();
+        }
     }
 
     pub fn apply_probe(&mut self, generation: u64, address: &str, probe: Probe) {
@@ -216,6 +222,8 @@ impl Workspace {
         {
             c.probe = Some(probe);
         }
+        // A check that moves a machine into Rex servers moves the highlight with its row.
+        self.restore_row_selection();
     }
 
     /// The saved hosts that reach `machine`, by their endpoints' host names.
@@ -379,7 +387,7 @@ impl Workspace {
     /// The Add host list: Rex servers first, then the rest of the tailnet, then machines that
     /// are offline, each group under its icon; the footer takes an endpoint by hand. A machine
     /// already added stays listed, marked, so another login to it can be added.
-    pub fn discovery_entries(&self, lower: &str) -> Vec<Entry> {
+    pub fn discovery_entries(&self, query: &str) -> Vec<Entry> {
         let mut rex = Vec::new();
         let mut online = Vec::new();
         let mut offline = Vec::new();
@@ -387,17 +395,6 @@ impl Workspace {
             let m = &c.machine;
             // This machine's Rex is the local socket; iPhones and iPads run no Rex or sshd.
             if m.this_machine || m.is_ios() {
-                continue;
-            }
-            if !format!(
-                "{} {} {}",
-                m.name,
-                m.address,
-                m.host_name.as_deref().unwrap_or("")
-            )
-            .to_lowercase()
-            .contains(lower)
-            {
                 continue;
             }
             let words = self.machine_words(c);
@@ -416,6 +413,16 @@ impl Workspace {
                 _ => &MOON,
             });
             e.current = !words.added.is_empty();
+            // The machine's identity: a rescan that reorders or drops machines never hands
+            // Enter another one.
+            e.id = Some(format!("machine:{}", m.address).into());
+            // By its name, or by its address or DNS name as typed: letters scattered through
+            // an address are not a search for it.
+            let address = format!("{} {}", m.address, m.host_name.as_deref().unwrap_or(""));
+            let Some(key) = matching::label_or_fields(query, &mut e, &address) else {
+                continue;
+            };
+            let e = (e, key);
             match words.group {
                 REX_SERVERS => rex.push(e),
                 TAILNET => online.push(e),
@@ -425,6 +432,7 @@ impl Workspace {
         let mut entries = rex;
         entries.extend(online);
         entries.extend(offline);
+        let mut entries = matching::rank_in_groups(entries);
         let mut manual = Entry::new("Enter an endpoint…", "", "", Intent::AddHostManually);
         manual.footer = true;
         entries.push(manual);
