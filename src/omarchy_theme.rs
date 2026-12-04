@@ -128,23 +128,44 @@ pub struct Stamp {
 pub struct Watcher {
     paths: OmarchyPaths,
     last: Option<Stamp>,
+    had_theme: bool,
+    missing_streak: u8,
 }
 
 impl Watcher {
     pub fn new(paths: OmarchyPaths) -> Self {
-        Self { paths, last: None }
+        Self {
+            paths,
+            last: None,
+            had_theme: false,
+            missing_streak: 0,
+        }
     }
 
     /// `Some(theme)` the first time and whenever the theme changed on disk since the last
     /// call; the inner `None` means Omarchy's theme is gone or unreadable.
+    /// A single missing poll while a theme was loaded is ignored so Omarchy's `rm -rf` /
+    /// `mv` swap never flashes a fallback theme.
     #[allow(clippy::option_option)]
     pub fn poll(&mut self) -> Option<Option<ResolvedTheme>> {
         let stamp = self.paths.stamp();
         if self.last.as_ref() == Some(&stamp) {
             return None;
         }
+        if let Some(theme) = self.paths.load() {
+            self.last = Some(stamp);
+            self.had_theme = true;
+            self.missing_streak = 0;
+            return Some(Some(theme));
+        }
+        if self.had_theme && self.missing_streak == 0 {
+            self.missing_streak = 1;
+            return None;
+        }
         self.last = Some(stamp);
-        Some(self.paths.load())
+        self.had_theme = false;
+        self.missing_streak = 0;
+        Some(None)
     }
 }
 
@@ -591,8 +612,10 @@ bright_magenta = "#bb9af7"
             );
         }
 
-        // Theme removed: reported once as gone.
+        // Theme removed: a single transient miss (mid rm-rf/mv swap) is absorbed,
+        // and the second consecutive miss reports it gone once.
         std::fs::remove_dir_all(current.join("theme")).unwrap();
+        assert!(watcher.poll().is_none(), "absorb one transient swap poll");
         assert!(matches!(watcher.poll(), Some(None)));
         assert!(watcher.poll().is_none());
     }

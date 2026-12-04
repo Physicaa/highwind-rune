@@ -277,3 +277,134 @@ fn pickers_offer_omarchy_once_it_has_a_theme() {
     assert_eq!(rt.state.chrome.palette.ground, 0x1a1b26);
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
+
+#[test]
+fn apply_theme_uses_cached_omarchy_without_reading_home() {
+    let mut ws = workspace();
+    let choice = TerminalThemeChoice::Named(rex_rune::omarchy_theme::TERMINAL_ID.into());
+    // Without a cached Omarchy theme, apply_theme fails cleanly rather than reading $HOME.
+    assert!(ws.apply_theme(choice.clone()).is_err());
+
+    let theme = omarchy("background = \"#1a1b26\"\nforeground = \"#a9b1d6\"\n");
+    let mut tx = rune::Tx::default();
+    ws.omarchy_changed(Some(theme.clone()), &mut tx);
+    ws.apply_theme(choice).expect("resolves from cache");
+    assert_eq!(ws.term_theme.as_ref(), Some(&theme.terminal));
+    std::fs::remove_file(&ws.settings_path).ok();
+}
+
+#[test]
+fn dragging_grouped_sessions_reorders_within_their_project_only() {
+    // Interleaved server order: web ("a"), scratch ("b"), highwind ("c", "d").
+    // On screen, highwind ("c", "d") renders ABOVE web ("a") and scratch ("b").
+    let mut ws = sidebar_with(
+        REGISTRY,
+        vec![
+            labelled("a", "web · home page"),
+            labelled("b", "scratch"),
+            labelled("c", "highwind · first"),
+            labelled("d", "highwind · second"),
+        ],
+    );
+    let host = capture_host(&mut ws, 0);
+    ws.hosts[0].model.connected = true;
+    ws.hosts[0].model.connection_epoch = 7;
+    ws.hosts[0].model.protocol.api_revision = Some(22);
+    ws.hosts[0].model.sessions = vec![
+        labelled("a", "web · home page"),
+        labelled("b", "scratch"),
+        labelled("c", "highwind · first"),
+        labelled("d", "highwind · second"),
+    ];
+    let mut rt = runtime(ws);
+    for _ in 0..40 {
+        rt.frame(1. / 60.);
+    }
+    host.try_iter().count();
+
+    let rect = |rt: &Runtime<Workspace>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .rect
+    };
+    let at = |rt: &Runtime<Workspace>, key: &str, fx: f32, fy: f32| {
+        let [x, y, w, h] = rect(rt, key);
+        (x + w * fx, y + h * fy)
+    };
+    let move_drops = |rx: &flume::Receiver<HostCommand>| -> Vec<(String, Option<String>)> {
+        rx.try_iter()
+            .filter_map(|cmd| match cmd {
+                HostCommand::LayoutDrop { operation, .. } => {
+                    let (method, payload) = operation.wire();
+                    assert_eq!(method, "session.move");
+                    Some((
+                        payload["session_id"].as_str().unwrap().to_owned(),
+                        payload["before_session_id"].as_str().map(str::to_owned),
+                    ))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Drag "highwind · second" ("d") above "highwind · first" ("c").
+    let from = at(&rt, "session:0:d", 0.5, 0.5);
+    let to = at(&rt, "session:0:c", 0.5, 0.2);
+    rt.pointer_move(from.0, from.1);
+    rt.pointer_down(from.0, from.1);
+    rt.frame(1. / 60.);
+    rt.pointer_move(to.0, to.1);
+    rt.frame(1. / 60.);
+    assert!(
+        has(&rt, "drag-insertion"),
+        "insertion bar appears inside the project"
+    );
+    rt.pointer_up(to.0, to.1);
+    rt.frame(1. / 60.);
+    assert_eq!(
+        move_drops(&host),
+        vec![("d".into(), Some("c".into()))],
+        "moves d before c in server order"
+    );
+
+    // 2. Drag "highwind · first" ("c") below "highwind · second" ("d").
+    let from = at(&rt, "session:0:c", 0.5, 0.5);
+    let to = at(&rt, "session:0:d", 0.5, 0.85);
+    rt.pointer_move(from.0, from.1);
+    rt.pointer_down(from.0, from.1);
+    rt.frame(1. / 60.);
+    rt.pointer_move(to.0, to.1);
+    rt.frame(1. / 60.);
+    assert!(
+        has(&rt, "drag-insertion"),
+        "insertion bar appears at end of project"
+    );
+    rt.pointer_up(to.0, to.1);
+    rt.frame(1. / 60.);
+    assert_eq!(
+        move_drops(&host),
+        vec![("c".into(), None)],
+        "moves c after d within its project group"
+    );
+
+    // 3. Dragging "highwind · first" ("c") over another project ("web · home page", "a")
+    // must not arm a drop bar or emit a cross-project session.move.
+    let from = at(&rt, "session:0:c", 0.5, 0.5);
+    let other = at(&rt, "session:0:a", 0.5, 0.5);
+    rt.pointer_move(from.0, from.1);
+    rt.pointer_down(from.0, from.1);
+    rt.frame(1. / 60.);
+    rt.pointer_move(other.0, other.1);
+    rt.frame(1. / 60.);
+    assert!(
+        !has(&rt, "drag-insertion"),
+        "no drop target outside own project"
+    );
+    rt.pointer_up(other.0, other.1);
+    rt.frame(1. / 60.);
+    assert!(move_drops(&host).is_empty());
+
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}

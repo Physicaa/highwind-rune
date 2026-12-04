@@ -242,11 +242,6 @@ impl ThemeDirs {
             TerminalThemeChoice::FollowServer => None,
             TerminalThemeChoice::RexDefault => Some(TerminalTheme::default()),
             TerminalThemeChoice::FollowChrome => Some(paired.clone()),
-            TerminalThemeChoice::Named(id) if id == crate::omarchy_theme::TERMINAL_ID => Some(
-                crate::omarchy_theme::load_current()
-                    .ok_or_else(|| anyhow::anyhow!("Omarchy has no current theme"))?
-                    .terminal,
-            ),
             TerminalThemeChoice::Named(id) => Some(match builtin(id) {
                 Some(builtin) => builtin.theme(),
                 None => self.load(id)?,

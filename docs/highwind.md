@@ -48,7 +48,7 @@ by prefix). The sidebar then lists, for each host on this machine (`unix://`):
 2. **Sin proyecto** with the rest.
 
 Rows are the ordinary session rows: click, the session menu (rename edits the full label),
-close, drag to reorder and the switcher's search all work as before. Without a registry, with
+close, drag to reorder within a project group and the switcher's search all work as before. Without a registry, with
 no projects, or when no session matches, the sidebar is the usual flat list. Remote hosts
 keep the flat list: the registry is the file of the host that serves it, and this client can
 read only its own. The file is polled like the theme, so edits from the bar show up live.

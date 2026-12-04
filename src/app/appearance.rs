@@ -55,8 +55,10 @@ impl ChromeState {
         ];
         let mut library = ThemeLibrary::selected(&themes_dir_for(path), dirs, &slots);
         // Read only when chosen, so the first frame already has its colours.
-        let omarchy = slots
-            .contains(&&ChromeTheme::Omarchy)
+        let wants_omarchy = slots.contains(&&ChromeTheme::Omarchy)
+            || settings.terminal_theme
+                == TerminalThemeChoice::Named(rex_rune::omarchy_theme::TERMINAL_ID.into());
+        let omarchy = wants_omarchy
             .then(rex_rune::omarchy_theme::load_current)
             .flatten();
         library.set_omarchy(omarchy.clone());
