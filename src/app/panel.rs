@@ -5,7 +5,7 @@ use super::tabs::{TabAction, TabTarget};
 use super::theme::{MONITOR, SERVER};
 use super::workspace::{HostId, Workspace};
 use rex_rune::{
-    layers,
+    fuzzy, layers,
     settings::{ChromeTheme, TerminalThemeChoice},
     terminal_theme::{BUILTIN_PREFIX, BUILTINS},
 };
@@ -830,13 +830,13 @@ impl Workspace {
     }
 
     /// The server's own colours, the built-in themes, then the dark and the light Ghostty
-    /// themes, each kept when its name matches `lower`, best match first in its group.
-    fn theme_entries(&self, lower: &str) -> Vec<Entry> {
+    /// themes, each kept when its name matches `query`, best match first in its group.
+    fn theme_entries(&self, query: &str) -> Vec<Entry> {
         let current = &self.settings.terminal_theme;
         let mut entries = Vec::new();
         let mut add = |label: &str, detail: &str, group: &str, choice: TerminalThemeChoice| {
             let mut e = Entry::new(label, detail, group, Intent::Theme(choice.clone()));
-            if let Some(key) = matching::label(lower, &mut e) {
+            if let Some(key) = matching::label(query, &mut e) {
                 e.current = *current == choice;
                 entries.push((e, key));
             }
@@ -899,10 +899,10 @@ impl Workspace {
             return self.font_entries(pick);
         }
         if matches!(panel.kind, PanelKind::Themes) {
-            return self.theme_entries(&lower);
+            return self.theme_entries(&query);
         }
         if matches!(panel.kind, PanelKind::Discover) {
-            return self.discovery_entries(&lower);
+            return self.discovery_entries(&query);
         }
         if let PanelKind::Chromes(slot) = panel.kind {
             let (current, _) = self.chrome_choice(slot);
@@ -915,19 +915,8 @@ impl Workspace {
                 .filter_map(|(group, id, theme)| {
                     let mut entry = Entry::new(&theme.name, "", group, Intent::Chrome(id.clone()));
                     entry.current = id == current;
-                    let search = format!(
-                        "{} {} {group} {}",
-                        id.id(),
-                        theme.name,
-                        theme.palette.scheme()
-                    )
-                    .to_lowercase();
-                    let key = matching::label(&lower, &mut entry).or_else(|| {
-                        lower
-                            .split_whitespace()
-                            .all(|word| search.contains(word))
-                            .then_some(matching::UNLIT)
-                    })?;
+                    let fields = format!("{} {group} {}", id.id(), theme.palette.scheme());
+                    let key = matching::label_or_fields(&query, &mut entry, &fields)?;
                     Some((entry, key))
                 })
                 .collect();
@@ -961,7 +950,10 @@ impl Workspace {
                         Intent::SwitchHost(i),
                     );
                     entry.current = i == self.active;
-                    let key = matching::label(&lower, &mut entry)?;
+                    // The host's identity: a wake that renames or removes hosts never hands
+                    // Enter another one.
+                    entry.id = Some(format!("host:{}", self.hosts[i].id.0).into());
+                    let key = matching::label(&query, &mut entry)?;
                     Some((entry, key))
                 })
                 .collect();
@@ -990,8 +982,12 @@ impl Workspace {
                         w,
                         self.generated_titles(),
                     );
+                    // The tab's identity: a wake that renames, reorders or closes tabs never
+                    // moves the pane into a tab the keyboard did not pick.
+                    let row = format!("move-to:{id}");
                     let mut entry = Entry::new(title, "", "", Intent::MovePaneTo(id));
-                    let key = matching::label(&lower, &mut entry)?;
+                    entry.id = Some(row.into());
+                    let key = matching::label(&query, &mut entry)?;
                     Some((entry, key))
                 })
                 .collect();
@@ -1220,17 +1216,12 @@ impl Workspace {
                         e.tone = Some(tone);
                     }
                     // By its name, or every session of a host by the host's.
-                    if let Some(key) = matching::label(&lower, &mut e).or_else(|| {
-                        label
-                            .to_lowercase()
-                            .contains(&lower)
-                            .then_some(matching::UNLIT)
-                    }) {
+                    if let Some(key) = matching::label_or_fields(&query, &mut e, label) {
                         found.push((e, key));
                     }
                 }
                 if sessions_only
-                    && (query.is_empty() || label.to_lowercase().contains(&lower))
+                    && (query.is_empty() || fuzzy::fold(label).contains(&fuzzy::fold(&query)))
                     && (!host.model.connected || host.model.sessions.is_empty())
                 {
                     let mut e = if host.model.connected {
@@ -1272,11 +1263,10 @@ impl Workspace {
                     )
                     .group_named(place);
                     e.current = view.active_window_id.as_ref() == Some(id);
+                    e.id = Some(format!("tab:{}:{id}", self.hosts[self.active].id.0).into());
                     // By its name, or every tab by "tab" or the place they are in.
-                    let place = format!("{} {}", e.detail, e.group).to_lowercase();
-                    if let Some(key) = matching::label(&lower, &mut e)
-                        .or_else(|| place.contains(&lower).then_some(matching::UNLIT))
-                    {
+                    let place = format!("{} {}", e.detail, e.group);
+                    if let Some(key) = matching::label_or_fields(&query, &mut e, &place) {
                         found.push((e, key));
                     }
                 }

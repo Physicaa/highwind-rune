@@ -99,7 +99,7 @@ struct HayChar {
     source: char,
 }
 
-fn fold(haystack: &str) -> Vec<HayChar> {
+fn fold_hay(haystack: &str) -> Vec<HayChar> {
     haystack
         .char_indices()
         .flat_map(|(start, source)| {
@@ -114,6 +114,14 @@ fn fold(haystack: &str) -> Vec<HayChar> {
 
 fn fold_query(query: &str) -> Vec<char> {
     query.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// `text` in lower case one character at a time, as this module compares text: every list
+/// that matches literally beside a fuzzy match folds both sides with this, so the two never
+/// disagree. Unlike `str::to_lowercase` it has no context rules, so `ΟΣ` folds to `οσ` here
+/// as a name and as a query.
+pub fn fold(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
 }
 
 /// What a match at each place earns before runs: the start of the name, after a separator,
@@ -150,20 +158,28 @@ fn reachable(score: i32) -> bool {
 }
 
 /// The score of placing the query at `at` (indices into `hay`, increasing), as the tables
-/// would count it.
+/// would count it. Counted wide and saturated, as a run past the tables' limits can be
+/// longer than an `i32` of points.
 fn score_of(at: &[usize], len: usize, bonus: &[i32]) -> i32 {
     let (Some(&first), Some(&last)) = (at.first(), at.last()) else {
         return 0;
     };
-    let mut score = first as i32 * SCORE_GAP_LEADING + bonus[first];
+    let wide = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    let mut score = wide(first)
+        .saturating_mul(SCORE_GAP_LEADING.into())
+        .saturating_add(bonus[first].into());
     for pair in at.windows(2) {
-        score += if pair[1] == pair[0] + 1 {
-            SCORE_MATCH_CONSECUTIVE
+        let step = if pair[1] == pair[0] + 1 {
+            SCORE_MATCH_CONSECUTIVE.into()
         } else {
-            (pair[1] - pair[0] - 1) as i32 * SCORE_GAP_INNER + bonus[pair[1]]
+            wide(pair[1] - pair[0] - 1)
+                .saturating_mul(SCORE_GAP_INNER.into())
+                .saturating_add(bonus[pair[1]].into())
         };
+        score = score.saturating_add(step);
     }
-    score + (len - 1 - last) as i32 * SCORE_GAP_TRAILING
+    score = score.saturating_add(wide(len - 1 - last).saturating_mul(SCORE_GAP_TRAILING.into()));
+    i32::try_from(score).unwrap_or(if score < 0 { i32::MIN } else { i32::MAX })
 }
 
 fn build(at: &[usize], hay: &[HayChar], bonus: &[i32], score: i32) -> Match {
@@ -259,10 +275,13 @@ fn align(query: &[char], hay: &[HayChar], bonus: &[i32]) -> (i32, Vec<usize>) {
                 || (here == m[at]
                     && (j == 0 || !reachable(m[at - 1]) || here > m[at - 1] + gap(i)));
             if take {
+                // The run is required only where nothing else scores as well: where a gap
+                // before this character ties it, the earlier placement may be kept.
                 required = i > 0
                     && j > 0
                     && reachable(d[at - len - 1])
-                    && here == d[at - len - 1] + SCORE_MATCH_CONSECUTIVE;
+                    && here == d[at - len - 1] + SCORE_MATCH_CONSECUTIVE
+                    && !(reachable(m[at - len - 1]) && here == m[at - len - 1] + bonus[j]);
                 placed[i] = j;
                 break;
             }
@@ -289,7 +308,7 @@ fn match_folded(query: &[char], hay: &[HayChar], bonus: &[i32]) -> Option<Match>
 /// None where they are not all there. An empty query matches with nothing placed. Past the
 /// length limits, only the query as one run matches.
 pub fn match_str(query: &str, haystack: &str) -> Option<Match> {
-    let hay = fold(haystack);
+    let hay = fold_hay(haystack);
     match_folded(&fold_query(query), &hay, &bonuses(&hay))
 }
 
@@ -297,7 +316,7 @@ pub fn match_str(query: &str, haystack: &str) -> Option<Match> {
 /// matches, as that run where a scattered placement would not be shown.
 pub fn match_crisp(query: &str, haystack: &str) -> Option<Match> {
     let query = fold_query(query);
-    let hay = fold(haystack);
+    let hay = fold_hay(haystack);
     let bonus = bonuses(&hay);
     let found = match_folded(&query, &hay, &bonus)?;
     if found.is_crisp(query.len()) {

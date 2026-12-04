@@ -385,7 +385,7 @@ fn rank(
     more: &str,
 ) -> Option<(u8, matching::Key, Vec<Range<usize>>)> {
     let shown = label;
-    let label = label.to_lowercase();
+    let label = fuzzy::fold(label);
     let named: Vec<&str> = label
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -396,7 +396,12 @@ fn rank(
         fuzzy::match_crisp(query, shown).filter(|found| found.contiguous || found.word_starts)
     };
     let whole = initials(query);
-    let each: Vec<Option<fuzzy::Match>> = words.iter().map(|word| initials(word)).collect();
+    // More words than a query has characters to match are not matched one by one.
+    let each: Vec<Option<fuzzy::Match>> = if words.len() <= fuzzy::MAX_QUERY_CHARS {
+        words.iter().map(|word| initials(word)).collect()
+    } else {
+        vec![None; words.len()]
+    };
     let lit = || match &whole {
         Some(found) => found.ranges(shown),
         None => fuzzy::merge_ranges(
@@ -426,14 +431,20 @@ fn rank(
         let key = fuzzy::rank_key(found, shown.chars().count());
         return Some((4, key, lit()));
     } else if each.iter().all(Option::is_some) {
-        let score = each.iter().flatten().map(|f| f.score).sum();
-        let span = each.iter().flatten().map(|f| f.span).sum();
+        let score = each
+            .iter()
+            .flatten()
+            .fold(0i32, |sum, f| sum.saturating_add(f.score));
+        let span = each
+            .iter()
+            .flatten()
+            .fold(0usize, |sum, f| sum.saturating_add(f.span));
         let key = (std::cmp::Reverse(score), span, shown.chars().count());
         return Some((4, key, lit()));
     } else {
         // Words the row's helper, section or page hold are not on screen, so they are found
         // as typed.
-        let more = more.to_lowercase();
+        let more = fuzzy::fold(more);
         if !words
             .iter()
             .zip(&each)
@@ -449,7 +460,7 @@ fn rank(
 /// Pages by title and keywords, rows by label, helper and section. Best match first;
 /// equal ranks keep the sidebar order and each page's row order.
 fn search(index: &[Indexed], query: &str, ssh_available: bool) -> Vec<Hit> {
-    let query = query.trim().to_lowercase();
+    let query = fuzzy::fold(query.trim());
     let words: Vec<&str> = query.split_whitespace().collect();
     if words.is_empty() {
         return Vec::new();

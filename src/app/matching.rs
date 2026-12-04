@@ -2,6 +2,10 @@
 //! its label as typed or as an abbreviation of its words. Within each of the list's groups,
 //! which keep their order, labels that start with the query come first in the list's order,
 //! then the rest best match first. An empty query leaves the list as it is.
+//!
+//! Queries are passed as typed (trimmed): every comparison here folds both sides with
+//! `fuzzy::fold`, the matcher's own lower case, so a literal check and a fuzzy one never
+//! disagree about a name (`ΟΣ` finds `ΟΣ`).
 use super::panel::Entry;
 use rex_rune::fuzzy;
 use std::{cmp::Reverse, ops::Range};
@@ -26,7 +30,7 @@ pub fn find(query: &str, label: &str) -> Option<(Key, Vec<Range<usize>>)> {
         return Some((PREFIX, Vec::new()));
     }
     let found = fuzzy::match_crisp(query, label)?;
-    let key = if label.to_lowercase().starts_with(&query.to_lowercase()) {
+    let key = if fuzzy::fold(label).starts_with(&fuzzy::fold(query)) {
         PREFIX
     } else {
         fuzzy::rank_key(&found, label.chars().count())
@@ -39,6 +43,25 @@ pub fn label(query: &str, entry: &mut Entry) -> Option<Key> {
     let (key, highlights) = find(query, &entry.label)?;
     entry.highlights = highlights;
     Some(key)
+}
+
+/// [`label`], or a row found by what it shows or carries beside its label (`fields`: a
+/// host's name, a tab's place, a theme's ID), with nothing lit: the query as typed is in
+/// them, or each of its words is in the label or in them ("dev tab", "s-label test-0").
+pub fn label_or_fields(query: &str, entry: &mut Entry, fields: &str) -> Option<Key> {
+    if let Some(key) = label(query, entry) {
+        return Some(key);
+    }
+    let (query, name, fields) = (
+        fuzzy::fold(query),
+        fuzzy::fold(&entry.label),
+        fuzzy::fold(fields),
+    );
+    (fields.contains(&query)
+        || query
+            .split_whitespace()
+            .all(|word| name.contains(word) || fields.contains(word)))
+    .then_some(UNLIT)
 }
 
 /// The rows best match first within each run of one group, the runs in their order. Ties

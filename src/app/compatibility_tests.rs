@@ -686,3 +686,47 @@ fn shortcuts_show_unbound_supported_actions_without_pretending_unsupported_ones_
     }
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
+
+#[test]
+fn move_pane_to_tab_enter_moves_into_the_tab_the_keyboard_picked_across_a_wake() {
+    let (mut ws, rx) = tabbed_workspace("split");
+    let logs = json!({"window_id": "logs", "label": "logs", "focused_block_id": "block:d",
+        "layers": [{"kind": "tiled", "layout": {"block_id": "block:d"},
+            "blocks": [{"block_id": "block:d"}]}]});
+    let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+    view.windows
+        .push(serde_json::from_value(logs).expect("a window"));
+    run(&mut ws, "pane.move_to_tab", Value::Null);
+    let labels =
+        |ws: &Workspace| -> Vec<String> { ws.entries().into_iter().map(|e| e.label).collect() };
+    assert_eq!(labels(&ws), ["server", "logs"]);
+    ws.select_row(1);
+
+    // Another client moves logs first: the index the keyboard was on now names server.
+    let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+    let moved = view.windows.remove(2);
+    view.windows.insert(0, moved);
+    ws.restore_row_selection();
+    assert_eq!(labels(&ws), ["logs", "server"]);
+    ws.submit(&mut rune::Tx::default());
+    let calls = requests(&rx);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].0, "session.move_block");
+    assert_eq!(
+        calls[0].2["anchor_block_id"], "block:d",
+        "into logs, not server"
+    );
+
+    // The tab the keyboard picked closes: Enter moves the pane nowhere.
+    run(&mut ws, "pane.move_to_tab", Value::Null);
+    let at = labels(&ws).iter().position(|l| l == "logs").expect("logs");
+    ws.select_row(at);
+    let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+    view.windows
+        .retain(|w| w.window_id.as_deref() != Some("logs"));
+    ws.restore_row_selection();
+    assert_eq!(labels(&ws), ["server"]);
+    ws.submit(&mut rune::Tx::default());
+    assert!(requests(&rx).is_empty(), "nothing was moved");
+    assert!(ws.panel.is_some(), "the list stays open");
+}

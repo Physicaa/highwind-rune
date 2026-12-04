@@ -103,6 +103,10 @@ fn the_placement_shown_is_the_one_that_reads_as_words() {
 fn of_equal_places_the_earlier_is_shown() {
     let found = match_str("b", "a b b").unwrap();
     assert_eq!(found.positions, [2]);
+    // o at 1 then a gap, or a gap then o at 2 in a run with k: both score the same.
+    let found = match_str("bok", "book").unwrap();
+    assert_eq!(found.positions, [0, 1, 3]);
+    assert_eq!(found.score, score("bok", "book"));
     let found = match_str("ab", "ab ab").unwrap();
     assert_eq!(found.positions, [0, 1]);
 }
@@ -237,6 +241,30 @@ fn long_input_is_matched_as_a_run_without_the_tables() {
         let query = "q".repeat(len);
         assert!(match_str(&query, &"q".repeat(len - 1)).is_none());
     }
+}
+
+#[test]
+fn a_run_too_long_to_score_in_points_saturates() {
+    // Past two million characters a run's points no longer fit an i32.
+    let query = "a".repeat(2_200_000);
+    let hay = format!("é {query} z");
+    let found = match_str(&query, &hay).expect("the run");
+    assert_eq!(found.score, i32::MAX);
+    let ranges = found.ranges(&hay);
+    assert_ranges_valid(&ranges, &hay);
+    let spans: Vec<(usize, usize)> = ranges.iter().map(|r| (r.start, r.end)).collect();
+    assert_eq!(spans, [(3, 3 + query.len())], "é is two bytes");
+    let crisp = match_crisp(&query, &hay).expect("crisp");
+    assert_eq!(crisp.ranges(&hay), ranges);
+}
+
+#[test]
+fn fold_is_the_one_lower_case_both_sides_use() {
+    assert_eq!(fold("ΟΣ"), "οσ");
+    assert_eq!(fold("Rosé PINE"), "rosé pine");
+    let found = match_crisp("ΟΣ", "ΟΣ").expect("a name matches itself");
+    assert_eq!(highlighted(&found, "ΟΣ"), ["ΟΣ"]);
+    assert!(match_crisp(&fold("ΟΣ"), "ΟΣ").is_some());
 }
 
 /// A fixed-seed xorshift, so the property runs the same way every time.

@@ -185,7 +185,7 @@ impl Workspace {
     /// on the first one it can choose.
     fn list_fonts(&mut self) {
         let Some(pick) = self.font_pick() else { return };
-        let query = self.query().to_lowercase();
+        let query = self.query();
         let catalog = self.fonts.catalog.as_deref().unwrap_or_default();
         // Alphabetical; while something is typed, the names that start with it, still
         // alphabetical, then the best of the rest first.

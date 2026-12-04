@@ -380,7 +380,7 @@ impl Workspace {
     /// The Add host list: Rex servers first, then the rest of the tailnet, then machines that
     /// are offline, each group under its icon; the footer takes an endpoint by hand. A machine
     /// already added stays listed, marked, so another login to it can be added.
-    pub fn discovery_entries(&self, lower: &str) -> Vec<Entry> {
+    pub fn discovery_entries(&self, query: &str) -> Vec<Entry> {
         let mut rex = Vec::new();
         let mut online = Vec::new();
         let mut offline = Vec::new();
@@ -406,15 +406,13 @@ impl Workspace {
                 _ => &MOON,
             });
             e.current = !words.added.is_empty();
+            // The machine's identity: a rescan that reorders or drops machines never hands
+            // Enter another one.
+            e.id = Some(format!("machine:{}", m.address).into());
             // By its name, or by its address or DNS name as typed: letters scattered through
             // an address are not a search for it.
             let address = format!("{} {}", m.address, m.host_name.as_deref().unwrap_or(""));
-            let Some(key) = matching::label(lower, &mut e).or_else(|| {
-                format!("{} {address}", m.name)
-                    .to_lowercase()
-                    .contains(lower)
-                    .then_some(matching::UNLIT)
-            }) else {
+            let Some(key) = matching::label_or_fields(query, &mut e, &address) else {
                 continue;
             };
             let e = (e, key);

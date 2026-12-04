@@ -505,12 +505,29 @@ fn an_abbreviation_finds_its_command_first_and_lights_its_letters() {
 #[test]
 fn a_row_found_by_a_hidden_word_lights_only_what_its_label_holds() {
     let (mut ws, ..) = fixture();
-    // A keyword, or the shortcut as typed: nothing of the label is lit.
-    for query in ["quit", "ctrl shift d"] {
+    // A keyword, or the shortcut as typed: nothing of the label is lit, even where a key's
+    // letter is in it (T in New tab, F in Find, tab in Next tab).
+    for (query, row) in [
+        ("quit", "Close app"),
+        ("ctrl shift d", "Split right"),
+        ("ctrl shift t", "New tab"),
+        ("ctrl shift f", "Search terminal…"),
+        ("ctrl pagedown", "Next tab"),
+    ] {
         search(&mut ws, query);
+        let entries = ws.entries();
         assert!(
-            ws.entries().iter().all(|e| e.highlights.is_empty()),
-            "{query}"
+            entries.iter().any(|e| e.label == row),
+            "{query}: {:?}",
+            labels(&ws)
+        );
+        assert!(
+            entries.iter().all(|e| e.highlights.is_empty()),
+            "{query}: {:?}",
+            entries
+                .iter()
+                .map(|e| (&e.label, &e.highlights))
+                .collect::<Vec<_>>()
         );
     }
     // "pane" is only Close floating layer's group: Close alone is lit.
@@ -547,6 +564,16 @@ fn sessions_and_tabs_are_found_by_abbreviation_too() {
     let entries = ws.entries();
     let session = entries.iter().find(|e| e.label == "u-label").expect("u");
     assert!(session.highlights.is_empty());
+    // Words across a row's name and what it carries, as before: nothing lit.
+    for (query, row) in [("s-label test-0", "s-label"), ("dev tab", "dev")] {
+        search(&mut ws, query);
+        let entries = ws.entries();
+        let found = entries
+            .iter()
+            .find(|e| e.label == row && e.group != "Commands")
+            .unwrap_or_else(|| panic!("{query}: {:?}", labels(&ws)));
+        assert!(found.highlights.is_empty(), "{query}");
+    }
     std::fs::remove_file(&ws.settings_path).ok();
 }
 
@@ -610,6 +637,33 @@ fn fuzzy_highlights_draw() {
 }
 
 #[test]
+fn a_name_in_any_script_finds_itself_in_the_switcher_and_commands() {
+    let (mut ws, ..) = fixture();
+    ws.hosts[1].model.sessions = vec![rexrs::api::session::Session {
+        session_id: "greek".into(),
+        label: "ΟΣ".into(),
+    }];
+    // str::to_lowercase spells the last Σ as ς; the matcher's own fold does not.
+    for sessions_only in [true, false] {
+        ws.picker(sessions_only);
+        ws.panel.as_mut().unwrap().inputs[0] = rune::TextEdit::new("ΟΣ");
+        ws.query_changed();
+        let entries = ws.entries();
+        let row = entries
+            .iter()
+            .find(|e| e.label == "ΟΣ")
+            .unwrap_or_else(|| panic!("{sessions_only}: {:?}", labels(&ws)));
+        let lit: Vec<&str> = row
+            .highlights
+            .iter()
+            .map(|r| &row.label[r.clone()])
+            .collect();
+        assert_eq!(lit, ["ΟΣ"], "{sessions_only}");
+    }
+    std::fs::remove_file(&ws.settings_path).ok();
+}
+
+#[test]
 fn a_wake_that_reranks_a_search_keeps_the_keyboard_on_its_row() {
     let (mut ws, first, _) = fixture();
     search(&mut ws, "splr");
@@ -628,11 +682,47 @@ fn a_wake_that_reranks_a_search_keeps_the_keyboard_on_its_row() {
     let selected = ws.panel.as_ref().unwrap().selected;
     assert_eq!(ws.entries()[selected].label, "Split right");
     ws.submit(&mut rune::Tx::default());
+    let sent = requests(&first);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "session.new_split", "Enter ran Split right");
+    assert_eq!(sent[0].2["direction"], "horizontal");
+    std::fs::remove_file(&ws.settings_path).ok();
+}
+
+#[test]
+fn a_wake_that_removes_the_searched_row_leaves_enter_running_nothing() {
+    let (mut ws, first, second) = fixture();
+    server_map(&mut ws, Vec::new(), offered());
+    search(&mut ws, "pin");
+    assert_eq!(labels(&ws)[0], "Pin note");
+    // The host stops offering it: another row now sits where it was.
+    server_map(&mut ws, Vec::new(), Vec::new());
+    ws.restore_row_selection();
+    assert_ne!(labels(&ws).first().map(String::as_str), Some("Pin note"));
+    ws.submit(&mut rune::Tx::default());
+    assert_eq!(first.try_iter().count(), 0, "nothing was sent");
+    assert_eq!(second.try_iter().count(), 0, "nothing was sent");
     assert!(
-        !first
-            .try_iter()
-            .any(|c| matches!(c, HostCommand::Action { .. })),
-        "Enter ran Split right, not the action that took its place"
+        notices(&ws).contains(&"That row is no longer in the list. Nothing was changed."),
+        "{:?}",
+        notices(&ws)
+    );
+
+    // A tab found by its name is followed by its identity too.
+    search(&mut ws, "dev");
+    let at = labels(&ws)
+        .iter()
+        .position(|l| l == "dev")
+        .expect("tab dev");
+    ws.select_row(at);
+    let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+    view.windows
+        .retain(|w| w.window_id.as_deref() != Some("split"));
+    ws.restore_row_selection();
+    ws.submit(&mut rune::Tx::default());
+    assert!(
+        navigations(&first).is_empty(),
+        "no other tab was shown in its place"
     );
     std::fs::remove_file(&ws.settings_path).ok();
 }
