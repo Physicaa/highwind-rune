@@ -95,6 +95,16 @@ name = "rex-rune"
 path = "src/main.rs"
 required-features = ["ui"]
 
+# Highwind's build of the same app (`src/bin/highwind-rune.rs` includes `src/main.rs`):
+# the Omarchy theme and Highwind projects are in the shared sources, so `rex-rune` stays
+# intact for upstream's scripts and tests.
+[[bin]]
+name = "highwind-rune"
+path = "src/bin/highwind-rune.rs"
+required-features = ["ui"]
+# The same sources as `rex-rune`, whose test target already runs their tests.
+test = false
+
 [[bin]]
 name = "rex-probe"
 path = "src/bin/probe.rs"

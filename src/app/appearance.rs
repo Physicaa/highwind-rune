@@ -42,25 +42,33 @@ pub struct ChromeState {
     pub library: ThemeLibrary,
     pub palette: Arc<Palette>,
     system_dark: Option<bool>,
+    /// Highwind: Omarchy's current theme, as the watcher last read it.
+    pub omarchy: Option<ResolvedTheme>,
 }
 
 impl ChromeState {
     pub fn new(settings: &Settings, path: &Path, dirs: &ThemeDirs) -> Self {
-        let library = ThemeLibrary::selected(
-            &themes_dir_for(path),
-            dirs,
-            &[
-                &settings.chrome_theme,
-                &settings.dark_chrome_theme,
-                &settings.light_chrome_theme,
-            ],
-        );
+        let slots = [
+            &settings.chrome_theme,
+            &settings.dark_chrome_theme,
+            &settings.light_chrome_theme,
+        ];
+        let mut library = ThemeLibrary::selected(&themes_dir_for(path), dirs, &slots);
+        // Read only when chosen, so the first frame already has its colours.
+        let wants_omarchy = slots.contains(&&ChromeTheme::Omarchy)
+            || settings.terminal_theme
+                == TerminalThemeChoice::Named(rex_rune::omarchy_theme::TERMINAL_ID.into());
+        let omarchy = wants_omarchy
+            .then(rex_rune::omarchy_theme::load_current)
+            .flatten();
+        library.set_omarchy(omarchy.clone());
         let (id, theme) = library.resolve(active_slot(settings, true).chosen(settings));
         let palette = resolved_palette(id, theme);
         Self {
             library,
             palette,
             system_dark: None,
+            omarchy,
         }
     }
 
@@ -183,6 +191,7 @@ impl Workspace {
     pub fn open_chromes(&mut self, slot: ChromeSlot, tx: &mut Tx) {
         self.chrome.library =
             ThemeLibrary::scan(&themes_dir_for(&self.settings_path), &self.theme_dirs);
+        self.chrome.library.set_omarchy(self.chrome.omarchy.clone());
         self.sync_chrome(tx);
         self.open_panel(
             PanelKind::Chromes(slot),
@@ -194,5 +203,36 @@ impl Workspace {
             panel.selected = current;
             panel.reveal = true;
         }
+    }
+}
+
+impl Workspace {
+    /// Highwind: Omarchy switched theme (or its theme appeared or went away). A chrome slot
+    /// set to Omarchy and a terminal theme following it change at once; nothing else does.
+    /// Returns whether anything on screen changed.
+    pub fn omarchy_changed(&mut self, theme: Option<ResolvedTheme>, tx: &mut Tx) -> bool {
+        if self
+            .chrome
+            .omarchy
+            .as_ref()
+            .map(|t| (&t.palette, &t.terminal))
+            == theme.as_ref().map(|t| (&t.palette, &t.terminal))
+        {
+            return false;
+        }
+        self.chrome.omarchy = theme.clone();
+        self.chrome.library.set_omarchy(theme.clone());
+        let mut changed = self.sync_chrome(tx);
+        if self.settings.terminal_theme
+            == TerminalThemeChoice::Named(rex_rune::omarchy_theme::TERMINAL_ID.into())
+            && let Some(theme) = theme
+            && self.term_theme.as_ref() != Some(&theme.terminal)
+        {
+            tx.instant();
+            self.term_theme = Some(theme.terminal);
+            self.declare_theme();
+            changed = true;
+        }
+        changed
     }
 }

@@ -226,6 +226,9 @@ pub struct Workspace {
     pub discovery: super::discover::Discovery,
     /// The terminal theme this client declares, from Settings; none is Follow server.
     pub term_theme: Option<TerminalTheme>,
+    /// Highwind: the project registry the sidebar groups local sessions by. Empty until
+    /// the watcher in `app::run` reads it, so tests never see the user's file.
+    pub projects: rex_rune::highwind_projects::Registry,
     pub chrome: ChromeState,
     /// Where Ghostty themes are read from.
     pub theme_dirs: ThemeDirs,
@@ -346,10 +349,17 @@ impl Workspace {
             // Don't declare a provisional dark theme before the first native frame.
             (None, None)
         } else {
-            match theme_dirs.resolve(
-                &settings.terminal_theme,
-                &chrome.active_theme(&settings).terminal,
-            ) {
+            let resolved = match &settings.terminal_theme {
+                TerminalThemeChoice::Named(id) if id == rex_rune::omarchy_theme::TERMINAL_ID => {
+                    chrome
+                        .omarchy
+                        .as_ref()
+                        .map(|t| Some(t.terminal.clone()))
+                        .ok_or_else(|| anyhow::anyhow!("Omarchy has no current theme"))
+                }
+                choice => theme_dirs.resolve(choice, &chrome.active_theme(&settings).terminal),
+            };
+            match resolved {
                 Ok(theme) => (theme, None),
                 Err(error) => (None, Some(error)),
             }
@@ -459,6 +469,7 @@ impl Workspace {
             host_key: Default::default(),
             discovery: Default::default(),
             term_theme,
+            projects: Default::default(),
             chrome,
             theme_dirs,
             themes: Vec::new(),
@@ -1583,9 +1594,19 @@ impl Workspace {
     /// it; chrome palettes leave it alone from then on. Nothing changes when the theme can't
     /// be read.
     pub fn apply_theme(&mut self, choice: TerminalThemeChoice) -> anyhow::Result<()> {
-        self.term_theme = self
-            .theme_dirs
-            .resolve(&choice, &self.chrome.active_theme(&self.settings).terminal)?;
+        self.term_theme = match &choice {
+            TerminalThemeChoice::Named(id) if id == rex_rune::omarchy_theme::TERMINAL_ID => Some(
+                self.chrome
+                    .omarchy
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("Omarchy has no current theme"))?
+                    .terminal
+                    .clone(),
+            ),
+            _ => self
+                .theme_dirs
+                .resolve(&choice, &self.chrome.active_theme(&self.settings).terminal)?,
+        };
         self.settings.terminal_theme = choice;
         self.settings.terminal_theme_chosen = true;
         self.save();
@@ -1632,6 +1653,9 @@ impl Workspace {
             TerminalThemeChoice::FollowServer => "Follow server",
             TerminalThemeChoice::RexDefault => "Rex default colours",
             TerminalThemeChoice::FollowChrome => "Follow chrome",
+            TerminalThemeChoice::Named(id) if id == rex_rune::omarchy_theme::TERMINAL_ID => {
+                rex_rune::omarchy_theme::NAME
+            }
             TerminalThemeChoice::Named(id) => {
                 rex_rune::terminal_theme::builtin(id).map_or(id, |b| b.name)
             }

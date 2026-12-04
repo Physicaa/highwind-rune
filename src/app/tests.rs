@@ -129,6 +129,8 @@ use rune::{AppSpec, Env, Key, KeyEvent, Mods, Runtime};
 mod appearance_tests;
 #[path = "drag_tests.rs"]
 mod drag_tests;
+#[path = "highwind_tests.rs"]
+mod highwind_tests;
 
 fn workspace() -> Workspace {
     workspace_hosts(1)

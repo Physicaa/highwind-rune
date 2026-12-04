@@ -24,6 +24,8 @@ impl ChromeTheme {
     pub const RosePine: Self = Self::builtin("rose_pine");
     pub const RosePineMoon: Self = Self::builtin("rose_pine_moon");
     pub const GruvboxDark: Self = Self::builtin("gruvbox_dark");
+    /// Highwind: the live Omarchy theme (`crate::omarchy_theme`).
+    pub const Omarchy: Self = Self::builtin(crate::omarchy_theme::CHROME_ID);
     pub fn all() -> impl Iterator<Item = Self> {
         BUILTINS.iter().map(|b| b.chrome.clone())
     }
@@ -31,6 +33,9 @@ impl ChromeTheme {
         &self.0
     }
     pub fn from_id(id: &str) -> Self {
+        if id == Self::Omarchy.id() {
+            return Self::Omarchy;
+        }
         if ["custom:", "ghostty:"]
             .iter()
             .any(|prefix| id.strip_prefix(prefix).is_some_and(valid_name))
@@ -63,6 +68,9 @@ impl ChromeTheme {
         *self == Self::light_default()
     }
     pub fn name(&self) -> &str {
+        if *self == Self::Omarchy {
+            return crate::omarchy_theme::NAME;
+        }
         self.builtin_preset().map_or_else(
             || {
                 self.id()
@@ -170,6 +178,15 @@ impl ThemeLibrary {
         Self(custom)
     }
 
+    /// Highwind: put the live Omarchy theme in the library, or take it out when Omarchy
+    /// has none. A saved Omarchy choice then resolves as a missing import does.
+    pub fn set_omarchy(&mut self, theme: Option<ResolvedTheme>) {
+        self.0.retain(|(id, _)| *id != ChromeTheme::Omarchy);
+        if let Some(theme) = theme {
+            self.0.insert(0, (ChromeTheme::Omarchy, theme));
+        }
+    }
+
     /// Missing imports use Midnight without writing over the saved choice.
     pub fn resolve(&self, id: &ChromeTheme) -> (&ChromeTheme, &ResolvedTheme) {
         if let Some((index, builtin)) = BUILTINS.iter().enumerate().find(|(_, b)| &b.chrome == id) {
@@ -187,8 +204,14 @@ impl ThemeLibrary {
     pub fn entries(&self) -> impl Iterator<Item = (&'static str, &ChromeTheme, &ResolvedTheme)> {
         self.0
             .iter()
-            .filter(|(id, _)| id.id().starts_with("custom:"))
-            .map(|(id, theme)| ("Custom", id, theme))
+            .filter(|(id, _)| *id == ChromeTheme::Omarchy)
+            .map(|(id, theme)| ("Omarchy", id, theme))
+            .chain(
+                self.0
+                    .iter()
+                    .filter(|(id, _)| id.id().starts_with("custom:"))
+                    .map(|(id, theme)| ("Custom", id, theme)),
+            )
             .chain(
                 BUILTINS
                     .iter()

@@ -380,12 +380,37 @@ impl Workspace {
                 insertion(&rows, id, *rail, clip, point, scale, None)
             }
             Item::Session(_, id) => {
-                let rows = model
-                    .sessions
-                    .iter()
-                    .map(|s| {
-                        let id = s.session_id.as_str();
-                        Some((id, state.item_rect(Item::Session(host_id, id.to_owned()))?))
+                // Highwind: when sessions are grouped under projects, rows on screen are in
+                // group order rather than server order. Reorder within the dragged session's
+                // own project group, where screen order matches server relative order.
+                let grouped = self
+                    .projects_for(host)
+                    .and_then(|projects| projects.group(&model.sessions, |s| &s.label));
+                let group_ids: Vec<&str> = match grouped {
+                    Some(groups) => groups
+                        .into_iter()
+                        .find(|group| group.items.iter().any(|s| s.session_id == *id))
+                        .map(|group| {
+                            group
+                                .items
+                                .into_iter()
+                                .map(|s| s.session_id.as_str())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    None => model
+                        .sessions
+                        .iter()
+                        .map(|s| s.session_id.as_str())
+                        .collect(),
+                };
+                let rows = group_ids
+                    .into_iter()
+                    .map(|session_id| {
+                        Some((
+                            session_id,
+                            state.item_rect(Item::Session(host_id, session_id.to_owned()))?,
+                        ))
                     })
                     .collect::<Option<Vec<_>>>()?;
                 // In vertical-tabs mode, a session and its tabs move as a group.
