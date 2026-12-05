@@ -85,7 +85,21 @@ use std::time::Duration;
 use theme::*;
 use workspace::Workspace;
 
-const APP_ICON: &[u8] = include_bytes!("../../resources/icons/256x256/apps/dev.shuv.rex-rune.png");
+/// Highwind: true in the `highwind-rune` binary, which shows Highwind Rune's green logo;
+/// `rex-rune` keeps Rex's icon.
+pub(crate) const HIGHWIND_RUNE: bool = matches!(
+    match option_env!("CARGO_BIN_NAME") {
+        Some(name) => name.as_bytes(),
+        None => b"",
+    },
+    b"highwind-rune"
+);
+
+const APP_ICON: &[u8] = if HIGHWIND_RUNE {
+    include_bytes!("../../resources/highwind/icons/highwind-rune-256.png")
+} else {
+    include_bytes!("../../resources/icons/256x256/apps/dev.shuv.rex-rune.png")
+};
 
 fn resize_band(e: ResizeEdge) -> El {
     let b = 6.;
